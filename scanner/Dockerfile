@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:25-alpine
 
 # ffmpeg/ffprobe for video posters and probing. sharp ships prebuilt libvips
 # binaries for Alpine (x64 and arm64), so no compiler toolchain is needed.
