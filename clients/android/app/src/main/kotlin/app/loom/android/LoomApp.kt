@@ -21,7 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
@@ -36,7 +38,14 @@ class LoomApp : Application(), Configuration.Provider {
     private val _engine = MutableStateFlow<Engine?>(null)
     /** The transfer engine while signed in. */
     val engine: StateFlow<Engine?> = _engine
+    private val _pageRefresh = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
+    /** Emitted when completed transfers/wipes change files so Loom's WebView updates immediately. */
+    val pageRefresh: SharedFlow<Unit> = _pageRefresh
     private var engineJobs: List<Job> = emptyList()
+
+    fun notifyPageRefresh() {
+        _pageRefresh.tryEmit(Unit)
+    }
 
     lateinit var updates: Updates
         private set
@@ -79,9 +88,21 @@ class LoomApp : Application(), Configuration.Provider {
         _engine.value?.let { return it }
         val server = config.serverUrl ?: return null
         val token = config.token ?: return null
-        val e = Engine.start(File(filesDir, "transfers.db"), ServerConfig(server, token), config.settings, userAgent, files, ::metered)
+        val e = Engine.start(
+            File(filesDir, "transfers.db"),
+            ServerConfig(server, token, config.instanceId, config.lanConfig),
+            config.settings,
+            userAgent,
+            files,
+            ::metered,
+            onServerUpdated = { updated ->
+                config.instanceId = updated.instanceId
+                config.lanConfig = updated.lan
+            },
+        )
         _engine.value = e
         observe(e)
+        scope.launch(Dispatchers.IO) { runCatching { e.api.updateDevice(BuildConfig.VERSION_NAME, config.deviceName) } }
         files.cleanIncoming(e.openLocalPaths())
         return e
     }
@@ -118,6 +139,7 @@ class LoomApp : Application(), Configuration.Provider {
                     when (ev) {
                         is EngineEvent.BatchFinished -> {
                             Notifications.finished(this@LoomApp, ev)
+                            _pageRefresh.tryEmit(Unit)
                             launch(Dispatchers.IO) { files.cleanIncoming(e.openLocalPaths()) }
                         }
                         is EngineEvent.ConflictsFound -> Notifications.conflicts(this@LoomApp, ev.count)

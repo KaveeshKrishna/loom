@@ -142,6 +142,25 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
       case "start_pairing":
         setTimeout(() => emit("pairing", "approved"), 6000);
         return { checkCode: "482 913" };
+      case "login_with_password":
+        setTimeout(() => emit("pairing", "approved"), 400);
+        return null;
+      case "cancel_wipe":
+        return { cancelledSessions: 1, deletedFiles: args.wipe ? 2 : 0, deletedDirs: args.wipe ? 1 : 0 };
+      case "test_network":
+        return {
+          route: "lan",
+          lanConfigured: true,
+          lanReachable: true,
+          lanUrl: "https://192.168.1.20:8443",
+          lanLatencyMs: 2,
+          lanError: null,
+          internetLatencyMs: 24,
+          downloadMbps: 420.5,
+          downloadBps: 52562500,
+          uploadMbps: 385.2,
+          uploadBps: 48150000,
+        };
       case "snapshot":
         return snapshot();
       case "batches":

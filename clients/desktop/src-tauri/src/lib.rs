@@ -289,10 +289,11 @@ pub async fn start_engine(a: &AppRef) -> bool {
     *a.engine.lock().unwrap() = Some(engine.clone());
     tauri::async_runtime::spawn(forward_snapshots(a.clone(), engine.clone()));
     tauri::async_runtime::spawn(forward_events(a.clone(), engine.clone()));
-    // Refresh who we are and the server's version (shown in Settings).
+    // Refresh who we are, keep reported appVersion current, and verify device still exists.
     let a2 = a.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = engine.api().update_device(VERSION, None).await;
         if let Ok(info) = engine.api().client_info().await {
             let mut c = a2.config.lock().unwrap();
             c.server_version = Some(info.version);
@@ -343,6 +344,7 @@ async fn forward_events(a: AppRef, engine: Engine) {
         let _ = a.handle.emit("engine-event", &ev);
         let (title, body) = match &ev {
             Event::BatchFinished { title, direction, done, failed, .. } => {
+                main_window::notify_page_refresh(&a);
                 let verb = if *direction == loom_engine::Direction::Upload { "Uploaded" } else { "Downloaded" };
                 if *failed > 0 {
                     (format!("{title}: {failed} file{} failed", if *failed == 1 { "" } else { "s" }), "Open Transfers to retry them.".to_string())

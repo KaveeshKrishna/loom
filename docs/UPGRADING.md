@@ -70,6 +70,10 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 2.3.0
+
+No manual steps: `./scripts/update.sh`. An additive migration adds `upload_sessions.batchId` and the `upload_batch_artifacts` table for pause-first Keep-vs-Wipe cancel cleanup (rollback to 2.2.3 still works). Both fresh installs and upgraded servers automatically tune scanner concurrency and HLS transcoding to CPU/RAM (`Auto` default; configurable in **Settings → Scanner**) and defer heavy thumbnail generation while uploads are active.
+
 ### 2.2.3
 
 No manual steps: `./scripts/update.sh`. No migration. Brings the new logo and favicon, and the Devices page's download buttons for the apps.

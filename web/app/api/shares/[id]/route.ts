@@ -37,6 +37,7 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   }
   if (typeof body.allowDownload === "boolean") data.allowDownload = body.allowDownload;
   if (body.revoke === true) data.revokedAt = new Date();
+  else if (body.revoke === false) data.revokedAt = null;
   await prisma.shareLink.update({ where: { id: link.id }, data });
   await prisma.auditLog.create({
     data: { userId: user.id, action: body.revoke ? "SHARE_REVOKED" : "SHARE_UPDATED", details: { path: link.fileNode.relativePath, linkId: link.id } },

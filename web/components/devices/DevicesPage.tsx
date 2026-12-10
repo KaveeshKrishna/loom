@@ -9,9 +9,10 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { Monitor, Smartphone, Laptop, MonitorSmartphone, Loader2, QrCode as QrIcon, Pencil, Trash2, ArrowUpRight, RefreshCw, Download } from "lucide-react";
+import { Monitor, Smartphone, Laptop, MonitorSmartphone, Globe, Loader2, QrCode as QrIcon, Pencil, Trash2, ArrowUpRight, RefreshCw, Download, LogOut } from "lucide-react";
 import { useNav } from "@/components/layout/TopBarContext";
 import { api } from "@/lib/client/api";
+import { useChangeReason } from "@/lib/client/live";
 import { toast } from "@/components/ui/Toaster";
 import { dialogs } from "@/components/ui/Dialog";
 import { formatDate, formatRelative, cn } from "@/lib/utils";
@@ -39,35 +40,66 @@ export interface DeviceRow {
   user: { id: string; name: string; email: string };
 }
 
+export interface BrowserSessionRow {
+  id: string;
+  name: string;
+  platform: string;
+  browser: string;
+  os: string;
+  lastIp: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  current: boolean;
+  mine: boolean;
+  user: { id: string; name: string; email: string };
+}
+
 const PLATFORM_LABEL: Record<string, string> = {
   windows: "Windows",
   macos: "macOS",
   linux: "Linux",
   android: "Android",
   ios: "iOS",
+  web: "Web",
 };
 
 function PlatformIcon({ platform, size = 18 }: { platform: string; size?: number }) {
   if (platform === "android" || platform === "ios") return <Smartphone size={size} />;
   if (platform === "macos") return <Laptop size={size} />;
+  if (platform === "web") return <Globe size={size} />;
   return <Monitor size={size} />;
 }
 
 export function DevicesPage() {
   const { setBreadcrumbs } = useNav();
   const [devices, setDevices] = useState<DeviceRow[] | null>(null);
+  const [sessions, setSessions] = useState<BrowserSessionRow[] | null>(null);
   useEffect(() => setBreadcrumbs([{ label: "Devices", href: "/devices" }]), [setBreadcrumbs]);
 
   const load = useCallback(async () => {
     try {
-      setDevices((await api<{ devices: DeviceRow[] }>("/api/devices")).devices);
+      const d = await api<{ devices: DeviceRow[]; sessions?: BrowserSessionRow[] }>("/api/devices");
+      setDevices(d.devices);
+      setSessions(d.sessions ?? []);
     } catch (e) {
       toast.error((e as Error).message);
       setDevices([]);
+      setSessions([]);
     }
   }, []);
   useEffect(() => {
     load();
+  }, [load]);
+  useChangeReason("devices", () => {
+    void load();
+  });
+  useEffect(() => {
+    const h = () => {
+      void load();
+    };
+    window.addEventListener("loom-refresh", h);
+    return () => window.removeEventListener("loom-refresh", h);
   }, [load]);
 
   const rename = async (d: DeviceRow) => {
@@ -79,7 +111,7 @@ export function DevicesPage() {
   const remove = async (d: DeviceRow) => {
     const ok = await dialogs.confirm({
       title: `Remove “${d.name}”?`,
-      message: "The app is signed out right away. Uploads it hasn't finished stop; you can pair it again at any time.",
+      message: "The app is signed out right away. Uploads it hasn't finished stop; you can sign in again at any time.",
       confirmLabel: "Remove",
       danger: true,
     });
@@ -87,9 +119,24 @@ export function DevicesPage() {
     await api(`/api/devices/${d.id}`, { method: "DELETE" }).catch((e) => toast.error((e as Error).message));
     load();
   };
+  const removeSession = async (s: BrowserSessionRow) => {
+    const ok = await dialogs.confirm({
+      title: s.current ? `Sign out this browser (“${s.name}”)?` : `Sign out “${s.name}”?`,
+      message: s.current
+        ? "You will be signed out on this browser and asked to log in again."
+        : "This browser will be signed out right away.",
+      confirmLabel: "Sign out",
+      danger: true,
+    });
+    if (!ok) return;
+    await api(`/api/devices/sessions/${s.id}`, { method: "DELETE" }).catch((e) => toast.error((e as Error).message));
+    load();
+  };
 
-  const mine = devices?.filter((d) => d.mine) ?? [];
-  const others = devices?.filter((d) => !d.mine) ?? [];
+  const mineDevices = devices?.filter((d) => d.mine) ?? [];
+  const otherDevices = devices?.filter((d) => !d.mine) ?? [];
+  const mineSessions = sessions?.filter((s) => s.mine) ?? [];
+  const otherSessions = sessions?.filter((s) => !s.mine) ?? [];
 
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-8">
@@ -128,27 +175,43 @@ export function DevicesPage() {
 
       <section aria-labelledby="your-devices" className="space-y-2">
         <h2 id="your-devices" className="text-sm font-semibold">
-          Your devices
+          Your paired apps
         </h2>
         {!devices ? (
           <div className="flex justify-center py-12">
             <Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" />
           </div>
-        ) : mine.length === 0 ? (
-          <div className="border rounded-xl px-4 py-10 text-center">
-            <p className="text-sm text-[hsl(var(--muted-foreground))]">No apps are signed in yet.</p>
+        ) : mineDevices.length === 0 ? (
+          <div className="border rounded-xl px-4 py-8 text-center">
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">No apps are linked yet. Sign in with your email and password or pairing code inside the Loom Windows or Android app.</p>
           </div>
         ) : (
-          <DeviceList devices={mine} onRename={rename} onRemove={remove} />
+          <DeviceList devices={mineDevices} onRename={rename} onRemove={remove} />
         )}
       </section>
 
-      {others.length > 0 && (
-        <section aria-labelledby="other-devices" className="space-y-2">
-          <h2 id="other-devices" className="text-sm font-semibold">
-            Other people&apos;s devices
+      {sessions && (
+        <section aria-labelledby="your-browsers" className="space-y-2">
+          <h2 id="your-browsers" className="text-sm font-semibold">
+            Signed-in browsers
           </h2>
-          <DeviceList devices={others} onRemove={remove} showUser />
+          {mineSessions.length === 0 ? (
+            <div className="border rounded-xl px-4 py-6 text-center">
+              <p className="text-sm text-[hsl(var(--muted-foreground))]">No active web browser logins.</p>
+            </div>
+          ) : (
+            <SessionList sessions={mineSessions} onRemove={removeSession} />
+          )}
+        </section>
+      )}
+
+      {(otherDevices.length > 0 || otherSessions.length > 0) && (
+        <section aria-labelledby="other-devices" className="space-y-3">
+          <h2 id="other-devices" className="text-sm font-semibold">
+            Other family members&apos; devices
+          </h2>
+          {otherDevices.length > 0 && <DeviceList devices={otherDevices} onRemove={remove} showUser />}
+          {otherSessions.length > 0 && <SessionList sessions={otherSessions} onRemove={removeSession} showUser />}
         </section>
       )}
     </div>
@@ -299,6 +362,51 @@ function DeviceList({
             title="Remove"
           >
             <Trash2 size={15} />
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SessionList({
+  sessions,
+  onRemove,
+  showUser,
+}: {
+  sessions: BrowserSessionRow[];
+  onRemove: (s: BrowserSessionRow) => void;
+  showUser?: boolean;
+}) {
+  return (
+    <ul className="divide-y border rounded-xl overflow-hidden">
+      {sessions.map((s) => (
+        <li key={s.id} className="flex items-center gap-3 px-4 py-3">
+          <span className="w-9 h-9 rounded-lg bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))] flex items-center justify-center shrink-0">
+            <PlatformIcon platform={s.platform} />
+          </span>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium truncate flex items-center gap-2">
+              <span className="truncate">{s.name}</span>
+              {s.current && (
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] shrink-0">
+                  This browser
+                </span>
+              )}
+              {showUser && <span className="font-normal text-[hsl(var(--muted-foreground))] truncate">· {s.user.name}</span>}
+            </p>
+            <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
+              {s.lastIp ? `IP ${s.lastIp} · ` : ""}active {formatRelative(s.lastSeenAt)}
+              <span className="hidden sm:inline"> · signed in {formatDate(s.createdAt)}</span>
+            </p>
+          </div>
+          <button
+            onClick={() => onRemove(s)}
+            className="p-2 rounded-md text-red-500 hover:bg-red-500/10 shrink-0"
+            aria-label={`Sign out ${s.name}`}
+            title="Sign out"
+          >
+            <LogOut size={15} />
           </button>
         </li>
       ))}

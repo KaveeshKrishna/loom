@@ -55,7 +55,7 @@ import {
 } from "./fs-guard";
 import { ensureDirectoryNodes, upsertFileNodeFromDisk } from "./node-index";
 import { queueProcessFile, notifyScanner } from "./jobs";
-import { publishChange } from "./events";
+import { publishTreeChange } from "./events";
 import { acquireMultiPathLock } from "./fs-locks";
 import { HttpError, badRequest, conflict, forbidden, notFound, type SessionUser } from "./http";
 import { beginJournal, fsyncDir, JOURNAL_DIR, type JournalHandle } from "./fs-journal";
@@ -131,6 +131,23 @@ function windowEnd(s: UploadSession): number {
   return Math.min(n - 1, first + Math.max(MAX_PARALLEL_PER_SESSION, Math.floor(WINDOW_BYTES / chunkSizeOf(s))));
 }
 
+const UPLOAD_ACTIVITY_THROTTLE_MS = 2000;
+const activityState = (globalThis as unknown as { __loomUploadActivity?: { lastAt: number } });
+
+function touchUploadActivity(): void {
+  const state = (activityState.__loomUploadActivity ??= { lastAt: 0 });
+  const now = Date.now();
+  if (now - state.lastAt < UPLOAD_ACTIVITY_THROTTLE_MS) return;
+  state.lastAt = now;
+  void prisma.systemStatus
+    .upsert({
+      where: { key: "last_upload_at" },
+      update: { value: new Date(now).toISOString() },
+      create: { key: "last_upload_at", value: new Date(now).toISOString() },
+    })
+    .catch(() => {});
+}
+
 export function sessionJson(s: UploadSession) {
   const base = {
     id: s.id,
@@ -139,6 +156,7 @@ export function sessionJson(s: UploadSession) {
     size: Number(s.size),
     received: Number(s.received),
     chunkSize: chunkSizeOf(s),
+    batchId: s.batchId,
     expiresAt: s.expiresAt,
   };
   if (s.mode !== "chunks") return base;
@@ -184,6 +202,7 @@ export async function createUploadSession(
     mimeType?: unknown;
     mode?: unknown;
     clientRef?: unknown;
+    batchId?: unknown;
     chunkSize?: unknown;
   }
 ) {
@@ -197,6 +216,10 @@ export async function createUploadSession(
     throw badRequest("Invalid clientRef");
   }
   const clientRef = (input.clientRef as string | undefined) ?? null;
+  if (input.batchId != null && (typeof input.batchId !== "string" || !/^[\w-]{6,100}$/.test(input.batchId))) {
+    throw badRequest("Invalid batchId");
+  }
+  const batchId = (input.batchId as string | undefined) ?? null;
   // Apps may pick their chunk size (smaller on a slow mobile link, larger on
   // the LAN), within limits that keep each request under proxy caps.
   let chunkSize = CHUNK_SIZE;
@@ -248,6 +271,7 @@ export async function createUploadSession(
         // Must not be NULL: set_bit(NULL, …) is NULL and would lose every chunk.
         chunkMap: mode === "chunks" ? new Uint8Array(Math.ceil(chunkCount(size, chunkSize) / 8)) : null,
         clientRef,
+        batchId,
         deviceId,
         expiresAt: new Date(Date.now() + (deviceId ? DEVICE_SESSION_TTL_MS : SESSION_TTL_MS)),
       },
@@ -266,6 +290,7 @@ export async function createUploadSession(
     await prisma.uploadSession.delete({ where: { id: session.id } }).catch(() => {});
     throw err;
   }
+  touchUploadActivity();
   return session;
 }
 
@@ -345,6 +370,7 @@ export async function writeChunk(
       data: { received: BigInt(next), expiresAt: new Date(Date.now() + ttlFor(session)) },
     });
     session.received = BigInt(next);
+    touchUploadActivity();
     return next;
   } finally {
     busy.delete(session.id);
@@ -460,6 +486,7 @@ export async function writeChunkAt(
     if (!rows.length) throw notFound("Upload not found or expired");
     session.received = rows[0].received;
     session.chunkMap = rows[0].chunkMap;
+    touchUploadActivity();
     return { received: Number(session.received), missing: missingNow() };
   } finally {
     busy.delete(key);
@@ -509,6 +536,19 @@ export async function finalizeUpload(
   }
 }
 
+async function missingDiskDirs(relDir: string): Promise<string[]> {
+  if (!relDir) return [];
+  const missing: string[] = [];
+  const parts = relDir.split("/");
+  let cur = "";
+  for (const part of parts) {
+    cur = joinRel(cur, part);
+    const exists = await fs.lstat(path.join(MEDIA_ROOT, cur)).then(() => true, () => false);
+    if (!exists) missing.push(cur);
+  }
+  return missing;
+}
+
 async function finalizeOnce(user: SessionUser, session: UploadSession, onConflict: UploadConflict): Promise<FinalizeResult> {
   const file = partialPath(session.id);
   const st = await fs.stat(file).catch(() => null);
@@ -525,6 +565,7 @@ async function finalizeOnce(user: SessionUser, session: UploadSession, onConflic
   const dirRel = parentOf(target);
   const wanted = baseName(target);
   const dirAbs = await resolveMediaPath(dirRel);
+  const createdDiskDirs = session.batchId ? await missingDiskDirs(dirRel) : [];
   await fs.mkdir(dirAbs, { recursive: true });
 
   const release = await acquireMultiPathLock([path.join(dirAbs, wanted)]);
@@ -605,6 +646,27 @@ async function finalizeOnce(user: SessionUser, session: UploadSession, onConflic
     const node = await upsertFileNodeFromDisk(finalRel);
     nodeId = node.id;
     processing = await queueProcessFile(node, user.id);
+    if (session.batchId) {
+      const artifacts = [
+        ...createdDiskDirs.map((rel) => ({
+          userId: user.id,
+          batchId: session.batchId!,
+          kind: "DIR",
+          relativePath: rel,
+          fileNodeId: null,
+          replaced: false,
+        })),
+        {
+          userId: user.id,
+          batchId: session.batchId,
+          kind: "FILE",
+          relativePath: finalRel,
+          fileNodeId: node.id,
+          replaced,
+        },
+      ];
+      await prisma.uploadBatchArtifact.createMany({ data: artifacts, skipDuplicates: true }).catch(() => {});
+    }
     await forgetSession(session, { success: true, path: finalRel, name: finalName, renamed: finalName !== wanted, replaced, nodeId, processing });
     await prisma.auditLog.create({
       data: {
@@ -619,8 +681,9 @@ async function finalizeOnce(user: SessionUser, session: UploadSession, onConflic
     // next start (or a rescan) indexes it.
     console.error("[upload] indexing after upload failed for", finalRel, err);
   }
+  touchUploadActivity();
   if (processing) await notifyScanner();
-  await publishChange([dirRel, ...newDirs.map(parentOf)], nodeId ? [nodeId] : undefined);
+  await publishTreeChange([dirRel, ...newDirs.map(parentOf)], nodeId ? [nodeId] : undefined);
 
   return { success: true, path: finalRel, name: finalName, renamed: finalName !== wanted, replaced, nodeId, processing };
 }
@@ -646,6 +709,151 @@ export async function cancelUpload(session: UploadSession) {
   await fs.rm(partialPath(session.id), { force: true });
 }
 
+/**
+ * Cancel an upload batch and permanently delete all files and newly created
+ * empty folders created by that batch (never touching pre-existing files or
+ * non-empty folders).
+ */
+export async function wipeUploadBatch(
+  user: SessionUser,
+  input: { batchId?: unknown; sessionIds?: unknown }
+): Promise<{ cancelledSessions: number; deletedFiles: number; deletedDirs: number }> {
+  const batchId = typeof input.batchId === "string" && /^[\w-]{6,100}$/.test(input.batchId) ? input.batchId : null;
+  const sessionIds = Array.isArray(input.sessionIds)
+    ? input.sessionIds.filter((v): v is string => typeof v === "string" && /^[a-z0-9]{8,64}$/i.test(v)).slice(0, 5000)
+    : [];
+
+  if (!batchId && sessionIds.length === 0) {
+    throw badRequest("batchId or sessionIds is required");
+  }
+
+  const acl = await getAcl(user);
+  const changedDirs = new Set<string>();
+  const fileTargets = new Map<string, string | null>(); // rel -> nodeId
+  const dirTargets = new Set<string>();
+
+  const sessionOr: Prisma.UploadSessionWhereInput[] = [];
+  if (batchId) sessionOr.push({ batchId });
+  if (sessionIds.length > 0) sessionOr.push({ id: { in: sessionIds } });
+
+  const sessions = await prisma.uploadSession.findMany({
+    where: { userId: user.id, OR: sessionOr },
+  });
+
+  let cancelledSessions = 0;
+  for (const s of sessions) {
+    const res = s.result as FinalizeResult | null;
+    if (res && typeof res.path === "string") {
+      fileTargets.set(normalizeRelPath(res.path), res.nodeId ?? null);
+    } else {
+      cancelledSessions++;
+    }
+    await cancelUpload(s);
+  }
+
+  if (batchId) {
+    const artifacts = await prisma.uploadBatchArtifact.findMany({
+      where: { userId: user.id, batchId },
+    });
+    for (const a of artifacts) {
+      const rel = normalizeRelPath(a.relativePath);
+      if (!rel) continue;
+      if (a.kind === "FILE") fileTargets.set(rel, a.fileNodeId);
+      else if (a.kind === "DIR") dirTargets.add(rel);
+    }
+  }
+
+  let deletedFiles = 0;
+  for (const [rel, nodeId] of fileTargets) {
+    try {
+      if (!rel || !acl.canAccess(rel)) continue;
+      const abs = await resolveMediaPath(rel, false);
+      const release = await acquireMultiPathLock([abs]);
+      try {
+        const st = await fs.lstat(abs).catch(() => null);
+        if (st) {
+          if (st.isSymbolicLink() || st.isDirectory()) continue;
+          await fs.rm(abs, { force: true });
+          deletedFiles++;
+        }
+        const liveNodes = await prisma.fileNode.findMany({
+          where: { relativePath: rel, inTrash: false, type: "FILE" },
+          select: { id: true },
+        });
+        const nodeIds = [...new Set([...(nodeId ? [nodeId] : []), ...liveNodes.map((n) => n.id)])];
+        if (nodeIds.length > 0) {
+          await prisma.scanJob
+            .updateMany({
+              where: { type: "PROCESS_FILE", status: { in: ["PENDING", "RUNNING"] }, fileNodeId: { in: nodeIds } },
+              data: { status: "CANCELLED", completedAt: new Date() },
+            })
+            .catch(() => {});
+        }
+        await prisma.fileNode.deleteMany({ where: { relativePath: rel, inTrash: false, type: "FILE" } });
+        changedDirs.add(parentOf(rel));
+      } finally {
+        release();
+      }
+    } catch (err) {
+      console.warn("[upload] failed removing wiped file", rel, err);
+    }
+  }
+
+  // Delete newly created folders deepest-first, strictly non-recursively (rmdir only).
+  let deletedDirs = 0;
+  const sortedDirs = [...dirTargets].sort((a, b) => {
+    const da = a.split("/").length;
+    const db = b.split("/").length;
+    return db !== da ? db - da : b.localeCompare(a);
+  });
+
+  for (const rel of sortedDirs) {
+    try {
+      if (!rel || !acl.canAccess(rel)) continue;
+      const abs = await resolveMediaPath(rel, false);
+      const release = await acquireMultiPathLock([abs]);
+      try {
+        const st = await fs.lstat(abs).catch(() => null);
+        if (st) {
+          if (st.isSymbolicLink() || !st.isDirectory()) continue;
+          await fs.rmdir(abs); // Refuses with ENOTEMPTY if any pre-existing file remains
+          deletedDirs++;
+        }
+        await prisma.fileNode.deleteMany({ where: { relativePath: rel, inTrash: false, type: "DIRECTORY" } });
+        changedDirs.add(parentOf(rel));
+      } finally {
+        release();
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
+        console.warn("[upload] skipped wiped dir", rel, err);
+      }
+    }
+  }
+
+  if (batchId) {
+    await prisma.uploadBatchArtifact.deleteMany({ where: { userId: user.id, batchId } }).catch(() => {});
+  }
+
+  if (cancelledSessions > 0 || deletedFiles > 0 || deletedDirs > 0) {
+    await prisma.auditLog
+      .create({
+        data: {
+          userId: user.id,
+          action: "UPLOAD_WIPED",
+          details: { batchId, cancelledSessions, deletedFiles, deletedDirs },
+        },
+      })
+      .catch(() => {});
+  }
+  if (changedDirs.size > 0) {
+    await publishTreeChange([...changedDirs]);
+  }
+
+  return { cancelledSessions, deletedFiles, deletedDirs };
+}
+
 /** Remove expired sessions and orphaned .partial files. Called by the scanner and on demand. */
 export async function purgeExpiredUploads(): Promise<number> {
   let removed = 0;
@@ -655,6 +863,9 @@ export async function purgeExpiredUploads(): Promise<number> {
     await prisma.uploadSession.delete({ where: { id: s.id } }).catch(() => {});
     removed++;
   }
+  await prisma.uploadBatchArtifact
+    .deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 7 * 86_400_000) } } })
+    .catch(() => {});
   const live = new Set((await prisma.uploadSession.findMany({ select: { id: true } })).map((s) => s.id));
   for (const f of await fs.readdir(UPLOAD_TEMP_DIR).catch(() => [] as string[])) {
     const id = f.replace(/\.partial$/, "");

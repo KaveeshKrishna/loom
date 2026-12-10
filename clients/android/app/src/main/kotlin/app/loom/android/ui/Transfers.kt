@@ -1,6 +1,7 @@
 package app.loom.android.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,8 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -33,9 +36,11 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SignalWifiOff
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,13 +63,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import app.loom.android.Format
+import app.loom.android.LoomApp
 import app.loom.engine.BatchId
 import app.loom.engine.BatchView
 import app.loom.engine.ConflictView
@@ -79,6 +87,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private enum class TransferFilter(val label: String) {
+    All("All"),
+    Uploads("Uploads"),
+    Downloads("Downloads"),
+    Paused("Paused"),
+    Done("Completed"),
+}
+
 /**
  * Uploads and downloads: everything the engine is doing or did, with
  * pause, resume, cancel, retry and the "name already taken" decisions.
@@ -87,12 +103,30 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TransfersScreen(engine: Engine, wide: Boolean, onBack: (() -> Unit)?, onShowInLoom: (String) -> Unit) {
+    val context = LocalContext.current
     val snapshot by engine.snapshot.collectAsState()
     var batches by remember { mutableStateOf(emptyList<BatchView>()) }
+    var filter by remember { mutableStateOf(TransferFilter.All) }
     var selected by remember { mutableStateOf<BatchId?>(null) }
     var resolving by remember { mutableStateOf<BatchId?>(null) }
+    var cancelTarget by remember { mutableStateOf<BatchView?>(null) }
+    var wiping by remember { mutableStateOf(false) }
+    var wipeNotice by remember { mutableStateOf<String?>(null) }
+    var wipeError by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    val shown = remember(batches, filter, snapshot.allPaused) {
+        batches.filter { b ->
+            when (filter) {
+                TransferFilter.All -> !b.finished || b.filesFailed > 0 || b.filesConflict > 0
+                TransferFilter.Uploads -> !b.finished && b.direction == Direction.Upload
+                TransferFilter.Downloads -> !b.finished && b.direction == Direction.Download
+                TransferFilter.Paused -> !b.finished && (b.paused || snapshot.allPaused)
+                TransferFilter.Done -> b.finished
+            }
+        }
+    }
 
     LaunchedEffect(engine) {
         while (true) {
@@ -130,7 +164,29 @@ fun TransfersScreen(engine: Engine, wide: Boolean, onBack: (() -> Unit)?, onShow
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
         )
         StatusBanner(snapshot)
-        if (batches.isEmpty()) {
+        wipeNotice?.let { msg ->
+            Surface(color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(msg, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { wipeNotice = null }) { Text("Dismiss") }
+                }
+            }
+        }
+        if (batches.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (f in TransferFilter.entries) {
+                    FilterChip(
+                        selected = filter == f,
+                        onClick = { filter = f },
+                        label = { Text(f.label) },
+                    )
+                }
+            }
+        }
+        if (shown.isEmpty()) {
             Empty()
             return@Column
         }
@@ -140,13 +196,18 @@ fun TransfersScreen(engine: Engine, wide: Boolean, onBack: (() -> Unit)?, onShow
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(batches, key = { it.id }) { b ->
+                items(shown, key = { it.id }) { b ->
+                    val effectivePaused = b.paused || snapshot.allPaused
                     BatchCard(
-                        b,
+                        b.copy(paused = effectivePaused),
                         selected = wide && selected == b.id,
                         onClick = { selected = if (selected == b.id && !wide) null else b.id },
-                        onPause = { if (b.paused) engine.resume(b.id) else engine.pause(b.id) },
-                        onCancel = { scope.launch { engine.cancel(b.id) } },
+                        onPause = { if (effectivePaused) engine.resume(b.id) else engine.pause(b.id) },
+                        onCancel = {
+                            engine.pause(b.id)
+                            wipeError = null
+                            cancelTarget = b
+                        },
                         onRetry = { engine.retry(b.id) },
                         onResolve = { resolving = b.id },
                         onRemove = { engine.removeBatch(b.id) },
@@ -171,6 +232,99 @@ fun TransfersScreen(engine: Engine, wide: Boolean, onBack: (() -> Unit)?, onShow
         }
     }
     resolving?.let { id -> ConflictDialog(engine, id) { resolving = null } }
+    cancelTarget?.let { target ->
+        Dialog(onDismissRequest = { if (!wiping) cancelTarget = null }) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        if (target.direction == Direction.Upload) "Cancel upload “${target.title}”?" else "Cancel download “${target.title}”?",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        if (target.direction == Direction.Upload) {
+                            "This upload is paused while you choose:\n• Cancel & keep uploaded (default): stops remaining files and keeps what already finished.\n• Wipe everything uploaded: permanently deletes files and newly created empty folders from this upload right away."
+                        } else {
+                            "Already finished files stay on disk; unfinished partial downloads are discarded."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    wipeError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val id = target.id
+                                wiping = true
+                                wipeError = null
+                                scope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) { engine.cancelMode(id, wipe = false) }
+                                        cancelTarget = null
+                                        batches = withContext(Dispatchers.IO) { engine.batches(true) }
+                                        (context.applicationContext as? LoomApp)?.notifyPageRefresh()
+                                    } finally {
+                                        wiping = false
+                                    }
+                                }
+                            },
+                            enabled = !wiping,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (target.direction == Direction.Upload) "Cancel & keep uploaded" else "Cancel download")
+                        }
+                        if (target.direction == Direction.Upload) {
+                            OutlinedButton(
+                                onClick = {
+                                    val id = target.id
+                                    wiping = true
+                                    wipeError = null
+                                    scope.launch {
+                                        try {
+                                            val outcome = withContext(Dispatchers.IO) { engine.cancelMode(id, wipe = true) }
+                                            cancelTarget = null
+                                            wipeNotice = "Wiped ${outcome.deletedFiles} file${if (outcome.deletedFiles == 1L) "" else "s"} and ${outcome.deletedDirs} new folder${if (outcome.deletedDirs == 1L) "" else "s"}."
+                                            batches = withContext(Dispatchers.IO) { engine.batches(true) }
+                                            (context.applicationContext as? LoomApp)?.notifyPageRefresh()
+                                        } catch (ex: Exception) {
+                                            wipeError = ex.message ?: "Couldn't wipe the upload right now."
+                                        } finally {
+                                            wiping = false
+                                        }
+                                    }
+                                },
+                                enabled = !wiping,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    if (wiping) "Wiping…" else "Wipe everything uploaded",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                val id = target.id
+                                cancelTarget = null
+                                engine.resume(id)
+                            },
+                            enabled = !wiping,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Continue")
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

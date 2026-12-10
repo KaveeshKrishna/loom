@@ -30,11 +30,12 @@ model User {
   scanJobs       ScanJob[]
   trashItems     TrashItem[]
   backgroundJobs BackgroundJob[]
-  notifications  Notification[]
-  uploadSessions UploadSession[]
-  shareLinks     ShareLink[]
-  devices        Device[]
-  devicePairings DevicePairing[]
+  notifications        Notification[]
+  uploadSessions       UploadSession[]
+  uploadBatchArtifacts UploadBatchArtifact[]
+  shareLinks           ShareLink[]
+  devices              Device[]
+  devicePairings       DevicePairing[]
 
   @@map("users")
 }
@@ -485,6 +486,9 @@ model UploadSession {
   chunkMap     Bytes?
   // Chosen by the app, so a retried "create" returns the same session.
   clientRef    String?
+  // Shared identifier for all files/folders in one upload batch (used for
+  // "Cancel & wipe everything" across Web, Desktop, and Android).
+  batchId      String?
   // The app that created the session (null = the browser).
   deviceId     String?
   // The finished file (mode "chunks"), kept for a day so a repeated
@@ -499,9 +503,36 @@ model UploadSession {
 
   @@unique([userId, clientRef])
   @@index([userId])
+  @@index([userId, batchId])
   @@index([deviceId])
   @@index([expiresAt])
   @@map("upload_sessions")
+}
+
+// ─────────────────────────────────────────────
+// UPLOAD BATCH ARTIFACTS
+// Records files and directories newly created during a specific upload batch
+// so cancelling with "Wipe everything" can cleanly remove only what that batch
+// created while never touching pre-existing files or non-empty folders.
+// ─────────────────────────────────────────────
+
+model UploadBatchArtifact {
+  id           String   @id @default(cuid())
+  userId       String
+  batchId      String
+  // "FILE" | "DIR"
+  kind         String
+  relativePath String
+  fileNodeId   String?
+  replaced     Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, batchId, kind, relativePath])
+  @@index([userId, batchId])
+  @@index([createdAt])
+  @@map("upload_batch_artifacts")
 }
 
 // ─────────────────────────────────────────────

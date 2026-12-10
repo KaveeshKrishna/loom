@@ -659,3 +659,98 @@ async fn a_removed_device_stops_and_says_so() {
     assert!(saw, "the app is told");
     e.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_folders_reuse_without_duplicates_and_cancel_wipe_preserves_existing() {
+    let base = need_server!();
+    let (token, _, cookie) = pair(&base).await;
+    let dest = uniq("eng-wipe");
+    mkdir(&base, &cookie, &dest).await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Pre-existing folder & file must survive wipe-on-cancel intact.
+    let pre_dest = media().join(&dest).join("Pre");
+    std::fs::create_dir_all(&pre_dest).unwrap();
+    std::fs::write(pre_dest.join("keep.txt"), b"preexisting").unwrap();
+
+    let up_root = tmp.path().join("src");
+    std::fs::create_dir_all(up_root.join("Pre")).unwrap();
+    std::fs::create_dir_all(up_root.join("FreshSub/EmptyNew")).unwrap();
+    std::fs::write(up_root.join("Pre/new1.bin"), random(64 * 1024)).unwrap();
+    std::fs::write(up_root.join("FreshSub/new2.bin"), random(64 * 1024)).unwrap();
+    std::fs::write(up_root.join("FreshSub/slow.bin"), random(8 * MIB)).unwrap();
+
+    let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { parallel_files: 4, ..settings() }).await;
+    let id = e
+        .upload(UploadRequest {
+            dest_dir: dest.clone(),
+            sources: vec![file_src(&up_root.join("Pre")), file_src(&up_root.join("FreshSub"))],
+            on_conflict: OnConflict::KeepBoth,
+            title: None,
+        })
+        .await
+        .unwrap();
+
+    wait_for("initial files finished", 40, || {
+        media().join(&dest).join("Pre/new1.bin").exists() && media().join(&dest).join("FreshSub/new2.bin").exists()
+    })
+    .await;
+
+    let names: Vec<String> = std::fs::read_dir(media().join(&dest))
+        .unwrap()
+        .filter_map(|d| d.ok().and_then(|x| x.file_name().into_string().ok()))
+        .collect();
+    assert!(!names.iter().any(|n| n.starts_with("Pre (")), "unexpected clone in {names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("FreshSub (")), "unexpected clone in {names:?}");
+
+    e.pause(Some(id)).unwrap();
+    let outcome = e.cancel_mode(id, None, true).await.unwrap();
+    assert!(outcome.deleted_files >= 2, "expected wiped files: {outcome:?}");
+    assert_eq!(std::fs::read(media().join(&dest).join("Pre/keep.txt")).unwrap(), b"preexisting");
+    assert!(!media().join(&dest).join("Pre/new1.bin").exists());
+    assert!(!media().join(&dest).join("FreshSub").exists());
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_all_then_resume_single_batch_leaves_others_paused() {
+    let base = need_server!();
+    let (token, _, cookie) = pair(&base).await;
+    let dest = uniq("eng-resone");
+    mkdir(&base, &cookie, &dest).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = tmp.path().join("f1.bin");
+    let f2 = tmp.path().join("f2.bin");
+    std::fs::write(&f1, random(3 * MIB)).unwrap();
+    std::fs::write(&f2, random(3 * MIB)).unwrap();
+
+    let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { speed_limit: MIB as u64, ..settings() }).await;
+    let b1 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f1)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let b2 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f2)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    wait_for("both active", 20, || e.batches(true).unwrap().len() == 2).await;
+
+    e.pause(None).unwrap();
+    assert!(e.snapshot().all_paused);
+    e.resume(Some(b1)).unwrap();
+    assert!(!e.snapshot().all_paused, "single batch resume must clear all_paused");
+    e.set_settings(settings());
+    assert_eq!(wait_batch(&e, b1, 45).await.files_done, 1);
+    assert!(e.batches(true).unwrap().into_iter().find(|b| b.id == b2).unwrap().paused, "other batch stays paused");
+
+    e.resume(Some(b2)).unwrap();
+    assert_eq!(wait_batch(&e, b2, 45).await.files_done, 1);
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_speed_test_returns_valid_metrics() {
+    let base = need_server!();
+    let (token, _, _) = pair(&base).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
+    let report = e.api().network_test().await.unwrap();
+    assert!(report.internet_latency_ms.is_some());
+    assert!(report.download_mbps > 0.0);
+    assert!(report.upload_mbps > 0.0);
+    e.shutdown().await;
+}

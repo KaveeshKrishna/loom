@@ -29,9 +29,13 @@ import okhttp3.Response
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.decodeCertificatePem
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -76,6 +80,9 @@ data class ClientInfo(
     val upload: UploadLimits,
     val lan: LanInfo?,
     val raw: JsonObject,
+    val hasUser: Boolean = true,
+    val capabilities: Set<String> = emptySet(),
+    val lanConfigured: Boolean = false,
 )
 
 data class Finished(val path: String, val name: String, val renamed: Boolean, val replaced: Boolean)
@@ -145,6 +152,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
     @Volatile private var lan: Pair<HttpUrl, OkHttpClient>? = null
     private val lanOk = AtomicBoolean(false)
     private val lanProbedAt = AtomicLong(0)
+    private val lanFailures = AtomicInteger(0)
 
     init {
         cfg.publicUrl.toHttpUrlOrNull() ?: throw LoomException.Permanent("Bad server address")
@@ -170,7 +178,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
         val certs = HandshakeCertificates.Builder().addTrustedCertificate(ca).build()
         return baseClient()
             .sslSocketFactory(certs.sslSocketFactory(), certs.trustManager)
-            .connectTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
             .build()
     }
 
@@ -191,6 +199,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
         cfg = cfg.copy(lan = l)
         lanOk.set(false)
         lanProbedAt.set(0)
+        lanFailures.set(0)
     }
 
     val via get() = if (lanOk.get()) Via.Lan else Via.Internet
@@ -199,6 +208,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
     fun lanDown() {
         lanOk.set(false)
         lanProbedAt.set(System.currentTimeMillis())
+        lanFailures.set(0)
     }
 
     /** Probe the LAN address if it's time (or [force]). Returns whether it's in use. */
@@ -213,7 +223,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
         lanProbedAt.set(now)
         val expected = cfg.instanceId
         val ok = try {
-            val probe = client.newBuilder().callTimeout(2, TimeUnit.SECONDS).build()
+            val probe = client.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
             probe.newCall(Request.Builder().url(url.resolve("/api/client/info")!!).build()).await().use { res ->
                 res.isSuccessful && json.parseToJsonElement(res.body!!.string()).obj()?.get("instanceId").str().let { it != null && it == expected }
             }
@@ -221,6 +231,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
             false
         }
         lanOk.set(ok)
+        if (ok) lanFailures.set(0)
         return ok
     }
 
@@ -241,13 +252,21 @@ class Api(config: ServerConfig, private val userAgent: String) {
             .header("Authorization", "Bearer ${cfg.token}")
             .build()
         return try {
-            tweak(client).newCall(build(base)).await()
+            val res = tweak(client).newCall(build(base)).await()
+            if (via == Via.Lan) lanFailures.set(0)
+            res
         } catch (e: IOException) {
             if (via != Via.Lan) throw e.asLoom()
-            lanDown()
-            val (b2, c2, _) = pick()
+            val hardConnectFailure = e is ConnectException || e is UnknownHostException || e is NoRouteToHostException
+            if (hardConnectFailure || lanFailures.incrementAndGet() >= 3) {
+                lanDown()
+            } else {
+                lanOk.set(false)
+                lanProbedAt.set(System.currentTimeMillis() - 52_000)
+            }
+            val pubBase = cfg.publicUrl.toHttpUrlOrNull()!!
             try {
-                tweak(c2).newCall(build(b2)).await()
+                tweak(public).newCall(build(pubBase)).await()
             } catch (e2: IOException) {
                 throw e2.asLoom()
             }
@@ -279,6 +298,126 @@ class Api(config: ServerConfig, private val userAgent: String) {
         jsonCall("DELETE", "/api/devices/me")
     }
 
+    /** Report current app version or device name to Loom. */
+    suspend fun updateDevice(appVersion: String?, name: String? = null) {
+        if (appVersion == null && name == null) return
+        val body = buildJsonObject {
+            appVersion?.let { put("appVersion", it) }
+            name?.let { put("name", it) }
+        }
+        jsonCall("PATCH", "/api/devices/me", body)
+    }
+
+    /** Benchmark latency & in-memory upload/download throughput on the active route (LAN if reachable, else Internet). */
+    suspend fun networkTest(useLan: Boolean = true): NetworkTestReport {
+        val info = clientInfo()
+        if (info.instanceId.isNotBlank() && cfg.instanceId != info.instanceId) setInstanceId(info.instanceId)
+        val desiredLan = info.lan?.takeIf { useLan }?.let { LanConfig(it.url, it.caPem) }
+        if (cfg.lan != desiredLan) runCatching { setLan(desiredLan) }
+        val lanConfigured = info.lanConfigured || info.lan != null
+        val lanReachable = useLan && probeLan(force = true)
+
+        suspend fun pingUrl(base: HttpUrl, client: OkHttpClient): Pair<Long, String?> {
+            val pingClient = client.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
+            val t0 = System.nanoTime()
+            val url = base.newBuilder().encodedPath("/").build().toString().trimEnd('/') + "/api/network/ping"
+            pingClient.newCall(Request.Builder().url(url).header("Authorization", "Bearer ${cfg.token}").build()).await().use { res ->
+                val text = res.body?.string() ?: ""
+                val o = runCatching { json.parseToJsonElement(text).obj() }.getOrNull()
+                if (!res.isSuccessful) throw classify(res.code, o)
+                val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                return ms to o?.get("clientIp").str()
+            }
+        }
+
+        val pubUrl = cfg.publicUrl.toHttpUrlOrNull() ?: throw LoomException.Permanent("Bad server address")
+        val (inetMs, inetIp) = pingUrl(pubUrl, public)
+        var clientIp = inetIp
+        val lanMs = if (lanReachable) {
+            lan?.let { (u, c) ->
+                runCatching { pingUrl(u, c) }.getOrNull()?.let { (ms, ip) ->
+                    if (ip != null) clientIp = ip
+                    ms
+                }
+            }
+        } else {
+            null
+        }
+
+        val activeVia = if (lanReachable && lanMs != null) Via.Lan else Via.Internet
+        val dlBytes = if (activeVia == Via.Lan) 8 * 1024 * 1024 else 2 * 1024 * 1024
+        val dlT0 = System.nanoTime()
+        var dlRead = 0L
+        send("/api/network/speedtest?bytes=$dlBytes", tweak = { it.newBuilder().callTimeout(60, TimeUnit.SECONDS).build() }) { it.get() }.use { res ->
+            if (!res.isSuccessful) {
+                val errBody = runCatching { json.parseToJsonElement(res.body?.string() ?: "") }.getOrNull()
+                throw classify(res.code, errBody)
+            }
+            val buf = ByteArray(64 * 1024)
+            res.body?.byteStream()?.use { stream ->
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    dlRead += n
+                }
+            }
+        }
+        val dlSec = ((System.nanoTime() - dlT0) / 1_000_000_000.0).coerceAtLeast(0.001)
+        val downloadMbps = (dlRead * 8.0) / dlSec / 1_000_000.0
+
+        val ulBytes = if (activeVia == Via.Lan) 4 * 1024 * 1024 else 1 * 1024 * 1024
+        val chunk = ByteArray(64 * 1024).also { b ->
+            var x = -0x61c88647
+            var i = 0
+            while (i + 3 < b.size) {
+                x = (x xor (x ushr 15)) * -0x7a143595
+                b[i] = (x and 0xff).toByte()
+                b[i + 1] = ((x ushr 8) and 0xff).toByte()
+                b[i + 2] = ((x ushr 16) and 0xff).toByte()
+                b[i + 3] = ((x ushr 24) and 0xff).toByte()
+                i += 4
+            }
+        }
+        val ulBody = object : RequestBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun contentLength() = ulBytes.toLong()
+            override fun writeTo(sink: okio.BufferedSink) {
+                var remaining = ulBytes
+                while (remaining > 0) {
+                    val n = minOf(chunk.size, remaining)
+                    sink.write(chunk, 0, n)
+                    remaining -= n
+                }
+            }
+        }
+        val ulT0 = System.nanoTime()
+        send("/api/network/speedtest", tweak = { it.newBuilder().callTimeout(60, TimeUnit.SECONDS).build() }) { it.post(ulBody) }.use { res ->
+            val parsed = runCatching { json.parseToJsonElement(res.body?.string() ?: "") }.getOrNull()
+            if (!res.isSuccessful) throw classify(res.code, parsed)
+        }
+        val ulSec = ((System.nanoTime() - ulT0) / 1_000_000_000.0).coerceAtLeast(0.001)
+        val uploadMbps = (ulBytes * 8.0) / ulSec / 1_000_000.0
+
+        val warning = when {
+            !lanConfigured -> "Direct Home Network isn't enabled on this server yet."
+            !useLan -> "Direct Home Network is turned off in Settings."
+            !lanReachable -> "Using Internet instead of Home Network. If your home uses two routers, put the secondary router into Access Point / Bridge mode and ensure port 8443 is open on the server."
+            else -> null
+        }
+
+        return NetworkTestReport(
+            via = activeVia,
+            lanConfigured = lanConfigured,
+            lanReachable = lanReachable,
+            lanLatencyMs = lanMs,
+            internetLatencyMs = inetMs,
+            downloadMbps = downloadMbps,
+            uploadMbps = uploadMbps,
+            clientIp = clientIp,
+            warning = warning,
+        )
+    }
+
     // ── folders ──────────────────────────────────────────────────────────────
 
     suspend fun list(path: String): Listing {
@@ -300,6 +439,24 @@ class Api(config: ServerConfig, private val userAgent: String) {
         val res = send("/api/fs/mkdir") { it.post(buildJsonObject { put("parentPath", parent); put("name", name) }.toString().toRequestBody(JSON_TYPE)) }
         res.use {
             if (it.code == 409) return // already there
+            if (!it.isSuccessful) throw classify(it.code, runCatching { json.parseToJsonElement(it.body!!.string()) }.getOrNull())
+        }
+    }
+
+    /** Ensure a folder exists idempotently (`ifExists: "reuse"`), logging new folders against [batchId] for wipe-on-cancel. */
+    suspend fun mkdirReuse(parent: String, name: String, batchId: String? = null) {
+        val body = buildJsonObject {
+            put("parentPath", parent)
+            put("name", name)
+            put("ifExists", "reuse")
+            batchId?.let { put("batchId", it) }
+        }
+        val res = send("/api/fs/mkdir") { it.post(body.toString().toRequestBody(JSON_TYPE)) }
+        res.use {
+            if (it.code == 409) {
+                val existsAsDir = runCatching { list(parent).children.any { node -> node.isDir && node.name == name } }.getOrDefault(false)
+                if (existsAsDir) return
+            }
             if (!it.isSuccessful) throw classify(it.code, runCatching { json.parseToJsonElement(it.body!!.string()) }.getOrNull())
         }
     }
@@ -331,7 +488,15 @@ class Api(config: ServerConfig, private val userAgent: String) {
 
     // ── uploads ──────────────────────────────────────────────────────────────
 
-    suspend fun createSession(destDir: String, relativePath: String, size: Long, lastModified: Long, clientRef: String, chunkSize: Long): Session =
+    suspend fun createSession(
+        destDir: String,
+        relativePath: String,
+        size: Long,
+        lastModified: Long,
+        clientRef: String,
+        chunkSize: Long,
+        batchId: String? = null,
+    ): Session =
         parseSession(
             jsonCall("POST", "/api/upload/sessions", buildJsonObject {
                 put("destDir", destDir)
@@ -341,8 +506,22 @@ class Api(config: ServerConfig, private val userAgent: String) {
                 put("mode", "chunks")
                 put("clientRef", clientRef)
                 put("chunkSize", chunkSize)
+                batchId?.let { put("batchId", it) }
             }).jsonObject,
         )
+
+    /** Abort sessions and permanently wipe files + newly created empty folders for a cancelled upload batch. */
+    suspend fun wipeBatch(batchId: String?, sessionIds: List<String>): WipeOutcome {
+        val o = jsonCall("POST", "/api/upload/wipe", buildJsonObject {
+            batchId?.let { put("batchId", it) }
+            put("sessionIds", buildJsonArray { sessionIds.forEach { add(JsonPrimitive(it)) } })
+        }).jsonObject
+        return WipeOutcome(
+            deletedFiles = o["deletedFiles"].long() ?: 0,
+            deletedDirs = o["deletedDirs"].long() ?: 0,
+            keptExisting = o["keptExisting"].long() ?: 0,
+        )
+    }
 
     suspend fun getSession(id: String): Session {
         send("/api/upload/sessions/$id") { it.get() }.use { res ->
@@ -438,6 +617,9 @@ class Api(config: ServerConfig, private val userAgent: String) {
                 ),
                 lan = lan?.let { l -> l["url"].str()?.let { u -> l["caPem"].str()?.let { LanInfo(u, it) } } },
                 raw = o,
+                hasUser = o["user"]?.let { it !is JsonNull } == true,
+                capabilities = (o["capabilities"] as? JsonArray)?.mapNotNull { it.str() }?.toSet() ?: emptySet(),
+                lanConfigured = o["lanConfigured"].bool() ?: (lan != null),
             )
         }
 

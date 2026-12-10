@@ -51,7 +51,17 @@ When Loom starts after an interruption, `docker compose logs loom-web` shows a `
 
 New thumbnails and changes made by others arrive over a live connection to `/api/events`. If your reverse proxy buffers responses, they arrive late or not at all. Turn buffering off for that path, see [Reverse proxy](REVERSE-PROXY.md). When the live connection is down, Loom polls every few seconds while something is still processing, so it catches up eventually.
 
+If thumbnails pause during a large upload, that is intentional: Loom defers background processing while uploads are moving (`LOOM_SCAN_UPLOAD_SETTLE_MS`) so your transfers get full server bandwidth, and resumes automatically once uploads settle (or immediately with **Settings → Scanner → Process now**).
+
 If thumbnails never appear at all, check `docker compose logs loom-scanner` for errors and Settings → Scanner for failed processing jobs.
+
+## Home network (LAN) transfers are slow or fall back to Internet
+
+Run **Settings → Network** (or **Home network & speed test** in Windows / Android) to verify whether transfers are actually hitting `Direct Home Network (LAN)` vs. the remote Internet proxy:
+
+- **Two routers or a Wi-Fi extender at home:** if your server is plugged into one router and your laptop/phone is on another router running its own DHCP/NAT subnet, the secondary router can block or double-NAT direct LAN traffic. Put the secondary router into **Access Point (AP) / Bridge mode** (ideally with an Ethernet cable between the two routers) so every device shares one home subnet.
+- **Server firewall:** make sure TCP port `8443` (or your `LOOM_LAN_PORT`) allows traffic from your local subnet. Run `./scripts/lan.sh status` on the server to verify `loom-lan` is running and inspect firewall checks.
+- **Apps not using LAN:** ensure `Directly on the home network` is enabled in the Windows/Android Settings screen, then re-run the speed test.
 
 ## A video won't play or keeps buffering
 

@@ -203,6 +203,9 @@ fi
 bold "Loom updater"
 preflight_docker
 preflight_git
+CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+RAM_MB="$(awk '/MemTotal/ { printf "%d", $2/1024 }' /proc/meminfo 2>/dev/null || echo 0)"
+info "Hardware: ${CPU_CORES} CPU core(s), ${RAM_MB} MiB RAM (auto-tuning enabled by default)"
 
 FROM_VERSION="$(cat VERSION 2>/dev/null || echo unknown)"
 

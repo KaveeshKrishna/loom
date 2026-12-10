@@ -9,9 +9,9 @@ import {
   ArrowDownToLine, ArrowUpFromLine, ArrowUpDown, Pause, Play, X, RotateCcw, ChevronRight, CheckCircle2, AlertTriangle,
   Settings as SettingsIcon, FolderOpen, ExternalLink, Wifi, CloudOff, LogIn, HardDrive, Upload, FolderUp, MoreHorizontal, Trash2, FileWarning, Download,
 } from "lucide-react";
-import { api, listen, type Batch, type Item, type Snapshot, type UpdateStatus } from "../lib/ipc";
+import { api, listen, type Batch, type Item, type Snapshot, type UpdateStatus, type WipeOutcome } from "../lib/ipc";
 import { bytes, speed, timeLeft, count, ago, fileName, folderLabel } from "../lib/format";
-import { Button, IconButton, Progress, cx } from "../components/ui";
+import { Button, Dialog, IconButton, Progress, cx } from "../components/ui";
 import { ConflictDialog } from "./ConflictDialog";
 import { SettingsView } from "./Settings";
 
@@ -31,6 +31,9 @@ export function TransfersWindow() {
   const [batches, setBatches] = useState<Batch[]>([]);
   const [snap, setSnap] = useState<Snapshot>(EMPTY);
   const [reviewing, setReviewing] = useState<number | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<Batch | null>(null);
+  const [wiping, setWiping] = useState(false);
+  const [wipeNotice, setWipeNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setBatches(await api.batches(true));
@@ -65,11 +68,11 @@ export function TransfersWindow() {
       all: batches.filter((b) => !isDone(b)).length,
       uploads: batches.filter((b) => !isDone(b) && b.direction === "upload").length,
       downloads: batches.filter((b) => !isDone(b) && b.direction === "download").length,
-      paused: batches.filter((b) => !isDone(b) && b.paused).length,
+      paused: batches.filter((b) => !isDone(b) && (b.paused || snap.allPaused)).length,
       attention: batches.filter(needsAttention).length,
       done: batches.filter(isDone).length,
     }),
-    [batches]
+    [batches, snap.allPaused]
   );
 
   const shown = batches.filter((b) => {
@@ -81,7 +84,7 @@ export function TransfersWindow() {
       case "downloads":
         return !isDone(b) && b.direction === "download";
       case "paused":
-        return !isDone(b) && b.paused;
+        return !isDone(b) && (b.paused || snap.allPaused);
       case "attention":
         return needsAttention(b);
       case "done":
@@ -110,13 +113,29 @@ export function TransfersWindow() {
             <Header snap={snap} filter={filter} onClearFinished={async () => { await api.clearFinished(); refresh(); }} />
             <UpdateBanner />
             <Banners snap={snap} />
+            {wipeNotice && (
+              <Banner tone="primary" icon={<CheckCircle2 size={16} />} title="Upload cancelled" body={wipeNotice}>
+                <Button size="sm" variant="ghost" onClick={() => setWipeNotice(null)}>Dismiss</Button>
+              </Banner>
+            )}
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
               {shown.length === 0 ? (
                 <Empty filter={filter} />
               ) : (
                 <ul className="space-y-2 pt-1" aria-label="Transfers list">
                   {shown.map((b) => (
-                    <BatchRow key={b.id} b={b} onChanged={refresh} onReview={() => setReviewing(b.id)} />
+                    <BatchRow
+                      key={b.id}
+                      b={b}
+                      allPaused={snap.allPaused}
+                      onChanged={refresh}
+                      onReview={() => setReviewing(b.id)}
+                      onRequestCancel={async () => {
+                        await api.pause(b.id);
+                        refresh();
+                        setCancelTarget(b);
+                      }}
+                    />
                   ))}
                 </ul>
               )}
@@ -126,6 +145,85 @@ export function TransfersWindow() {
       </main>
 
       {reviewing != null && <ConflictDialog batchId={reviewing} onClose={() => { setReviewing(null); refresh(); }} />}
+
+      {cancelTarget && (
+        <Dialog
+          title={cancelTarget.direction === "upload" ? `Cancel upload “${cancelTarget.title}”?` : `Cancel download “${cancelTarget.title}”?`}
+          onClose={() => {
+            if (!wiping) setCancelTarget(null);
+          }}
+          footer={
+            <div className="flex flex-wrap justify-end gap-2 w-full">
+              <Button
+                variant="secondary"
+                disabled={wiping}
+                onClick={async () => {
+                  const id = cancelTarget.id;
+                  setCancelTarget(null);
+                  await api.resume(id);
+                  refresh();
+                }}
+              >
+                Continue
+              </Button>
+              <Button
+                variant="primary"
+                data-autofocus="true"
+                disabled={wiping}
+                onClick={async () => {
+                  const id = cancelTarget.id;
+                  setWiping(true);
+                  try {
+                    await api.cancelWipe(id, false);
+                    setCancelTarget(null);
+                    refresh();
+                  } finally {
+                    setWiping(false);
+                  }
+                }}
+              >
+                {cancelTarget.direction === "upload" ? "Cancel & keep uploaded" : "Cancel download"}
+              </Button>
+              {cancelTarget.direction === "upload" && (
+                <Button
+                  variant="danger"
+                  disabled={wiping}
+                  onClick={async () => {
+                    const id = cancelTarget.id;
+                    setWiping(true);
+                    try {
+                      const res: WipeOutcome = await api.cancelWipe(id, true);
+                      setCancelTarget(null);
+                      setWipeNotice(`Wiped ${res.deletedFiles} file${res.deletedFiles === 1 ? "" : "s"} and ${res.deletedDirs} new folder${res.deletedDirs === 1 ? "" : "s"}.`);
+                      refresh();
+                    } finally {
+                      setWiping(false);
+                    }
+                  }}
+                >
+                  {wiping ? "Wiping…" : "Wipe everything uploaded"}
+                </Button>
+              )}
+            </div>
+          }
+        >
+          <div className="space-y-2 text-sm text-[hsl(var(--muted-foreground))]">
+            <p>This transfer has been paused so nothing else changes while you choose:</p>
+            {cancelTarget.direction === "upload" ? (
+              <ul className="list-disc pl-5 space-y-1 text-xs">
+                <li>
+                  <strong className="text-[hsl(var(--foreground))]">Cancel &amp; keep uploaded</strong> (default): stops remaining items and keeps any files already uploaded.
+                </li>
+                <li>
+                  <strong className="text-[hsl(var(--danger))]">Wipe everything uploaded</strong>: permanently deletes every file and newly created empty folder from this upload right away. Pre-existing folders are never touched.
+                </li>
+              </ul>
+            ) : (
+              <p className="text-xs">Already finished files stay on disk; unfinished partial downloads are discarded.</p>
+            )}
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }
@@ -329,11 +427,24 @@ function batchStatus(b: Batch): { text: string; tone: "muted" | "primary" | "suc
   return { text: "Waiting", tone: "muted" };
 }
 
-function BatchRow({ b, onChanged, onReview }: { b: Batch; onChanged: () => void; onReview: () => void }) {
+function BatchRow({
+  b,
+  allPaused,
+  onChanged,
+  onReview,
+  onRequestCancel,
+}: {
+  b: Batch;
+  allPaused: boolean;
+  onChanged: () => void;
+  onReview: () => void;
+  onRequestCancel: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [more, setMore] = useState(false);
   const done = isDone(b);
-  const status = batchStatus(b);
+  const effectivelyPaused = b.paused || allPaused;
+  const status = batchStatus(effectivelyPaused ? { ...b, paused: true } : b);
   const fraction = b.bytesTotal ? b.bytesDone / b.bytesTotal : done ? 1 : 0;
   const run = (p: Promise<unknown>) => p.then(onChanged);
   const Arrow = b.direction === "upload" ? ArrowUpFromLine : ArrowDownToLine;
@@ -396,7 +507,7 @@ function BatchRow({ b, onChanged, onReview }: { b: Batch; onChanged: () => void;
             </IconButton>
           )}
           {!done &&
-            (b.paused ? (
+            (effectivelyPaused ? (
               <IconButton label="Resume" onClick={() => run(api.resume(b.id))}>
                 <Play size={15} />
               </IconButton>
@@ -406,7 +517,7 @@ function BatchRow({ b, onChanged, onReview }: { b: Batch; onChanged: () => void;
               </IconButton>
             ))}
           {!done && (
-            <IconButton label="Cancel" onClick={() => run(api.cancel(b.id, null))}>
+            <IconButton label="Cancel" onClick={onRequestCancel}>
               <X size={15} />
             </IconButton>
           )}

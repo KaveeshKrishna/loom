@@ -435,3 +435,68 @@ test("a folder created by an upload is announced to the folder it appears in", a
   const names = (listed.body.children as { name: string }[]).map((n: { name: string }) => n.name).sort();
   assert.deepEqual(names, ["Notes", "Trip"]);
 });
+
+test("idempotent mkdir reuses nested folders concurrently without numbered duplicates", async () => {
+  const o = await owner();
+  const { app } = await sharedApp(o);
+  const dir = await freshFolder(o);
+  const batchId = uniq("batch-mkdir");
+
+  // Concurrent mkdir reuse calls (matching parallel upload workers) must converge on one folder.
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () => app.post("/api/fs/mkdir", { parentPath: dir, name: "Album", ifExists: "reuse", batchId }))
+  );
+  for (const r of results) assert.ok(r.status === 200 || r.status === 201, JSON.stringify(r.body));
+
+  const subResults = await Promise.all(
+    Array.from({ length: 4 }, () => app.post("/api/fs/mkdir", { parentPath: `${dir}/Album`, name: "Content", ifExists: "reuse", batchId }))
+  );
+  for (const r of subResults) assert.ok(r.status === 200 || r.status === 201, JSON.stringify(r.body));
+
+  assert.deepEqual(mediaList(dir), ["Album"]);
+  assert.deepEqual(mediaList(`${dir}/Album`), ["Content"]);
+  const artifacts = await sql(`SELECT "relativePath" FROM upload_batch_artifacts WHERE "batchId" = $1`, [batchId]);
+  assert.equal(artifacts.length, 2, "only the two newly created paths recorded once");
+});
+
+test("wipe cancel permanently deletes newly uploaded files and empty batch folders while preserving pre-existing data", async () => {
+  const o = await owner();
+  const { app } = await sharedApp(o);
+  const dir = await freshFolder(o);
+
+  // Pre-existing folder and pre-existing file must never be removed by wipe.
+  const preRes = await o.post("/api/fs/mkdir", { parentPath: dir, name: "PreExisting" });
+  assert.equal(preRes.status, 200);
+  await streamUpload(o, `${dir}/PreExisting`, "keep.txt", Buffer.from("untouched"));
+
+  const batchId = uniq("batch-wipe");
+  // Reusing PreExisting does NOT log it as newly created by this batch.
+  const reusePre = await app.post("/api/fs/mkdir", { parentPath: dir, name: "PreExisting", ifExists: "reuse", batchId });
+  assert.equal(reusePre.status, 200);
+  assert.equal(reusePre.body.created, false);
+  // Creating FreshNew / SubEmpty logs them as newly created empty folders for this batch.
+  const mkFresh = await app.post("/api/fs/mkdir", { parentPath: dir, name: "FreshNew", ifExists: "reuse", batchId });
+  assert.equal(mkFresh.status, 200);
+  assert.equal(mkFresh.body.created, true);
+  const mkSub = await app.post("/api/fs/mkdir", { parentPath: `${dir}/FreshNew`, name: "SubEmpty", ifExists: "reuse", batchId });
+  assert.equal(mkSub.status, 200);
+  assert.equal(mkSub.body.created, true);
+
+  await chunkUpload(app, `${dir}/PreExisting`, "new-in-pre.bin", randomBytes(1200), undefined, { batchId });
+  await chunkUpload(app, `${dir}/FreshNew`, "inside-new.bin", randomBytes(1200), undefined, { batchId });
+  const pending = await createSession(app, { destDir: `${dir}/FreshNew`, relativePath: "incomplete.bin", size: 2 * MiB, mode: "chunks", batchId });
+
+  const wipe = await app.post("/api/upload/wipe", { batchId, sessionIds: [pending.id] });
+  assert.equal(wipe.status, 200, JSON.stringify(wipe.body));
+  assert.ok(wipe.body.deletedFiles >= 2);
+  assert.ok(wipe.body.deletedDirs >= 2);
+
+  assert.equal(mediaExists(`${dir}/PreExisting/keep.txt`), true, "pre-existing file preserved");
+  assert.equal(mediaExists(`${dir}/PreExisting/new-in-pre.bin`), false, "newly uploaded file in existing folder wiped");
+  assert.equal(mediaExists(`${dir}/FreshNew`), false, "newly created empty tree removed");
+  assert.equal((await sql(`SELECT 1 FROM upload_sessions WHERE id = $1`, [pending.id])).length, 0);
+
+  // Upload activity marker recorded for scanner deferral.
+  const statusRows = await sql(`SELECT value FROM system_status WHERE key = 'last_upload_at'`);
+  assert.equal(statusRows.length, 1);
+});

@@ -55,10 +55,10 @@ export function Dialog({
       }
     };
     document.addEventListener("keydown", onKey, true);
-    // Focus the first input, else the dialog itself.
+    // Focus explicit [data-autofocus] or the first input, else the dialog itself.
     setTimeout(() => {
-      const input = ref.current?.querySelector<HTMLElement>("input, textarea, select");
-      (input ?? ref.current)?.focus();
+      const target = ref.current?.querySelector<HTMLElement>("[data-autofocus], input, textarea, select");
+      (target ?? ref.current)?.focus();
     }, 0);
     return () => {
       document.removeEventListener("keydown", onKey, true);

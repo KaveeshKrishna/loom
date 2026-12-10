@@ -1,5 +1,13 @@
 # Loom for Android: changes
 
+## 1.1.0
+
+- **Direct email & password sign-in** alongside browser approval and QR/pairing code sign-in. Syncs app version on startup and signs out cleanly if the device is removed.
+- **Pause-first Cancel dialog** in Transfers defaulting safely to **Cancel & keep uploaded**, with a **Wipe everything uploaded** action to remove newly uploaded files and newly created empty folders immediately (needs Loom 2.3.0).
+- **Paused filter & individual Resume fix**: resuming one paused batch lifts global pause without resuming other paused batches.
+- **Home network & speed test** in Settings → Home network & speed test to verify LAN reachability and measure live speeds, plus persistent LAN certificates across restarts and higher resilience across dual-router home networks.
+- **No duplicate folders & live page updates**: idempotent folder reuse eliminates numbered folder clones and updates the Loom view automatically when resuming the app or finishing transfers.
+
 ## 1.0.0
 
 The first version of Loom for Android, for phones and tablets.

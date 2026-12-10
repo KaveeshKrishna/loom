@@ -69,6 +69,10 @@ export function SharingPanel() {
         <LinksTable
           links={links}
           showCreator
+          onToggleActive={async (id, revoked) => {
+            await api(`/api/shares/${id}`, { method: "PATCH", json: { revoke: !revoked } }).catch((e) => toast.error((e as Error).message));
+            load();
+          }}
           onDelete={async (id) => {
             if (!(await dialogs.confirm({ title: "Delete this link?", message: "Anyone using it will lose access.", confirmLabel: "Delete", danger: true }))) return;
             await api(`/api/shares/${id}`, { method: "DELETE" }).catch((e) => toast.error((e as Error).message));

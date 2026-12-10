@@ -143,6 +143,28 @@ object Pairing {
         }
     }
 
+    /** Sign in directly with Loom email and password (creates a linked Device row). */
+    suspend fun loginWithPassword(server: String, email: String, password: String, deviceName: String): Result {
+        val (token, hash) = newToken()
+        return try {
+            val (code, o) = post("$server/api/devices/login", buildJsonObject {
+                put("email", email.trim())
+                put("password", password)
+                put("name", deviceName)
+                put("platform", "android")
+                put("appVersion", BuildConfig.VERSION_NAME)
+                put("tokenHash", hash)
+            })
+            if (code in 200..299 && o?.s("status") == "approved") {
+                Result.Approved(token, o.s("user", "name"), o.s("user", "email"))
+            } else {
+                Result.Failed(o.s("error") ?: "Invalid email or password.")
+            }
+        } catch (e: IOException) {
+            Result.Failed("Can't reach Loom. Check that this device is online.")
+        }
+    }
+
     /** "loom://pair?server=…&code=…" from the Devices page's QR code. */
     fun parseQr(text: String): Pair<String, String>? {
         if (!text.startsWith("loom://pair")) return null

@@ -33,6 +33,16 @@ fn app_url(route: &str) -> url::Url {
     url::Url::parse(base).and_then(|b| b.join(route)).expect("app page address")
 }
 
+/// Ask Loom's loaded web page to refresh its current view (non-blocking).
+pub fn notify_page_refresh(a: &AppRef) {
+    if !a.page_ready.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(w) = a.handle.get_webview_window("main") {
+        let _ = w.eval("window.dispatchEvent(new Event('loom-refresh'));");
+    }
+}
+
 /// Show Loom itself, signed in. `path` = a folder to open.
 pub fn show_main(a: &AppRef, path: Option<String>) {
     let healthy_page = a
@@ -43,6 +53,7 @@ pub fn show_main(a: &AppRef, path: Option<String>) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        notify_page_refresh(a);
         if let Some(p) = path {
             let _ = w.eval(bridge::event_js("loomapp:navigate", &serde_json::json!({ "path": p })));
         }

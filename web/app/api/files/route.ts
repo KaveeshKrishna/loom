@@ -30,5 +30,8 @@ export const GET = route(async (req) => {
     take: 50_000,
   });
   const visible = acl.isOwner ? children : children.filter((n) => acl.canTraverse(n.relativePath));
-  return NextResponse.json({ path, children: await serializeListed(visible), canWrite: acl.canAccess(path) });
+  return NextResponse.json(
+    { path, children: await serializeListed(visible), canWrite: acl.canAccess(path) },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 });

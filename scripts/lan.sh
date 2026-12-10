@@ -47,6 +47,29 @@ check_https() {
   curl -fsS --max-time 5 --cacert "$3" "https://$1:$2/api/health" >/dev/null 2>&1
 }
 
+check_firewall() {
+  local port="$1"
+  if command -v ufw >/dev/null 2>&1; then
+    local status
+    status="$(ufw status 2>/dev/null || true)"
+    if echo "$status" | grep -qi "Status: active"; then
+      if ! echo "$status" | grep -qE "(^|[^0-9])${port}(/tcp)?\b.*ALLOW"; then
+        warn "UFW firewall is active and port ${port}/tcp may not be open for LAN clients."
+        info "Allow home network devices to reach Loom LAN with:  sudo ufw allow ${port}/tcp"
+      else
+        ok "UFW allows port ${port}/tcp"
+      fi
+    fi
+  elif command -v firewall-cmd >/dev/null 2>&1; then
+    if firewall-cmd --state >/dev/null 2>&1; then
+      if ! firewall-cmd --query-port="${port}/tcp" >/dev/null 2>&1; then
+        warn "firewalld is active and port ${port}/tcp does not appear open."
+        info "Allow home network devices with:  sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload"
+      fi
+    fi
+  fi
+}
+
 cmd_enable() {
   local host="" port=""
   while [ $# -gt 0 ]; do
@@ -117,9 +140,12 @@ cmd_enable() {
   for _ in $(seq 1 30); do
     if check_https "$host" "$port" "$pki/public/root.crt"; then
       ok "https://$host:$port answers, with a certificate from Loom's own authority"
+      check_firewall "$port"
       echo
       info "The apps switch to this address by themselves when they're on this network."
       info "Give this machine a fixed address in your router (DHCP reservation)."
+      info "Multi-router tip: secondary routers/extenders must be in Access Point (Bridge) mode"
+      info "with Client/AP Isolation disabled so devices stay on the same local subnet."
       return 0
     fi
     sleep 2
@@ -147,6 +173,7 @@ cmd_status() {
   else
     warn "No certificate authority in $pki — run: $0 enable"
   fi
+  check_firewall "$port"
 }
 
 cmd_disable() {

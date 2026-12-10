@@ -26,10 +26,12 @@
 
 import crypto from "crypto";
 import { cookies } from "next/headers";
-import type { Device } from "@prisma/client";
+import type { Device, Session } from "@prisma/client";
+import { verifyPassword } from "better-auth/crypto";
 import { prisma } from "./prisma";
 import { auth } from "./auth";
 import { HttpError, badRequest, notFound } from "./http-errors";
+import { publish } from "./events";
 import type { SessionUser } from "./http";
 
 export const TOKEN_PREFIX = "loomd_";
@@ -163,6 +165,7 @@ async function issueDevice(
   });
   forgetDeviceCache();
   await audit(userId, "DEVICE_ADDED", { deviceId: device.id, name: device.name, platform: device.platform });
+  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
   return { device, token };
 }
 
@@ -371,6 +374,134 @@ export async function removeDevice(actor: SessionUser, id: string) {
   await prisma.device.delete({ where: { id } });
   forgetDeviceCache();
   await audit(actor.id, "DEVICE_REMOVED", { deviceId: d.id, name: d.name, ownerId: d.userId });
+  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
+}
+
+/**
+ * Direct email + password sign-in for native desktop/mobile apps.
+ * Rate-limited by IP and email; uses Better Auth's exact credential hash check.
+ */
+export async function loginDevice(input: Record<string, unknown>, ip: string) {
+  rateLimit(`device-login|${ip}`, 20, 10 * 60_000);
+  const rawEmail = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
+  const password = typeof input.password === "string" ? input.password : "";
+  if (!rawEmail || !password) throw badRequest("Email and password are required");
+  rateLimit(`device-login-email|${rawEmail}`, 10, 10 * 60_000);
+
+  const name = cleanDeviceName(input.name);
+  const platform = cleanPlatform(input.platform);
+  const tokenHash = cleanTokenHash(input.tokenHash);
+  const appVersion = cleanVersion(input.appVersion);
+
+  const user = await prisma.user.findUnique({
+    where: { email: rawEmail },
+    include: { accounts: { where: { providerId: "credential" }, take: 1 } },
+  });
+  const storedHash = user?.accounts[0]?.password || user?.password;
+  if (!user || !storedHash) {
+    throw new HttpError(401, "Invalid email or password");
+  }
+  const ok = await verifyPassword({ hash: storedHash, password }).catch(() => false);
+  if (!ok) {
+    throw new HttpError(401, "Invalid email or password");
+  }
+
+  const { device, token } = await issueDevice(user.id, { name, platform, appVersion }, ip, tokenHash);
+  return pairedJson(device, token);
+}
+
+/** Register a paired device directly for an already authenticated browser/WebView user. */
+export async function linkDeviceForUser(user: SessionUser, input: Record<string, unknown>, ip: string) {
+  rateLimit(`device-link|${user.id}`, 20, 10 * 60_000);
+  const name = cleanDeviceName(input.name);
+  const platform = cleanPlatform(input.platform);
+  const tokenHash = cleanTokenHash(input.tokenHash);
+  const appVersion = cleanVersion(input.appVersion);
+
+  if (tokenHash) {
+    const existing = await prisma.device.findUnique({ where: { tokenHash } });
+    if (existing && existing.userId === user.id) {
+      return pairedJson(existing, null);
+    }
+  }
+  const { device, token } = await issueDevice(user.id, { name, platform, appVersion }, ip, tokenHash);
+  return pairedJson(device, token);
+}
+
+/** Parse a User-Agent header into clean device/OS/browser metadata for display. */
+export function describeUserAgent(ua: string | null): {
+  label: string;
+  platform: string;
+  browser: string;
+  os: string;
+} {
+  const s = ua ?? "";
+  let os = "Unknown OS";
+  let platform = "web";
+  if (/Android/i.test(s)) {
+    os = "Android";
+    platform = "android";
+  } else if (/iPad/i.test(s)) {
+    os = "iPadOS";
+    platform = "ios";
+  } else if (/iPhone|iPod/i.test(s)) {
+    os = "iOS";
+    platform = "ios";
+  } else if (/Windows/i.test(s)) {
+    os = "Windows";
+    platform = "windows";
+  } else if (/Macintosh|Mac OS X/i.test(s)) {
+    os = "macOS";
+    platform = "macos";
+  } else if (/Linux/i.test(s)) {
+    os = "Linux";
+    platform = "linux";
+  }
+
+  let browser = "Browser";
+  if (/LoomAndroid/i.test(s)) browser = "Loom App";
+  else if (/Edg\//i.test(s)) browser = "Edge";
+  else if (/OPR\/|Opera/i.test(s)) browser = "Opera";
+  else if (/Firefox\//i.test(s)) browser = "Firefox";
+  else if (/Chrome\/|CriOS\//i.test(s)) browser = "Chrome";
+  else if (/Safari\//i.test(s) && /AppleWebKit/i.test(s)) browser = "Safari";
+
+  return {
+    label: os === "Unknown OS" ? browser : `${os} · ${browser}`,
+    platform,
+    browser,
+    os,
+  };
+}
+
+export function browserSessionJson(
+  s: Session & { user?: { id: string; name: string; email: string } },
+  currentSessionId: string | null,
+  viewerId: string
+) {
+  const info = describeUserAgent(s.userAgent);
+  return {
+    id: s.id,
+    name: info.label,
+    platform: info.platform,
+    browser: info.browser,
+    os: info.os,
+    lastIp: s.ipAddress,
+    createdAt: s.createdAt,
+    lastSeenAt: s.updatedAt,
+    expiresAt: s.expiresAt,
+    current: currentSessionId === s.id,
+    mine: s.userId === viewerId,
+    ...(s.user ? { user: s.user } : {}),
+  };
+}
+
+export async function removeSession(actor: SessionUser, id: string) {
+  const s = await prisma.session.findUnique({ where: { id } });
+  if (!s || (s.userId !== actor.id && actor.role !== "OWNER")) throw notFound("Session not found");
+  await prisma.session.delete({ where: { id } });
+  await audit(actor.id, "SESSION_REVOKED", { sessionId: s.id, ownerId: s.userId, ip: s.ipAddress });
+  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
 }
 
 // ─── signing the app's embedded browser in ───────────────────────────────────

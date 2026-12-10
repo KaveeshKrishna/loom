@@ -21,6 +21,7 @@ import { mkdir, readdir, stat, copyFile, rename } from "fs/promises";
 import { join } from "path";
 import { probeVideo } from "./video-compat";
 import { prisma } from "./prisma";
+import { getHardwareReport } from "./hardware";
 
 const CACHE_ROOT = process.env.CACHE_ROOT ?? "/cache";
 const VIDEO_CACHE_DIR = join(CACHE_ROOT, "videos");
@@ -99,12 +100,13 @@ function stopLeastRecentlyUsed(): boolean {
   return true;
 }
 
-function spawnFfmpeg(absoluteSource: string, dir: string, job: GenerationJob): void {
+function spawnFfmpeg(absoluteSource: string, dir: string, job: GenerationJob, ffmpegThreads: number, nicePriority: boolean): void {
   const start = job.regionStart;
   const startTime = start * SEGMENT_DURATION;
   const initName = `init_r${start}.mp4`;
   const args = [
     "-hide_banner", "-loglevel", "error", "-y",
+    "-threads", String(ffmpegThreads),
     "-ss", String(startTime),
     "-i", absoluteSource,
     // Only the first video and (optional) audio stream: subtitle/data tracks
@@ -128,7 +130,10 @@ function spawnFfmpeg(absoluteSource: string, dir: string, job: GenerationJob): v
     join(dir, `_region_${start}.m3u8`),
   ];
 
-  const ffmpeg = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+  const ffmpeg =
+    nicePriority && process.platform === "linux"
+      ? spawn("nice", ["-n", "10", "ffmpeg", ...args], { stdio: ["ignore", "ignore", "pipe"] })
+      : spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
   job.process = ffmpeg;
   let errTail = "";
   ffmpeg.stderr?.on("data", (c: Buffer) => {
@@ -188,7 +193,12 @@ export async function ensureGeneration(
   const key = `${ci}/${segmentIndex}`;
   if (activeJobs.has(key)) return true;
 
-  if (runningCount() >= MAX_TRANSCODES && !stopLeastRecentlyUsed()) return false;
+  const hw = await getHardwareReport().catch(() => null);
+  const maxTranscodes = process.env.LOOM_MAX_TRANSCODES ? MAX_TRANSCODES : (hw?.limits.maxTranscodes ?? MAX_TRANSCODES);
+  const ffmpegThreads = hw?.limits.ffmpegThreads ?? 2;
+  const nicePriority = hw?.limits.nicePriority ?? true;
+
+  if (runningCount() >= maxTranscodes && !stopLeastRecentlyUsed()) return false;
 
   const job: GenerationJob = {
     contentIdentityId: ci,
@@ -198,7 +208,7 @@ export async function ensureGeneration(
     lastActivityAt: Date.now(),
   };
   activeJobs.set(key, job);
-  spawnFfmpeg(absoluteSource, dir, job);
+  spawnFfmpeg(absoluteSource, dir, job, ffmpegThreads, nicePriority);
   return true;
 }
 

@@ -204,3 +204,23 @@ data class Settings(
     /** Wait for Wi-Fi (or Ethernet) instead of using mobile data. */
     val wifiOnly: Boolean = false,
 )
+
+/** Result of wiping a cancelled upload batch on the server. */
+data class WipeOutcome(
+    val deletedFiles: Long = 0,
+    val deletedDirs: Long = 0,
+    val keptExisting: Long = 0,
+)
+
+/** Live LAN vs Internet reachability + speed benchmark from Settings. */
+data class NetworkTestReport(
+    val via: Via,
+    val lanConfigured: Boolean,
+    val lanReachable: Boolean,
+    val lanLatencyMs: Long?,
+    val internetLatencyMs: Long,
+    val downloadMbps: Double,
+    val uploadMbps: Double,
+    val clientIp: String?,
+    val warning: String?,
+)

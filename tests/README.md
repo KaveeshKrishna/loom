@@ -7,6 +7,7 @@ Integration tests that run against a real, disposable Loom built from this check
 ```bash
 tests/stack/stack.sh up          # build and start the test Loom (first build takes a few minutes)
 cd tests && npm ci && npm run api
+./run-e2e.sh                     # browser responsive E2E suite (desktop, tablet, and phone)
 tests/stack/stack.sh down        # stop it and delete its data
 ```
 
@@ -23,6 +24,7 @@ The stack uses 1 MiB upload chunks and a 64 MiB write window, so multi-chunk pat
 
 ## What's covered
 
-- `api/devices.test.ts`: pairing (approve and QR flows, token commitment, expiry, declines), bearer tokens and what they may not do, the Devices list, removal, password resets, and signing an app's browser in.
-- `api/uploads.test.ts`: the browser's in-order protocol (unchanged behaviour), the apps' numbered parallel chunks (out of order, duplicates, checksums, write window, caps, aborts, a server restart), who sees which unfinished uploads, expiry and housekeeping.
-- `api/lan.test.ts`: `/api/client/info`, and the LAN listener's certificate, app-only access and uploads.
+- `api/devices.test.ts`: pairing (approve, QR, and email+password app login flows), bearer tokens and what they may not do, the Devices list (paired apps + signed-in web browsers, Owner scope, session sign-out), removal, password resets, and signing an app's browser in.
+- `api/uploads.test.ts`: browser in-order & app numbered parallel chunks (out of order, duplicates, checksums, write window, caps, aborts, server restarts), idempotent `ifExists: "reuse"` nested folder creation without `(1)` clones, surgical `wipeUploadBatch`, unfinished uploads, expiry, and housekeeping.
+- `api/lan.test.ts`: `/api/client/info`, `/api/network/ping`, `/api/network/speedtest`, LAN listener certificate & app-only access, and LAN uploads.
+- `e2e/*.spec.ts`: responsive Playwright checks across desktop, tablet, and mobile viewports (live tree updates, upload cancel Keep vs Wipe, Devices apps + browser sessions, Settings Network & Scanner panels, native bridge).

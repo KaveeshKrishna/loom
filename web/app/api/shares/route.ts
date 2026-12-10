@@ -52,7 +52,10 @@ export const GET = route(async (req) => {
     ...(everyone ? {} : { createdById: user.id }),
   };
   const links = await listQuery(where);
-  return NextResponse.json({ enabled: await isSharingEnabled(), links: links.map(serializeLink) });
+  return NextResponse.json(
+    { enabled: await isSharingEnabled(), canViewAll: user.role === "OWNER", links: links.map(serializeLink) },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 });
 
 export const POST = route(async (req) => {

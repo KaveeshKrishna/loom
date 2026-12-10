@@ -7,6 +7,9 @@ test("Devices: pairing code as a QR code, then the app shows up; rename and remo
   test.skip(info.project.name !== "desktop" && info.project.name !== "iphone", "layout covered by the smoke test");
   await page.goto("/devices");
   await expect(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your paired apps" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Signed-in browsers" })).toBeVisible();
+  await expect(page.getByText("This browser")).toBeVisible();
   // Direct downloads of the newest apps (fixed names in the rolling "updates" release).
   await expect(page.getByRole("link", { name: /Loom for Windows/ })).toHaveAttribute("href", /\/releases\/download\/updates\/Loom-Windows-Setup\.exe$/);
   await expect(page.getByRole("link", { name: /Loom for Android/ })).toHaveAttribute("href", /\/releases\/download\/updates\/Loom-Android\.apk$/);

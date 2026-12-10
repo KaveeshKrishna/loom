@@ -29,6 +29,7 @@ private val SCHEMA = listOf(
       state TEXT NOT NULL,
       paused INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
+      remote_batch_id TEXT,
       created_at INTEGER NOT NULL,
       finished_at INTEGER
     )""",
@@ -124,6 +125,9 @@ class Store private constructor(private val conn: SQLiteConnection) {
     private fun init() = synchronized(lock) {
         conn.execSQL("PRAGMA busy_timeout = 5000")
         for (s in SCHEMA) conn.prepare(s).use { st -> while (st.step()) Unit }
+        if (rows("PRAGMA table_info(batches)") { it.getText(1) }.none { it == "remote_batch_id" }) {
+            exec("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT")
+        }
     }
 
     private fun SQLiteStatement.bindAll(args: Array<out Any?>) {
@@ -197,11 +201,20 @@ class Store private constructor(private val conn: SQLiteConnection) {
     // ── batches ──────────────────────────────────────────────────────────────
 
     fun createBatch(dir: Direction, title: String, remoteDir: String, localDir: String?, onConflict: OnConflict): BatchId = locked {
+        val remoteId = "mob-" + newRef().removePrefix("loom-")
         exec(
-            "INSERT INTO batches (direction, title, remote_dir, local_dir, on_conflict, state, created_at) VALUES (?, ?, ?, ?, ?, 'scanning', ?)",
-            dir.wire, title, remoteDir, localDir, onConflict.wire, nowMs(),
+            "INSERT INTO batches (direction, title, remote_dir, local_dir, on_conflict, state, remote_batch_id, created_at) VALUES (?, ?, ?, ?, ?, 'scanning', ?, ?)",
+            dir.wire, title, remoteDir, localDir, onConflict.wire, remoteId, nowMs(),
         )
         rows("SELECT last_insert_rowid()") { it.getLong(0) }.first()
+    }
+
+    /** Stable batch correlation identifier shared with server upload/mkdir calls for wipe-on-cancel. */
+    fun batchRemoteId(id: BatchId): String? = locked {
+        val row = rows("SELECT id, remote_batch_id FROM batches WHERE id = ?", id) { it.getLong(0) to it.text(1) }.firstOrNull() ?: return@locked null
+        row.second ?: ("mob-" + newRef().removePrefix("loom-")).also { gen ->
+            exec("UPDATE batches SET remote_batch_id = ? WHERE id = ?", gen, id)
+        }
     }
 
     fun batchInfo(id: BatchId): BatchInfo? = locked {
@@ -442,6 +455,13 @@ class Store private constructor(private val conn: SQLiteConnection) {
         n
     }
 
+    /** All upload session ids ever recorded for [batch] plus its remote batch id (for server wipe). */
+    fun batchSessionsAndRemoteId(batch: BatchId): Pair<List<String>, String?> = locked {
+        val sessions = rows("SELECT session_id FROM items WHERE batch_id = ? AND session_id IS NOT NULL", batch) { it.getText(0) }
+        val remoteId = rows("SELECT remote_batch_id FROM batches WHERE id = ?", batch) { it.text(0) }.firstOrNull()
+        sessions to remoteId
+    }
+
     /** Cancel a batch's (or one item's) remaining work. Returns their upload session ids. */
     fun cancel(batch: BatchId, item: ItemId?): List<String> = locked {
         tx {
@@ -457,6 +477,14 @@ class Store private constructor(private val conn: SQLiteConnection) {
                 exec("UPDATE batches SET state = 'cancelled', finished_at = ? WHERE id = ?", nowMs(), batch)
             }
             sessions
+        }
+    }
+
+    /** Mark every item of a batch (including finished ones) cancelled after a server wipe. */
+    fun wipeCancel(batch: BatchId) = locked {
+        tx {
+            exec("UPDATE items SET state = 'cancelled', session_id = NULL WHERE batch_id = ?", batch)
+            exec("UPDATE batches SET state = 'cancelled', finished_at = ? WHERE id = ?", nowMs(), batch)
         }
     }
 

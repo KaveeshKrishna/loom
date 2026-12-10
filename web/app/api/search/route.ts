@@ -54,5 +54,5 @@ export const GET = route(async (req) => {
   const nodes = await prisma.fileNode.findMany({ where: { id: { in: ids } }, include: nodeInclude });
   const order = new Map(ids.map((id, i) => [id, i]));
   nodes.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
-  return NextResponse.json({ results: await serializeListed(nodes) });
+  return NextResponse.json({ results: await serializeListed(nodes) }, { headers: { "Cache-Control": "no-store" } });
 });

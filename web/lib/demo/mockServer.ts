@@ -134,9 +134,15 @@ function uniqueName(dir: string, name: string): string {
 
 const daysAgo = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString();
 const demoDevices = [
-  { id: "dev-desktop", name: "Study PC", platform: "windows", appVersion: "1.0.0", createdAt: daysAgo(40), lastSeenAt: new Date(Date.now() - 4 * 60_000).toISOString(), lastIp: "192.168.1.20", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
-  { id: "dev-tablet", name: "Tablet", platform: "android", appVersion: "1.0.0", createdAt: daysAgo(12), lastSeenAt: daysAgo(2), lastIp: "192.168.1.31", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
+  { id: "dev-desktop", name: "Study PC", platform: "windows", appVersion: "1.2.0", createdAt: daysAgo(40), lastSeenAt: new Date(Date.now() - 4 * 60_000).toISOString(), lastIp: "192.168.1.20", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
+  { id: "dev-tablet", name: "Tablet", platform: "android", appVersion: "1.1.0", createdAt: daysAgo(12), lastSeenAt: daysAgo(2), lastIp: "192.168.1.31", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
 ];
+const demoSessions = [
+  { id: "sess-browser-1", name: "Chrome · This browser", platform: "web", browser: "Chrome", os: "Windows", lastIp: "192.168.1.20", createdAt: daysAgo(3), lastSeenAt: new Date().toISOString(), expiresAt: daysAgo(-27), current: true, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
+];
+let demoHardwareProfile: "auto" | "eco" | "balanced" | "fast" = "auto";
+let demoScannerPaused = false;
+const demoBatchArtifacts = new Map<string, { files: string[]; dirs: string[] }>();
 
 // ─── router ──────────────────────────────────────────────────────────────────
 
@@ -370,9 +376,21 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   }
 
   if (p === "/fs/mkdir" && M("POST")) {
-    const { parentPath, name } = ctx.body as { parentPath: string; name: string };
+    const { parentPath, name, ifExists = "rename", batchId } = ctx.body as {
+      parentPath: string;
+      name: string;
+      ifExists?: "rename" | "reuse" | "conflict";
+      batchId?: string;
+    };
     if (!name || typeof parentPath !== "string") throw fail(400, "Invalid parameters");
-    const finalName = uniqueName(parentPath, name);
+    const wantedRel = parentPath ? `${parentPath}/${name}` : name;
+    const existing = findNode(wantedRel);
+    if (ifExists === "reuse" && existing) {
+      if (existing.type !== "DIRECTORY") throw fail(409, `"${name}" already exists as a file`);
+      return { success: true, path: wantedRel, name, created: false };
+    }
+    if (ifExists === "conflict" && existing) throw fail(409, `"${name}" already exists`);
+    const finalName = ifExists === "reuse" ? name : uniqueName(parentPath, name);
     const targetRel = parentPath ? `${parentPath}/${finalName}` : finalName;
     mutate((st) => {
       st.nodes.push({
@@ -383,7 +401,12 @@ function route(method: string, path: string, ctx: Ctx): unknown {
       });
       st.auditLogs.unshift({ id: nextId("audit"), userId: DEMO_OWNER_ID, action: "MKDIR", details: { path: targetRel }, timestamp: new Date().toISOString() });
     });
-    return { success: true, path: targetRel, name: finalName };
+    if (batchId) {
+      const b = demoBatchArtifacts.get(batchId) ?? { files: [], dirs: [] };
+      b.dirs.push(targetRel);
+      demoBatchArtifacts.set(batchId, b);
+    }
+    return { success: true, path: targetRel, name: finalName, created: true };
   }
 
   if (p === "/fs/trash" && M("GET")) {
@@ -536,9 +559,39 @@ function route(method: string, path: string, ctx: Ctx): unknown {
 
   // ── scan ──
   if (p === "/scan" && M("GET")) {
-    return { jobs: s.scanJobs.slice(0, 10), scannerStatus: s.scannerStatus };
+    const effective = demoHardwareProfile === "auto" ? "balanced" : demoHardwareProfile;
+    return {
+      jobs: s.scanJobs.slice(0, 10),
+      scannerStatus: demoScannerPaused ? "paused" : s.scannerStatus,
+      scannerOnline: true,
+      processing: { pending: 0, running: 0, failedLast24h: 0 },
+      hardware: {
+        cpuCount: 4,
+        ramMb: 8192,
+        detectedTier: "medium",
+        selectedProfile: demoHardwareProfile,
+        effectiveProfile: effective,
+        envPinned: false,
+        limits: {
+          workerConcurrency: effective === "eco" ? 1 : effective === "balanced" ? 2 : 3,
+          sharpThreads: effective === "eco" ? 1 : 2,
+          ffmpegThreads: effective === "eco" ? 1 : 2,
+          maxTranscodes: effective === "eco" ? 1 : 2,
+          uploadSettleMs: 5000,
+        },
+      },
+      uploadActivity: { activeUploads: 0, pausedByUser: demoScannerPaused, forced: false, waitingForUploads: false },
+    };
   }
   if (p === "/scan" && M("POST")) {
+    const action = typeof ctx.body.action === "string" ? ctx.body.action : "rescan";
+    if (action === "set_profile") {
+      const next = ctx.body.profile;
+      if (next === "auto" || next === "eco" || next === "balanced" || next === "fast") demoHardwareProfile = next;
+      return route("GET", "/api/scan", { body: {}, search: new URLSearchParams() });
+    }
+    if (action === "pause_processing") { demoScannerPaused = true; return { success: true, paused: true }; }
+    if (action === "resume_processing" || action === "process_now") { demoScannerPaused = false; return { success: true, paused: false }; }
     const totalFiles = visible(s.nodes).filter((n) => n.type === "FILE").length;
     const job = { id: nextId("scan"), type: "FULL_RESCAN" as const, status: "RUNNING" as const, requestedAt: new Date().toISOString(), startedAt: new Date().toISOString(), completedAt: null, error: null, processedFiles: 0, totalFiles };
     mutate((st) => { st.scanJobs.unshift(job); st.scannerStatus = "scanning"; });
@@ -692,15 +745,21 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   }
 
   // ── sharing (needs a real server; the demo reports it as off) ──
-  if (p === "/shares" && M("GET")) return { enabled: false, links: [] };
+  if (p === "/shares" && M("GET")) return { enabled: false, canViewAll: true, links: [] };
   if (p === "/settings/sharing" && M("GET")) return { enabled: false };
   if ((p === "/settings/sharing" && M("PUT")) || (p === "/shares" && M("POST"))) {
     throw fail(400, "Share links need a real Loom server — they aren't available in the demo.");
   }
 
   // ── devices (the Loom apps; pairing itself needs a real server) ──
-  if (p === "/devices" && M("GET")) return { devices: demoDevices };
-  if (seg[0] === "devices" && seg[1] && seg[1] !== "codes" && seg[1] !== "pair" && seg[1] !== "me" && seg[1] !== "web-login") {
+  if (p === "/devices" && M("GET")) return { devices: demoDevices, sessions: demoSessions };
+  if (seg[0] === "devices" && seg[1] === "sessions" && seg[2] && M("DELETE")) {
+    const idx = demoSessions.findIndex((x) => x.id === seg[2]);
+    if (idx === -1) throw fail(404, "Session not found");
+    demoSessions.splice(idx, 1);
+    return { success: true };
+  }
+  if (seg[0] === "devices" && seg[1] && seg[1] !== "codes" && seg[1] !== "pair" && seg[1] !== "me" && seg[1] !== "web-login" && seg[1] !== "login" && seg[1] !== "link") {
     const d = demoDevices.find((x) => x.id === seg[1]);
     if (!d) throw fail(404, "Device not found");
     if (M("PATCH")) {
@@ -719,7 +778,25 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   }
   if (seg[0] === "devices") throw fail(400, "Pairing an app needs a real Loom server — it isn't available in the demo.");
   if (p === "/client/info" && M("GET")) {
-    return { product: "loom", version: "demo", apiVersion: 1, instanceId: "demo", publicUrl: null, capabilities: [], upload: { chunkSize: DEMO_CHUNK_SIZE }, user: null, deviceId: null, lan: null };
+    return {
+      product: "loom",
+      version: "demo",
+      apiVersion: 1,
+      instanceId: "demo",
+      publicUrl: null,
+      capabilities: ["devices.v1", "devices.login.v1", "mkdir.ifExists.v1", "upload.wipe.v1", "network.speedtest.v1"],
+      upload: { chunkSize: DEMO_CHUNK_SIZE },
+      user: null,
+      deviceId: null,
+      lanConfigured: false,
+      lan: null,
+    };
+  }
+  if (p === "/network/ping" && M("GET")) {
+    return { ok: true, viaLan: false, clientIp: "192.168.1.20", serverVersion: "demo", ts: Date.now() };
+  }
+  if (p === "/network/speedtest" && M("POST")) {
+    return { ok: true, viaLan: false, bytes: 4 * 1024 * 1024, durationMs: 42, mbps: 800 };
   }
 
   // ── folder sizes / storage / text files (added with the v2 UI) ──
@@ -778,12 +855,39 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   }
 
   // ── chunked upload sessions (bytes are "sent" by the XHR shim in mockUpload.ts) ──
+  if (p === "/upload/wipe" && M("POST")) {
+    const batchId = typeof ctx.body.batchId === "string" ? ctx.body.batchId : "";
+    const sessionIds = Array.isArray(ctx.body.sessionIds) ? new Set(ctx.body.sessionIds.map(String)) : new Set<string>();
+    for (const id of sessionIds) demoUploadSessions.delete(id);
+    const art = batchId ? demoBatchArtifacts.get(batchId) : undefined;
+    let deletedFiles = 0;
+    let deletedDirs = 0;
+    if (art) {
+      mutate((st) => {
+        const gone = new Set([...art.files, ...art.dirs]);
+        const before = st.nodes.length;
+        st.nodes = st.nodes.filter((n) => !gone.has(n.relativePath));
+        deletedFiles = art.files.length;
+        deletedDirs = art.dirs.length;
+        if (before !== st.nodes.length) deletedFiles = Math.max(deletedFiles, 0);
+      });
+      demoBatchArtifacts.delete(batchId);
+    }
+    return { success: true, cancelledSessions: sessionIds.size, deletedFiles, deletedDirs };
+  }
   if (p === "/upload/sessions" && M("POST")) {
     const size = Number(ctx.body.size ?? 0);
     const relativePath = String(ctx.body.relativePath ?? "file");
     const destDir = String(ctx.body.destDir ?? "");
+    const batchId = typeof ctx.body.batchId === "string" ? ctx.body.batchId : null;
     const id = nextId("upload").replace(/[^a-z0-9]/gi, "");
     demoUploadSessions.set(id, { id, destDir, relativePath, size, received: 0, mimeType: String(ctx.body.mimeType ?? "") });
+    if (batchId) {
+      const b = demoBatchArtifacts.get(batchId) ?? { files: [], dirs: [] };
+      const full = destDir ? `${destDir}/${relativePath}` : relativePath;
+      b.files.push(full);
+      demoBatchArtifacts.set(batchId, b);
+    }
     return { id, destDir, relativePath, size, received: 0, chunkSize: DEMO_CHUNK_SIZE };
   }
   if (p === "/upload/sessions" && M("DELETE")) {

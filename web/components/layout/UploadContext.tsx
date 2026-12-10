@@ -38,12 +38,13 @@ import { resolveConflicts, type ConflictInfo } from "@/components/files/Collisio
 import { toast } from "@/components/ui/Toaster";
 import { hasNative, nativeUploadDropped, nativeUploadFiles } from "@/lib/client/native";
 import { confirmUpload } from "@/components/files/UploadConfirm";
-import { collectDroppedFiles, takeDropped } from "@/lib/client/drop";
+import { collectDroppedTree, takeDropped } from "@/lib/client/drop";
 
 export type UploadStatus = "pending" | "uploading" | "paused" | "finalizing" | "done" | "error" | "cancelled";
 
 export interface UploadEntry {
   id: string;
+  batchId: string;
   file: File;
   /** Path inside the destination (folder uploads include sub-folders) */
   relativePath: string;
@@ -75,7 +76,7 @@ export interface UnfinishedUpload {
 }
 
 interface UploadActions {
-  enqueueFiles: (files: { file: File; relativePath: string }[], destDir: string) => void;
+  enqueueFiles: (files: { file: File; relativePath: string }[], destDir: string, emptyDirs?: string[]) => void;
   /** Files and folders dropped on the page (call from the drop handler itself): asks first. */
   uploadDropped: (dt: DataTransfer, destDir: string) => void;
   cancelUpload: (id: string) => void;
@@ -84,7 +85,10 @@ interface UploadActions {
   resumeUpload: (id: string) => void;
   pauseAll: () => void;
   resumeAll: () => void;
+  /** Pause immediately and cancel remaining items while keeping completed files. */
   cancelAll: () => void;
+  /** Pause immediately, abort remaining items, and permanently delete files + new dirs created by current batches. */
+  wipeAll: () => Promise<{ deletedFiles: number; deletedDirs: number }>;
   retryUpload: (id: string) => void;
   dismissUpload: (id: string) => void;
   clearCompleted: () => void;
@@ -278,6 +282,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
                 size: file.size,
                 lastModified: file.lastModified,
                 mimeType: file.type,
+                batchId: entry.batchId,
               }),
             },
             ctrl.signal
@@ -443,50 +448,55 @@ export function UploadProvider({ children }: { children: ReactNode }) {
   }, [unfinished]);
 
   const enqueueFiles = useCallback(
-    (files: { file: File; relativePath: string }[], destDir: string) => {
-      if (files.length === 0) return;
+    (files: { file: File; relativePath: string }[], destDir: string, emptyDirs: string[] = []) => {
+      if (files.length === 0 && emptyDirs.length === 0) return;
       void (async () => {
-        // Ask first about files that already exist there (Replace / Skip /
-        // Keep both, "do this for all"). If the check itself fails, upload
-        // anyway: the server never overwrites, it adds a number instead.
+        const batchId = `web_${
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID().replace(/-/g, "").slice(0, 20)
+            : Math.random().toString(36).slice(2) + Date.now().toString(36)
+        }`;
         const list = files.map((f) => ({ ...f, relativePath: f.relativePath || f.file.name }));
         let decisions: Record<string, "skip" | "replace" | "keep_both"> = {};
         let fallback: "replace" | "keep_both" = "keep_both";
-        try {
-          await refreshUnfinished();
-          const conflicts: ConflictInfo[] = [];
-          for (let i = 0; i < list.length; i += 5000) {
-            const r = await fetch("/api/fs/conflicts", {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                op: "upload",
-                destDir,
-                files: list.slice(i, i + 5000).map((f) => ({ path: f.relativePath, size: f.file.size, lastModified: f.file.lastModified })),
-              }),
-            });
-            if (!r.ok) throw new Error(String(r.status));
-            conflicts.push(...((await r.json()) as { conflicts: ConflictInfo[] }).conflicts);
+        if (list.length > 0) {
+          try {
+            await refreshUnfinished();
+            const conflicts: ConflictInfo[] = [];
+            for (let i = 0; i < list.length; i += 5000) {
+              const r = await fetch("/api/fs/conflicts", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  op: "upload",
+                  destDir,
+                  files: list.slice(i, i + 5000).map((f) => ({ path: f.relativePath, size: f.file.size, lastModified: f.file.lastModified })),
+                }),
+              });
+              if (!r.ok) throw new Error(String(r.status));
+              conflicts.push(...((await r.json()) as { conflicts: ConflictInfo[] }).conflicts);
+            }
+            if (conflicts.length) {
+              const res = await resolveConflicts(conflicts, destDir ? destDir.split("/").pop()! : "Home");
+              if (!res) return; // cancelled: upload nothing
+              decisions = res.decisions;
+              if (res.defaultAction === "replace") fallback = "replace";
+            }
+          } catch {
+            /* see above */
           }
-          if (conflicts.length) {
-            const res = await resolveConflicts(conflicts, destDir ? destDir.split("/").pop()! : "Home");
-            if (!res) return; // cancelled: upload nothing
-            decisions = res.decisions;
-            if (res.defaultAction === "replace") fallback = "replace";
-          }
-        } catch {
-          /* see above */
         }
         const chosen = list.filter((f) => decisions[f.relativePath] !== "skip");
         const skipped = list.length - chosen.length;
         if (skipped) toast.info(`Skipped ${skipped} file${skipped === 1 ? "" : "s"} that already exist${skipped === 1 ? "s" : ""}.`);
-        if (chosen.length === 0) return;
+        if (chosen.length === 0 && emptyDirs.length === 0) return;
         const conflictOf = (f: { relativePath: string }) => {
           const d = decisions[f.relativePath];
           return d === "replace" || d === "keep_both" ? d : fallback;
         };
         if (
+          chosen.length > 0 &&
           hasNative("uploads.files") &&
           (await nativeUploadFiles(
             destDir,
@@ -496,9 +506,29 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         ) {
           return;
         }
+        for (const dirRel of emptyDirs) {
+          const clean = dirRel.replace(/^\/+|\/+$/g, "");
+          if (!clean) continue;
+          const idx = clean.lastIndexOf("/");
+          const subParent = idx === -1 ? "" : clean.slice(0, idx);
+          const name = idx === -1 ? clean : clean.slice(idx + 1);
+          const parentPath = destDir ? (subParent ? `${destDir}/${subParent}` : destDir) : subParent;
+          await fetch("/api/fs/mkdir", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ parentPath, name, ifExists: "reuse", batchId }),
+          }).catch(() => {});
+        }
+        if (chosen.length === 0) {
+          emitDirChange([destDir]);
+          toast.success("Created folder");
+          return;
+        }
         const added: UploadEntry[] = chosen.map((f) => {
           return {
             id: typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2),
+            batchId,
             file: f.file,
             relativePath: f.relativePath,
             destDir,
@@ -573,6 +603,65 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     for (const e of entries.current.values()) if (e.status === "pending" || e.status === "uploading" || e.status === "paused") cancelUpload(e.id);
   }, [cancelUpload]);
 
+  const wipeAll = useCallback(async () => {
+    pauseAll();
+    const list = [...entries.current.values()];
+    const activeBatches = [
+      ...new Set(
+        list
+          .filter((e) => e.status === "pending" || e.status === "uploading" || e.status === "paused" || e.status === "finalizing")
+          .map((e) => e.batchId)
+      ),
+    ];
+    if (activeBatches.length === 0) return { deletedFiles: 0, deletedDirs: 0 };
+    const activeBatchSet = new Set(activeBatches);
+    const sessionIds: string[] = [];
+    const resume = loadResumeMap();
+
+    for (const e of list) {
+      if (!activeBatchSet.has(e.batchId)) continue;
+      if (e.status === "pending" || e.status === "uploading" || e.status === "paused") {
+        pausing.current.delete(e.id);
+        controllers.current.get(e.id)?.abort();
+        queue.current = queue.current.filter((q) => q !== e.id);
+      }
+      const k = resumeKey(e);
+      const sid = resume[k];
+      if (sid) {
+        sessionIds.push(sid);
+        activeSessions.current.delete(sid);
+        saveResume(k, null);
+      }
+    }
+
+    let deletedFiles = 0;
+    let deletedDirs = 0;
+    for (const batchId of activeBatches) {
+      const r = await fetch("/api/upload/wipe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId, sessionIds }),
+      }).catch(() => null);
+      if (r?.ok) {
+        const d = (await r.json()) as { deletedFiles?: number; deletedDirs?: number };
+        deletedFiles += d.deletedFiles ?? 0;
+        deletedDirs += d.deletedDirs ?? 0;
+      }
+    }
+
+    setUploads((prev) => {
+      const batchSet = new Set(activeBatches);
+      for (const u of prev) {
+        if (batchSet.has(u.batchId)) entries.current.delete(u.id);
+      }
+      return prev.filter((u) => !batchSet.has(u.batchId));
+    });
+    emitDirChange(["*"]);
+    window.dispatchEvent(new Event("loom-refresh"));
+    return { deletedFiles, deletedDirs };
+  }, [pauseAll]);
+
   const uploadDropped = useCallback(
     (dt: DataTransfer, destDir: string) => {
       // Read the drop now: the browser forgets its contents once the drop event is over.
@@ -594,12 +683,12 @@ export function UploadProvider({ children }: { children: ReactNode }) {
           if (!ok) return;
           if (await nativeUploadDropped(destDir, dropped.items.map((i) => ({ name: i.name, kind: i.isDirectory ? "folder" : "file" })), dropped.files)) return;
           // The app didn't take them: upload from this page instead (already confirmed).
-          const list = await collectDroppedFiles(dropped);
-          if (list.length) enqueueFiles(list, destDir);
+          const { files: list, emptyDirs } = await collectDroppedTree(dropped);
+          if (list.length || emptyDirs.length) enqueueFiles(list, destDir, emptyDirs);
           return;
         }
-        const list = await collectDroppedFiles(dropped);
-        if (list.length === 0) return;
+        const { files: list, emptyDirs } = await collectDroppedTree(dropped);
+        if (list.length === 0 && emptyDirs.length === 0) return;
         const folders = dropped.items.filter((i) => i.isDirectory).length;
         const ok = await confirmUpload({
           destLabel,
@@ -610,7 +699,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
           folderSizesKnown: true,
           filesInFolders: folders > 0,
         });
-        if (ok) enqueueFiles(list, destDir);
+        if (ok) enqueueFiles(list, destDir, emptyDirs);
       })();
     },
     [enqueueFiles]
@@ -680,13 +769,14 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       pauseAll,
       resumeAll,
       cancelAll,
+      wipeAll,
       retryUpload,
       dismissUpload,
       clearCompleted,
       setVisible,
       discardUnfinished,
     }),
-    [enqueueFiles, uploadDropped, cancelUpload, pauseUpload, resumeUpload, pauseAll, resumeAll, cancelAll, retryUpload, dismissUpload, clearCompleted, discardUnfinished]
+    [enqueueFiles, uploadDropped, cancelUpload, pauseUpload, resumeUpload, pauseAll, resumeAll, cancelAll, wipeAll, retryUpload, dismissUpload, clearCompleted, discardUnfinished]
   );
   const state = useMemo<UploadState>(() => ({ uploads, isVisible, unfinished }), [uploads, isVisible, unfinished]);
 

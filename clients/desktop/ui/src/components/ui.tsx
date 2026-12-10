@@ -132,7 +132,7 @@ export function Dialog({ title, children, footer, onClose, wide }: { title: stri
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
-    ref.current?.querySelector<HTMLElement>("button, [href], input, select")?.focus();
+    ref.current?.querySelector<HTMLElement>("[data-autofocus], input, select, button, [href]")?.focus();
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
   return (

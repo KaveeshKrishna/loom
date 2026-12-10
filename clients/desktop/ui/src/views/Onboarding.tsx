@@ -8,12 +8,14 @@ import { ArrowRight, Check, Loader2, ShieldCheck, X } from "lucide-react";
 import { api, listen } from "../lib/ipc";
 import { Button, LoomMark } from "../components/ui";
 
-type Step = { kind: "server" } | { kind: "approve"; code: string } | { kind: "done" } | { kind: "stopped"; reason: "denied" | "expired" };
+type Step = { kind: "server" } | { kind: "method" } | { kind: "approve"; code: string } | { kind: "done" } | { kind: "stopped"; reason: "denied" | "expired" };
 
 export function Onboarding() {
   const [step, setStep] = useState<Step>({ kind: "server" });
   const [url, setUrl] = useState("https://");
   const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -42,8 +44,33 @@ export function Onboarding() {
         return;
       }
       setUrl(check.url);
-      const p = await api.startPairing(check.url, name.trim() || "Windows PC");
+      setStep({ kind: "method" });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const approveInBrowser = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const p = await api.startPairing(url, name.trim() || "Windows PC");
       setStep({ kind: "approve", code: p.checkCode });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signInWithPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.loginWithPassword(url, email.trim(), password, name.trim() || "Windows PC");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -98,6 +125,54 @@ export function Onboarding() {
           </form>
         )}
 
+        {step.kind === "method" && (
+          <div className="space-y-4">
+            <form onSubmit={signInWithPassword} className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-[13px] font-medium">Email</span>
+                <input
+                  autoFocus
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="selectable h-9 w-full rounded-md border border-[hsl(var(--border-strong))] bg-[hsl(var(--surface))] px-3 text-sm outline-none focus:border-[hsl(var(--primary))] focus:ring-2 focus:ring-[hsl(var(--primary)/0.25)]"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-[13px] font-medium">Password</span>
+                <input
+                  type="password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="selectable h-9 w-full rounded-md border border-[hsl(var(--border-strong))] bg-[hsl(var(--surface))] px-3 text-sm outline-none focus:border-[hsl(var(--primary))] focus:ring-2 focus:ring-[hsl(var(--primary)/0.25)]"
+                />
+              </label>
+              {error && (
+                <p role="alert" className="text-[13px] text-[hsl(var(--danger))]">
+                  {error}
+                </p>
+              )}
+              <Button type="submit" variant="primary" className="h-9 w-full" disabled={busy || !email || !password}>
+                {busy ? <Loader2 size={16} className="animate-spin" /> : <ArrowRight size={16} />}
+                Sign in with email
+              </Button>
+            </form>
+            <div className="relative py-1 text-center text-xs text-[hsl(var(--muted-foreground))]">
+              <span className="bg-[hsl(var(--background))] px-2 relative z-10">or</span>
+              <div className="absolute inset-x-0 top-1/2 border-t border-[hsl(var(--border))]" />
+            </div>
+            <Button variant="secondary" className="h-9 w-full" disabled={busy} onClick={approveInBrowser}>
+              Approve in Loom window
+            </Button>
+            <Button variant="ghost" className="h-8 w-full" onClick={() => { setError(null); setStep({ kind: "server" }); }}>
+              Change address
+            </Button>
+          </div>
+        )}
+
         {step.kind === "approve" && (
           <div className="space-y-5 text-center">
             <p className="text-sm text-[hsl(var(--muted-foreground))]">
@@ -148,7 +223,7 @@ export function Onboarding() {
             <p className="text-sm text-[hsl(var(--muted-foreground))]">
               {step.reason === "denied" ? "This PC wasn't allowed." : "The request expired before it was allowed."}
             </p>
-            <Button variant="primary" className="h-9 w-full" onClick={() => connect()}>
+            <Button variant="primary" className="h-9 w-full" onClick={() => { setError(null); approveInBrowser(); }}>
               Try again
             </Button>
           </div>

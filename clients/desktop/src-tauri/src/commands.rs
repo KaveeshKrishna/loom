@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use loom_engine::{BatchId, BatchView, ConflictView, ItemId, ItemView, OnConflict, RemoteEntry, Snapshot, UploadSource};
+use loom_engine::{BatchId, BatchView, ConflictView, ItemId, ItemView, NetworkTestReport, OnConflict, RemoteEntry, Snapshot, UploadSource, WipeOutcome};
 use serde::Serialize;
 use sha2::Digest;
 use tauri::{Emitter, Manager, State};
@@ -23,10 +23,10 @@ fn engine(a: &AppRef) -> R<loom_engine::Engine> {
 
 pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
-        app_state, check_server, start_pairing, cancel_pairing, sign_out, snapshot, batches, items, conflicts, decide, pause, resume, cancel, retry,
+        app_state, check_server, start_pairing, login_with_password, cancel_pairing, sign_out, snapshot, batches, items, conflicts, decide, pause, resume, cancel, cancel_wipe, retry,
         remove_batch, clear_finished, pick_upload, list_folder, create_folder, pending_upload, confirm_upload, cancel_pending_upload,
         recent_destinations, settings, set_settings, choose_download_dir, open_main, open_transfers, reveal, open_logs, close_window, take_review,
-        server_status, reload_loom, close_mini, update_info, check_updates, install_update
+        server_status, reload_loom, close_mini, update_info, check_updates, install_update, test_network
     ]
 }
 
@@ -200,6 +200,55 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
 }
 
 #[tauri::command]
+async fn login_with_password(a: State<'_, AppRef>, url: String, email: String, password: String, device_name: String) -> R<()> {
+    let a = a.inner().clone();
+    let url = normalize_url(&url).ok_or("That isn't a web address.")?;
+    let mut raw = [0u8; 32];
+    rand::Rng::fill(&mut rand::thread_rng(), &mut raw);
+    let token = format!("loomd_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
+    let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
+    let name = if device_name.trim().is_empty() { crate::config::default_device_name() } else { device_name.trim().to_string() };
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
+    let res = client
+        .post(format!("{url}/api/devices/login"))
+        .json(&serde_json::json!({
+            "email": email.trim(),
+            "password": password,
+            "name": name,
+            "platform": "windows",
+            "appVersion": VERSION,
+            "tokenHash": token_hash,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Can't reach Loom: {e}"))?;
+    let status = res.status();
+    let body: serde_json::Value = res.json().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(body.get("error").and_then(|e| e.as_str()).unwrap_or("Invalid email or password").to_string());
+    }
+    {
+        let mut c = a.config.lock().unwrap();
+        c.server_url = Some(url.clone());
+        c.device_name = name;
+        c.device_id = body["device"]["id"].as_str().map(String::from);
+        c.user = Some(UserInfo {
+            name: body["user"]["name"].as_str().unwrap_or_default().into(),
+            email: body["user"]["email"].as_str().unwrap_or_default().into(),
+        });
+        c.save(&a.config_path);
+    }
+    if !secret::set(&url, &token) {
+        return Err("Could not save device credentials in Windows Credential Manager".into());
+    }
+    crate::start_engine(&a).await;
+    crate::apply_windows_settings(&a);
+    let _ = a.handle.emit("pairing", "approved");
+    crate::main_window::reload_main(&a, None);
+    Ok(())
+}
+
+#[tauri::command]
 fn cancel_pairing(a: State<AppRef>) {
     if let Some(t) = a.pairing.lock().unwrap().take() {
         t.abort();
@@ -285,6 +334,25 @@ fn resume(a: State<AppRef>, batch_id: Option<BatchId>) -> R<()> {
 #[tauri::command]
 async fn cancel(a: State<'_, AppRef>, batch_id: BatchId, item_id: Option<ItemId>) -> R<()> {
     engine(&a)?.cancel(batch_id, item_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_wipe(a: State<'_, AppRef>, batch_id: BatchId, wipe: bool) -> R<WipeOutcome> {
+    let out = engine(&a)?.cancel_mode(batch_id, None, wipe).await.map_err(|e| e.to_string())?;
+    crate::main_window::notify_page_refresh(a.inner());
+    Ok(out)
+}
+
+#[tauri::command]
+async fn test_network(a: State<'_, AppRef>) -> R<NetworkTestReport> {
+    let report = engine(&a)?.api().network_test().await.map_err(|e| e.to_string())?;
+    let api_cfg = engine(&a)?.api().config();
+    {
+        let mut c = a.config.lock().unwrap();
+        c.lan = api_cfg.lan;
+        c.save(&a.config_path);
+    }
+    Ok(report)
 }
 
 #[tauri::command]

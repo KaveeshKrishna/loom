@@ -38,17 +38,43 @@ export interface LoomEvent {
 
 type Listener = (ev: LoomEvent) => void;
 
+/** Return `dirs` plus every ancestor directory up to "" (root). */
+export function withAncestorDirs(dirs: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of dirs) {
+    if (raw === "*") {
+      out.add("*");
+      continue;
+    }
+    let cur = raw;
+    while (true) {
+      out.add(cur);
+      if (!cur) break;
+      const idx = cur.lastIndexOf("/");
+      cur = idx === -1 ? "" : cur.slice(0, idx);
+    }
+  }
+  return [...out];
+}
+
 /** Publish a change. Never throws — live updates are best-effort. */
-export async function publishChange(dirs: string[], nodeIds?: string[]): Promise<void> {
-  const payload: LoomEvent = { type: "changed", dirs: [...new Set(dirs)] };
+export async function publishChange(dirs: string[], nodeIds?: string[], reason?: string): Promise<void> {
+  const unique = [...new Set(dirs)];
+  const payload: LoomEvent = { type: "changed", dirs: unique.length > 40 ? ["*"] : unique };
   if (nodeIds?.length) payload.nodeIds = nodeIds.slice(0, 50);
+  if (reason) payload.reason = reason;
   await publish(payload);
+}
+
+/** Publish a change for `dirs` and all ancestor folders so counts/sizes update live. */
+export async function publishTreeChange(dirs: string[], nodeIds?: string[], reason?: string): Promise<void> {
+  await publishChange(withAncestorDirs(dirs), nodeIds, reason);
 }
 
 export async function publish(ev: LoomEvent): Promise<void> {
   let json = JSON.stringify(ev);
-  // NOTIFY payloads must stay under 8000 bytes.
-  if (json.length > 7500) json = JSON.stringify({ type: ev.type, dirs: ev.dirs?.slice(0, 20) });
+  // NOTIFY payloads must stay under 8000 bytes; fall back to wildcard so no root/parent gets dropped.
+  if (json.length > 7500) json = JSON.stringify({ type: ev.type, dirs: ["*"], ...(ev.reason ? { reason: ev.reason } : {}) });
   await prisma.$executeRaw`SELECT pg_notify('loom_events', ${json})`.catch(() => {});
 }
 

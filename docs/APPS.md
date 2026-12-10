@@ -15,9 +15,9 @@ These links always give the newest version; Loom's **Devices** page has the same
 
 1. Download `Loom_…_x64-setup.exe` and run it. It installs for your Windows user only, without asking for administrator rights. The app isn't code-signed, so Windows may warn about an unknown publisher the first time: choose **More info**, then **Run anyway**.
 2. Enter your Loom's address, e.g. `https://loom.example.com`, and a name for this PC.
-3. Loom opens in a window, with the app's sign-in window kept in front of it. Sign in if it asks, check that the page shows the same code as the sign-in window, and choose **Allow**.
+3. Choose any sign-in method: **Approve in browser** (sign in and confirm the six-digit code), **Sign in with email & password** directly, or **Use a pairing code**.
 
-That's it. The PC now appears in Loom under **Devices**, where you can rename it or remove it. Removing it signs the app out immediately.
+That's it. The PC now appears in Loom under **Devices** for that account, where any user can rename or remove their own devices. Removing it signs the app out immediately.
 
 ### What it does
 
@@ -25,7 +25,7 @@ That's it. The PC now appears in Loom under **Devices**, where you can rename it
 - **When Loom is restarting or offline**, the window shows "Can't reach Loom", checks every few seconds and brings Loom back by itself, at the folder you were in. **Reload now** tries straight away, and the tray menu has **Reload Loom**.
 - **This PC** in Loom's sidebar opens the app's **Transfers** (with a count of what's in progress) and **App settings**. They open in front of Loom and stay with its window. The same entries are in the menu under your name, and in the tray icon's menu.
 - **Transfers that don't stop.** Close the window, and Loom keeps running in the notification area (bottom right of the taskbar). Shut down or restart the PC, and unfinished transfers continue from where they were the next time Loom starts. Network trouble never fails a transfer: it waits and tries again by itself.
-- **The Transfers window** (tray icon › Transfers, or the progress pill in Loom) lists every upload and download with its speed and time left. You can pause, resume, cancel or retry each one, or everything at once. Minimizing it turns it into a small floating bar with the overall progress, which you can drag anywhere; its buttons pause or resume everything and open the full window again.
+- **The Transfers window** (tray icon › Transfers, or the progress pill in Loom) lists every upload and download with its speed and time left. You can pause, resume (including individually from **Paused**), cancel or retry each one, or everything at once. Cancelling pauses the transfer first and lets you keep already uploaded files (default) or **Wipe everything uploaded** (requires Loom 2.3.0). Minimizing it turns it into a small floating bar with the overall progress, which you can drag anywhere; its buttons pause or resume everything and open the full window again.
 - **Upload from File Explorer.** Right-click files or folders and choose **Upload to Loom** (on Windows 11, under **Show more options**), or **Send to › Loom**. Pick the folder in Loom, and what to do if a file with the same name is already there.
 - **Name conflicts** work like in Windows: Replace (the old file goes to Loom's Trash for 15 days), Skip, or Keep both (the new one gets a number), for one file or all of them.
 - **Fast at home.** If your server offers LAN access (below), the app sends files straight to it over your home network instead of out to the internet and back. The Transfers window shows **Direct** when it does.
@@ -33,7 +33,7 @@ That's it. The PC now appears in Loom under **Devices**, where you can rename it
 
 ### Settings
 
-Settings are in the Transfers window: how many files and parts of files move at once, a speed limit, keeping the PC awake while transferring, using the home network, where downloads go, starting Loom when you sign in to Windows, the File Explorer options, and updates. **Settings › About › Logs** opens the app's log folder (`%LOCALAPPDATA%\app.loom.desktop\logs`) if something goes wrong.
+Settings are in the Transfers window: how many files and parts of files move at once, a speed limit, keeping the PC awake while transferring, using the home network plus a built-in **Home network & speed test** (to verify LAN reachability and measure live throughput), where downloads go, starting Loom when you sign in to Windows, the File Explorer options, and updates. **Settings › About › Logs** opens the app's log folder (`%LOCALAPPDATA%\app.loom.desktop\logs`) if something goes wrong.
 
 ### Updates
 
@@ -55,7 +55,7 @@ Uninstall Loom from Windows Settings › Apps. That also removes "Upload to Loom
 
 1. On your phone or tablet, open Loom's **Devices** page and choose **Loom for Android**, or use the link above. Open the downloaded `Loom-Android.apk`. The first time, Android asks you to allow installing apps from your browser.
 2. Open Loom, enter your Loom's address (e.g. `loom.example.com`) and choose **Continue**.
-3. Either choose **Sign in**: Loom's page opens in the app; sign in if it asks, check that it shows the same code as the bar above it, and choose **Allow**. Or choose **Use a pairing code** (or **Scan a pairing code** on the first screen): in Loom on another device, open **Devices › Show pairing code** and scan the QR code or type the code.
+3. Choose any sign-in method: **Approve in browser** (confirm the six-digit bar code and tap **Allow**), **Sign in with email & password** directly, or **Use a pairing code** / **Scan a pairing code** (QR code on another device under **Devices › Show pairing code**).
 
 The phone or tablet then appears in Loom under **Devices**, where you can rename or remove it.
 
@@ -65,7 +65,7 @@ Loom shows its pages with Android System WebView, which updates through the Play
 
 - **All of Loom, made for touch.** The app shows your Loom and hands uploads and downloads to its own transfer manager. **New › Upload files** or **Upload folder** opens Android's file or folder picker; folders keep their structure.
 - **Transfers that finish.** Uploads and downloads continue with the app closed and the screen off, and after a restart or a lost connection they pick up where they were; a file is never sent twice. A notification shows the progress, with **Pause** and **Resume**. On Android 14 and later this uses Android's transfer jobs, which have no time limit. The first upload asks to let Loom run in the background without battery limits: allow it for big uploads.
-- **A bar under Loom** shows what's in progress; tap it for **Transfers**, where you can pause, resume, cancel or retry each transfer, see its files, and decide about files whose names are already taken (Replace, Skip or Keep both, for one or all).
+- **A bar under Loom** shows what's in progress; tap it for **Transfers**, where you can pause, resume (individually or from the **Paused** filter), cancel or retry each transfer, see its files, and decide about files whose names are already taken (Replace, Skip or Keep both, for one or all). Cancelling an upload pauses it immediately so you can choose **Cancel & keep uploaded** or **Wipe everything uploaded** cleanly.
 - **Share › Loom** from Photos, Files or any other app: choose the folder, and the files upload in the background. Touch and hold Loom's icon for **Upload** (pick files, then the folder) and **Transfers**.
 - **Tablets.** On wide screens Transfers opens beside Loom instead of over it. In split screen you can drag files from another app onto Loom: it asks first, then uploads them into the folder on screen.
 - **Fast at home**, like the Windows app: with LAN access (below), transfers go straight to your server on the home network and switch back to the internet when you leave. **Wi-Fi only** in Settings makes transfers wait for Wi-Fi instead of using mobile data.
@@ -74,7 +74,7 @@ Loom shows its pages with Android System WebView, which updates through the Play
 
 ### Settings and updates
 
-Settings (under your name in Loom, or **This device** in the sidebar) has the account, how many files move at once, a speed limit, Wi-Fi only, the home network, background and notification permissions, and updates.
+Settings (under your name in Loom, or **This device** in the sidebar) has the account, how many files move at once, a speed limit, Wi-Fi only, the home network toggle plus **Home network & speed test**, background and notification permissions, and updates.
 
 The app updates itself from this project's GitHub releases with the same choices as Windows: **Download automatically, ask to install** (the default), **Install automatically** (when nothing is being transferred), or **Only tell me**. It checks every 6 hours and in **Settings › Updates › Check now**. The first update asks you to allow Loom to install apps; on Android 12 and later, updates after that can install without asking. An update is only installed when it's signed with the same key as the installed app.
 
@@ -115,6 +115,14 @@ Uploads from home go through your internet connection twice when Loom is behind 
 - It starts a small extra service (`loom-lan`) that serves Loom over HTTPS on that address, only to the apps: browsers get a short message, and there's no sign-in page on it.
 - Its certificate comes from a private certificate authority the script creates once in `data/lan-pki` (back that folder up). Paired apps receive the authority's certificate over your normal HTTPS address and trust it for the LAN address only, so nothing on your network can impersonate the server.
 - Give the server a fixed address in your router (a DHCP reservation), or run `enable` again after it changes. Apps pick up the new address by themselves.
-- The apps check the LAN address every minute and whenever an upload stalls. Away from home they simply use your normal address.
+- The apps check the LAN address every minute and when needed, tolerating brief transient drops, and let you run a **Home network & speed test** directly in Settings across Web, Windows, and Android. Away from home they simply use your normal address.
+
+### Multi-router or mesh extender home networks
+
+If your server is plugged into one router (e.g., a secondary router or Wi-Fi extender) while your phone or laptop connects to another router or band and transfers fall back to slow Internet speeds:
+
+1. **Avoid double-NAT / isolated subnets.** Put the secondary router or extender into **Access Point (AP) / Bridge mode** so all devices share one router LAN subnet (`192.168.x.x`) and can reach the server's LAN IP directly.
+2. **Check the server firewall.** Ensure TCP port `8443` (or your `LOOM_LAN_PORT`) allows traffic from your local subnet (`./scripts/lan.sh status` checks UFW and firewalld automatically).
+3. **Verify in Settings.** Open **Settings → Network** (or **Home network & speed test** in Windows / Android) and run the speed test to confirm `Route: Direct Home Network (LAN)` rather than `Internet`.
 
 Details are in [Configuration → LAN access](CONFIGURATION.md#lan-access-for-the-apps).

@@ -12,10 +12,13 @@ import { cleanDeviceName, deviceJson, removeDevice } from "@/lib/devices";
 export const GET = route(async () => {
   const user = await requireDevice();
   const device = await prisma.device.findUniqueOrThrow({ where: { id: user.deviceId } });
-  return NextResponse.json({
-    device: deviceJson(device, device.id),
-    user: { id: user.id, name: user.name, email: user.email, role: user.role },
-  });
+  return NextResponse.json(
+    {
+      device: deviceJson(device, device.id),
+      user: { id: user.id, name: user.name, email: user.email, role: user.role },
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 });
 
 export const PATCH = route(async (req) => {
@@ -25,7 +28,7 @@ export const PATCH = route(async (req) => {
   if (typeof body.appVersion === "string" && /^[\w.+-]{1,40}$/.test(body.appVersion)) data.appVersion = body.appVersion;
   if (body.name !== undefined) data.name = cleanDeviceName(body.name);
   const device = await prisma.device.update({ where: { id: user.deviceId }, data });
-  return NextResponse.json({ device: deviceJson(device, device.id) });
+  return NextResponse.json({ device: deviceJson(device, device.id) }, { headers: { "Cache-Control": "no-store" } });
 });
 
 export const DELETE = route(async () => {

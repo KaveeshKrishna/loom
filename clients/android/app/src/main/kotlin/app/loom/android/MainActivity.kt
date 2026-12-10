@@ -183,6 +183,11 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (signedIn) web?.triggerRefresh()
+    }
+
     override fun onDestroy() {
         web?.view?.destroy()
         super.onDestroy()
@@ -217,6 +222,7 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
             initialServer = pair?.first ?: app.config.serverUrl,
             initialCode = pair?.second,
             onApprove = { server -> approve(server) },
+            onLoginPassword = { server, email, password -> loginPassword(server, email, password) },
             onRedeem = { server, code -> redeem(server, code) },
             onScan = { screen = Screen.Scan },
         )
@@ -248,6 +254,15 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
 
     private suspend fun redeem(server: String, code: String): String? =
         when (val r = Pairing.redeem(server, code, app.config.deviceName)) {
+            is Pairing.Result.Approved -> {
+                signedInAs(server, r)
+                null
+            }
+            is Pairing.Result.Failed -> r.message
+        }
+
+    private suspend fun loginPassword(server: String, email: String, password: String): String? =
+        when (val r = Pairing.loginWithPassword(server, email, password, app.config.deviceName)) {
             is Pairing.Result.Approved -> {
                 signedInAs(server, r)
                 null
@@ -290,6 +305,9 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         lifecycleScope.launch { w.requests.collect { it?.let { r -> w.requests.value = null; onRequest(r) } } }
         lifecycleScope.launch {
             app.engine.collectLatest { e -> e?.snapshot?.collect { s -> w.bridge.transfers(s) } }
+        }
+        lifecycleScope.launch {
+            app.pageRefresh.collect { w.triggerRefresh() }
         }
     }
 
@@ -339,7 +357,7 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         AnimatedVisibility(visible = screen != Screen.Loom && !side) {
             Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = MaterialTheme.colorScheme.surface) {
                 when (val s = screen) {
-                    Screen.Transfers -> TransfersScreen(e, wide, onBack = { screen = Screen.Loom }, onShowInLoom = { screen = Screen.Loom; w.openFolder(it) })
+                    Screen.Transfers -> TransfersScreen(e, wide, onBack = { screen = Screen.Loom; w.triggerRefresh() }, onShowInLoom = { screen = Screen.Loom; w.openFolder(it) })
                     Screen.Settings -> SettingsScreen(app, onBack = { screen = Screen.Loom }, onSignOut = ::signOut)
                     is Screen.Destination -> DestinationPicker(e, app.config.lastFolder, Format.items(s.uris.size), onCancel = { screen = Screen.Loom }) { dest ->
                         screen = Screen.Loom

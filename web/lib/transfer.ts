@@ -30,7 +30,7 @@ import {
 } from "./fs-guard";
 import { isLoomTempName } from "./fs-journal";
 import { copyItem, moveItem, lstatOrNull, sameFile, type OpResult, type ProgressFn } from "./file-ops";
-import { publishChange } from "./events";
+import { publishTreeChange } from "./events";
 import { badRequest, forbidden, type SessionUser } from "./http";
 
 export type FileAction = "skip" | "replace" | "keep_both";
@@ -364,5 +364,5 @@ async function removeIfEmpty(rel: string, abs: string) {
     return;
   }
   await prisma.fileNode.deleteMany({ where: { relativePath: rel, inTrash: false } });
-  await publishChange([parentOf(rel)]);
+  await publishTreeChange([parentOf(rel)]);
 }

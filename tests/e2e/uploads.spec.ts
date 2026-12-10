@@ -95,11 +95,56 @@ test("uploads can be paused, resumed and cancelled", async ({ page }) => {
   await panel.getByRole("button", { name: /Resume/ }).first().click();
   await expect(panel.getByText(/1 upload complete/)).toBeVisible({ timeout: 30_000 });
 
-  // Cancel all stops the next one for good.
+  // Cancel all pauses immediately and opens the confirmation dialog (Keep uploaded focused by default).
   await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([{ name: `cancelled-${Date.now()}.bin`, mimeType: "application/octet-stream", buffer: big }]);
   await expect(panel.getByText(/Uploading 1 file/)).toBeVisible();
   await panel.getByRole("button", { name: "Cancel all" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const keepBtn = dialog.getByRole("button", { name: "Cancel & keep uploaded" });
+  await expect(keepBtn).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeHidden();
   await expect(panel.getByText("Cancelled", { exact: true })).toBeVisible();
+});
+
+test("cancelling and choosing Wipe removes newly uploaded files and new folders while keeping pre-existing ones", async ({ page }) => {
+  await page.route(/\/api\/upload\/sessions\/[^/?]+\?offset=/, async (route) => {
+    await new Promise((r) => setTimeout(r, 700));
+    await route.continue();
+  });
+  const stamp = Date.now();
+  const wipeFolder = `WipeTree-${stamp}`;
+  const preFile = `pre-${stamp}.txt`;
+  await page.goto("/files/Documents");
+  await expect(page.getByText("Notes.txt")).toBeVisible();
+
+  await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles([{ name: preFile, mimeType: "text/plain", buffer: Buffer.from("stay") }]);
+  await expect(page.getByText(/1 upload complete/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(`[aria-label="${preFile}"]`).first()).toBeVisible();
+
+  const panel = page.getByRole("region", { name: "Uploads" });
+  await panel.getByRole("button", { name: "Clear" }).click();
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loom-wipe-"));
+  fs.mkdirSync(path.join(root, wipeFolder, "SubEmpty"), { recursive: true });
+  fs.writeFileSync(path.join(root, wipeFolder, "SubEmpty", "small.txt"), "remove-me");
+  fs.writeFileSync(path.join(root, wipeFolder, "big.bin"), Buffer.alloc(6 * 1024 * 1024, 3));
+
+  await page.locator('input[type="file"][webkitdirectory]').setInputFiles(path.join(root, wipeFolder));
+  await expect(panel.getByText(/small\.txt/)).toBeVisible({ timeout: 15_000 });
+  await expect(panel.getByText(/Uploaded · 9 B/)).toBeVisible({ timeout: 15_000 });
+
+  await panel.getByRole("button", { name: "Cancel all" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Wipe everything uploaded" }).click();
+  await expect(dialog).toBeHidden({ timeout: 15_000 });
+
+  await page.reload();
+  await expect(page.locator(`[aria-label="${preFile}"]`).first()).toBeVisible();
+  await expect(page.locator(`[aria-label="${wipeFolder}"]`)).toHaveCount(0);
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test("when Loom can't be reached the page says so, and recovers by itself", async ({ page }) => {

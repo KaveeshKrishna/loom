@@ -13,7 +13,7 @@ import { MEDIA_ROOT } from "./path-security";
 import { recoverStaleEntries } from "./fs-journal";
 import { ensureDirectoryNodes, upsertFileNodeFromDisk } from "./node-index";
 import { queueProcessFile, notifyScanner } from "./jobs";
-import { publishChange } from "./events";
+import { publishTreeChange } from "./events";
 import { parentOf } from "./fs-guard";
 
 export async function recoverOnStartup(): Promise<void> {
@@ -33,7 +33,7 @@ export async function recoverOnStartup(): Promise<void> {
       await ensureDirectoryNodes(parentOf(rel));
       const node = await upsertFileNodeFromDisk(rel);
       if (await queueProcessFile(node, session?.userId ?? null)) await notifyScanner();
-      await publishChange([parentOf(rel)], [node.id]);
+      await publishTreeChange([parentOf(rel)], [node.id]);
     },
     async dropUploadSession(sessionId) {
       await prisma.uploadSession.deleteMany({ where: { id: sessionId } });

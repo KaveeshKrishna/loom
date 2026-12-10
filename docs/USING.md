@@ -7,9 +7,9 @@ A tour of what you can do once Loom is running. For installation see [INSTALLATI
 Drag files or whole folders onto any folder view, or use **New → Upload files / Upload folder**. Dropping files onto a folder tile uploads them into that folder. Loom asks before uploading anything you dropped ("Upload 3 files to Photos?"), so a stray drop never starts an upload.
 
 - **Progress.** The upload panel in the corner shows overall progress, speed and time remaining. You can minimize it to a small pill that keeps showing progress; click the pill to bring the panel back.
-- **Pause, resume, cancel.** Pause or cancel each file in the panel, or use **Pause all**, **Resume all** and **Cancel all**. A paused upload keeps what was already sent and continues from there.
-- **"Uploaded" means stored.** A file is marked Uploaded as soon as every byte is safely on disk and verified. Its thumbnail appears a few seconds later ("preview generating in background").
-- **New folders appear by themselves.** Uploading a folder shows it in the folder you're looking at as soon as its first file arrives; files appear as they finish, also when someone else (or a Loom app) uploads.
+- **Pause, resume, cancel.** Pause or cancel each file in the panel, or use **Pause all**, **Resume all** and **Cancel all**. A paused upload keeps what was already sent and continues from there. Cancelling pauses the upload first and asks whether to **Cancel & keep uploaded** (selected by default on Enter) or **Wipe everything uploaded** to permanently delete newly uploaded files and newly created empty folders immediately (pre-existing folders are never touched).
+- **"Uploaded" means stored.** A file is marked Uploaded as soon as every byte is safely on disk and verified. Loom automatically defers heavy thumbnail and preview generation while uploads are running so transfers stay fast, then processes them gently in the background.
+- **New folders appear by themselves.** Uploading nested folders reuses existing folder paths without creating duplicate `(1)` clones, and announces parent folders live so open views update straight away without reloading or restarting apps.
 - **Interruptions.** If your connection drops, uploads retry on their own. If you close the tab or the server loses power, the upload panel lists the unfinished uploads the next time you open Loom. Pick the same files again (in the same folder) within 24 hours to resume where they stopped, even from another browser, or click **Discard** to free the space. Unfinished files never show up in your folders.
 - **Files that already exist.** Before anything is sent, Loom asks what to do with each file that's already there: **Replace** (the old one goes to Trash), **Skip**, or **Keep both** (the new one becomes `name (1).ext`). Tick "Do this for the other N conflicts" to answer them all at once. Both files' size and date are shown, and probable duplicates are flagged.
 - **Resuming a folder upload.** After an interrupted folder upload, pick the same folder again and choose Skip for all. Only what's missing is uploaded, with no `photo (1).jpg` duplicates.
@@ -75,16 +75,16 @@ Right-click a file or folder and choose **Share link…** to create a link anyon
 
 - **Options.** An expiry (1 day to never), an optional password, and whether visitors may download. The link is copied to your clipboard as soon as it's created.
 - **What visitors can do.** Browse a shared folder, preview photos, browser-playable videos, audio and PDFs, and download single files or everything as a ZIP (if downloads are allowed).
-- **Managing links.** **Shared links** in the sidebar lists the links you've made. Delete one there and it stops working immediately. Links keep working when the item is renamed or moved, and pause while it's in Trash.
-- **Who can share.** Sharing is off by default. Once the Owner turns it on in **Settings → Sharing**, any signed-in user can share items they can fully access (a Family user can't share a folder with a denied sub-folder inside it). The Owner can see and delete everyone's links, and turning sharing off disables every link at once.
+- **Managing links.** **Shared links** in the sidebar lists the links you've made (and Owners can toggle between **My links** and **All users' links**). You can pause/re-enable or delete links there, or manage everything globally in **Settings → Sharing**. Links keep working when an item is renamed or moved, and pause while it's in Trash.
+- **Who can share.** Sharing is off by default. Once the Owner turns it on in **Settings → Sharing**, any signed-in user can share items they can fully access (a Family user can't share a folder with a denied sub-folder inside it). Turning sharing off disables every link at once.
 
 ## Devices and apps
 
-**Devices** (in the sidebar and the user menu) lists the [Loom apps](APPS.md) signed in to your account: their name, app version and when they were last active. Rename or remove them there; removing one signs it out at once.
+**Devices** (in the sidebar and the user menu) lists every login linked to your account in two sections: **Paired Apps** (connected via browser approval, QR/pairing code, or direct email & password login, showing app version and last activity) and **Signed-in Web Browsers**. Every user can rename or remove their devices and sign out individual browser sessions at any time.
 
-To add a phone or tablet, choose **Show pairing code** and scan the QR code from the app (or type the code). The code works once and expires after 10 minutes. Or choose **Sign in** in the app: it opens Loom and asks you to allow it, after checking the code both show. **Loom for Windows** and **Loom for Android** at the top of the page download the newest apps.
+To add a phone, tablet, or PC, open the app and sign in via browser approval, directly with email & password, or by choosing **Show pairing code** and scanning/entering the code. Codes work once and expire after 10 minutes. **Loom for Windows** and **Loom for Android** at the top of the page download the newest apps.
 
-The Owner sees everyone's devices and can remove any of them.
+The Owner sees everyone's devices and sessions and can remove any of them.
 
 ## Trash
 
@@ -108,7 +108,8 @@ The storage meter at the bottom of the sidebar shows how full the drive is. The 
 |---|---|
 | Settings → Users | Create accounts and change roles and passwords. Nobody can sign up on their own. The last Owner can't be demoted or deleted. |
 | Settings → Permissions | Restrict Family users to certain folders. For example, deny `/` and allow `Photos` to limit someone to one folder. |
-| Settings → Scanner | Scan Now picks up files added or changed outside Loom. Also shows background processing, recent jobs, and the thumbnail and video caches. |
+| Settings → Scanner | Scan Now picks up files added or changed outside Loom, choose the **Hardware Profile** (`Auto` / `Eco` / `Balanced` / `Fast`), see upload-deferred processing status or trigger **Process now**, and view cache sizes. |
+| Settings → Network | Check whether you are reaching Loom directly on your Home Network (LAN) vs. Internet and run a zero-disk latency & upload/download speed test. |
 | Settings → Sharing | Turn share links on or off for everyone, and see or delete every link. |
 | Settings → Storage | Drive usage, a breakdown of the library by type, and space used by unfinished uploads (with Clean up). |
 | Settings → Audit Log | Every change, who made it, and when. |

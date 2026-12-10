@@ -40,13 +40,13 @@ import {
   mimeTypeOf,
   upsertFileNodeFromDisk,
 } from "./node-index";
-import { publishChange } from "./events";
+import { publishChange, publishTreeChange } from "./events";
 import { initFs } from "./fs-operations";
 import { createReadStream, createWriteStream, constants as fsConstants } from "fs";
 import { Transform } from "stream";
 import { pipeline } from "stream/promises";
 import { beginTemp, fsyncDir, tempName, isLoomTempName } from "./fs-journal";
-import { HttpError, badRequest, forbidden, notFound, type SessionUser } from "./http";
+import { HttpError, badRequest, conflict, forbidden, notFound, type SessionUser } from "./http";
 
 export type ConflictAction = "ask" | "skip" | "replace" | "keep_both";
 
@@ -389,7 +389,7 @@ export async function moveItem(
 
       const renamed = parentOf(srcRel) === destDirRel;
       await audit(user.id, renamed ? "RENAME" : "MOVE", { source: srcRel, dest: t.rel });
-      await publishChange([parentOf(srcRel), destDirRel], [node.id]);
+      await publishTreeChange([parentOf(srcRel), destDirRel], [node.id]);
       return ok(srcRel, t);
     } finally {
       release();
@@ -496,7 +496,7 @@ export async function copyItem(
       }
 
       await audit(user.id, "COPY", { source: srcRel, dest: t.rel });
-      await publishChange([destDirRel]);
+      await publishTreeChange([destDirRel]);
       return ok(srcRel, t);
     } finally {
       release();
@@ -541,7 +541,7 @@ async function trashLocked(user: SessionUser, rel: string, abs: string, kind = "
     throw dbErr;
   }
   await audit(user.id, "TRASH", { path: rel, trashPath: trashName });
-  await publishChange([parentOf(rel), TRASH_PREFIX], [node.id]);
+  await publishTreeChange([parentOf(rel), TRASH_PREFIX], [node.id]);
   return node;
 }
 
@@ -671,7 +671,7 @@ export async function restoreItem(
         throw dbErr;
       }
       await audit(user.id, "RESTORE", { path: t.rel, trashPath: item.trashPath });
-      await publishChange([destDirRel, TRASH_PREFIX], [item.fileNodeId]);
+      await publishTreeChange([destDirRel, TRASH_PREFIX], [item.fileNodeId]);
       return { ...ok(item.originalPath, t), id };
     } finally {
       release();
@@ -737,12 +737,91 @@ export async function emptyTrash(user: SessionUser) {
 
 // ─── mkdir ───────────────────────────────────────────────────────────────────
 
-export async function makeDirectory(user: SessionUser, acl: AclEvaluator, parentInput: string, nameInput: string) {
+export type MkdirIfExists = "rename" | "reuse" | "conflict";
+
+export interface MkdirOptions {
+  ifExists?: MkdirIfExists;
+  batchId?: string | null;
+}
+
+export async function makeDirectory(
+  user: SessionUser,
+  acl: AclEvaluator,
+  parentInput: string,
+  nameInput: string,
+  opts: MkdirOptions = {}
+) {
   const parentRel = normalizeRelPath(parentInput);
   const wanted = validateName(nameInput);
-  if (!acl.canTraverse(parentRel) || !acl.canAccess(joinRel(parentRel, wanted))) throw forbidden();
+  const ifExists: MkdirIfExists = opts.ifExists === "reuse" || opts.ifExists === "conflict" ? opts.ifExists : "rename";
+  const batchId = typeof opts.batchId === "string" && /^[\w-]{6,100}$/.test(opts.batchId) ? opts.batchId : null;
+
+  if (!acl.canTraverse(parentRel)) throw forbidden();
+
+  if (ifExists === "reuse") {
+    const targetRel = joinRel(parentRel, wanted);
+    const segments = targetRel.split("/");
+    const newlyCreatedDirs: string[] = [];
+    let currentRel = "";
+    let created = false;
+
+    for (const seg of segments) {
+      validateName(seg);
+      currentRel = joinRel(currentRel, seg);
+      const isTarget = currentRel === targetRel;
+      if (!(isTarget ? acl.canAccess(currentRel) : acl.canTraverse(currentRel))) throw forbidden();
+      const segAbs = await resolveMediaPath(currentRel, false);
+      const existing = await lstatOrNull(segAbs);
+      if (existing) {
+        if (existing.isSymbolicLink()) throw badRequest("Cannot traverse symlinked folder");
+        if (!existing.isDirectory()) throw conflict(`"${seg}" already exists as a file`);
+        continue;
+      }
+      if (!acl.canAccess(currentRel)) throw forbidden();
+      try {
+        await fs.mkdir(segAbs);
+        newlyCreatedDirs.push(currentRel);
+        if (currentRel === targetRel) created = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        const raced = await lstatOrNull(segAbs);
+        if (!raced || raced.isSymbolicLink() || !raced.isDirectory()) {
+          throw conflict(`"${seg}" already exists as a file`);
+        }
+      }
+    }
+
+    const indexed = await ensureDirectoryNodes(targetRel);
+    if (batchId && newlyCreatedDirs.length > 0) {
+      await prisma.uploadBatchArtifact
+        .createMany({
+          data: newlyCreatedDirs.map((rel) => ({
+            userId: user.id,
+            batchId,
+            kind: "DIR",
+            relativePath: rel,
+          })),
+          skipDuplicates: true,
+        })
+        .catch(() => {});
+    }
+    if (created || indexed.length > 0) {
+      const changedParents = [...new Set([parentRel, ...newlyCreatedDirs.map(parentOf), ...indexed.map(parentOf)])];
+      if (created) await audit(user.id, "MKDIR", { path: targetRel });
+      await publishTreeChange(changedParents);
+    }
+    return { path: targetRel, name: wanted, created };
+  }
+
+  const targetRel = joinRel(parentRel, wanted);
+  if (!acl.canAccess(targetRel)) throw forbidden();
   const parentAbs = await resolveMediaPath(parentRel, true);
   if (!(await fs.stat(parentAbs)).isDirectory()) throw badRequest("Parent is not a folder");
+
+  if (ifExists === "conflict") {
+    const existing = await lstatOrNull(path.join(parentAbs, wanted));
+    if (existing) throw conflict(`"${wanted}" already exists`);
+  }
 
   // mkdir without {recursive} is atomic: EEXIST means the name is taken.
   let name = wanted;
@@ -765,8 +844,8 @@ export async function makeDirectory(user: SessionUser, acl: AclEvaluator, parent
     throw err;
   }
   await audit(user.id, "MKDIR", { path: rel });
-  await publishChange([parentRel]);
-  return { path: rel, name };
+  await publishTreeChange([parentRel]);
+  return { path: rel, name, created: true };
 }
 
 // ─── misc ────────────────────────────────────────────────────────────────────

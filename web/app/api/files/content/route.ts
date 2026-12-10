@@ -24,7 +24,7 @@ import { normalizeRelPath, validateName, resolveMediaPath, baseName, parentOf, j
 import { acquireMultiPathLock } from "@/lib/fs-locks";
 import { ensureDirectoryNodes, upsertFileNodeFromDisk, sourceVersionOf } from "@/lib/node-index";
 import { saveVersionToTrash } from "@/lib/file-ops";
-import { publishChange } from "@/lib/events";
+import { publishTreeChange } from "@/lib/events";
 import { isEditableName, looksBinary, MAX_EDITABLE_BYTES } from "@/lib/text-files";
 
 export const GET = route(async (req) => {
@@ -78,7 +78,7 @@ export const POST = route(async (req) => {
   await ensureDirectoryNodes(parent);
   const node = await upsertFileNodeFromDisk(rel);
   await prisma.auditLog.create({ data: { userId: user.id, action: "CREATE_FILE", details: { path: rel } } });
-  await publishChange([parent], [node.id]);
+  await publishTreeChange([parent], [node.id]);
   return NextResponse.json({ path: rel, name: finalName, id: node.id }, { status: 201 });
 });
 
@@ -132,6 +132,6 @@ export const PUT = route(async (req) => {
 
   const node = await upsertFileNodeFromDisk(rel);
   await prisma.auditLog.create({ data: { userId: user.id, action: "EDIT", details: { path: rel, size: Number(node.size ?? 0) } } });
-  await publishChange([parentOf(rel), ".LoomTrash"], [node.id]);
+  await publishTreeChange([parentOf(rel), ".LoomTrash"], [node.id]);
   return NextResponse.json({ success: true, version: node.sourceVersion, size: Number(node.size ?? 0) });
 });

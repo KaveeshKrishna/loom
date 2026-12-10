@@ -26,10 +26,30 @@ import {
   PREVIEW_PROFILE,
   HLS_PROFILE,
 } from "./common.js";
+import type { HardwareLimits } from "./hardware.js";
 
-// Keep libvips' memory use modest on small home servers.
-sharp.cache({ memory: 64, files: 0 });
-sharp.concurrency(Math.max(1, Math.min(4, parseInt(process.env.LOOM_SHARP_THREADS ?? "2", 10) || 2)));
+let mediaFfmpegThreads = 1;
+let mediaNicePriority = true;
+let appliedCacheMb = -1;
+let appliedThreads = -1;
+
+/** Apply current hardware profile settings dynamically between jobs. */
+export function applyMediaHardware(limits: HardwareLimits) {
+  if (limits.sharpCacheMb !== appliedCacheMb) {
+    sharp.cache({ memory: limits.sharpCacheMb, files: 0 });
+    appliedCacheMb = limits.sharpCacheMb;
+  }
+  if (limits.sharpThreads !== appliedThreads) {
+    sharp.concurrency(limits.sharpThreads);
+    appliedThreads = limits.sharpThreads;
+  }
+  mediaFfmpegThreads = limits.ffmpegThreads;
+  mediaNicePriority = limits.nicePriority;
+}
+
+// Conservative startup defaults before DB loads.
+sharp.cache({ memory: 32, files: 0 });
+sharp.concurrency(1);
 
 const HASH_CHUNK = 1024 * 1024;
 
@@ -211,7 +231,10 @@ export async function processImage(
 
 function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const proc = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const useNice = mediaNicePriority && process.platform === "linux";
+    const proc = useNice
+      ? spawn("nice", ["-n", "10", cmd, ...args], { stdio: ["ignore", "pipe", "pipe"] })
+      : spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
@@ -341,7 +364,7 @@ export async function processVideo(
   const attempt = (ss: number) =>
     run(
       "ffmpeg",
-      ["-hide_banner", "-loglevel", "error", "-y", "-ss", ss.toFixed(2), "-i", absolutePath, "-frames:v", "1",
+      ["-hide_banner", "-loglevel", "error", "-y", "-threads", String(mediaFfmpegThreads), "-ss", ss.toFixed(2), "-i", absolutePath, "-frames:v", "1",
         "-vf", "scale=w=480:h=480:force_original_aspect_ratio=decrease", "-c:v", "libwebp", "-quality", "75", tmp],
       60_000
     );

@@ -24,5 +24,5 @@ export const GET = route(async (req) => {
     skip += batch.length;
     for (const n of batch) if (acl.canAccess(n.relativePath)) out.push(n);
   }
-  return NextResponse.json({ nodes: await serializeListed(out.slice(0, limit)) });
+  return NextResponse.json({ nodes: await serializeListed(out.slice(0, limit)) }, { headers: { "Cache-Control": "no-store" } });
 });

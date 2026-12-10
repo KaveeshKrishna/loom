@@ -55,29 +55,39 @@ export function takeDropped(dt: DataTransfer): Dropped {
   return { items, files: items.map((i) => i.file).filter((f): f is File => !!f) };
 }
 
-async function walk(entry: FsEntry, prefix: string, out: DroppedFile[]) {
+async function walk(entry: FsEntry, prefix: string, out: DroppedFile[], dirs: string[]) {
   if (entry.isFile && entry.file) {
     const file = await new Promise<File>((res, rej) => entry.file!(res, rej));
     out.push({ file, relativePath: prefix + entry.name });
   } else if (entry.isDirectory && entry.createReader) {
+    const dirRel = prefix + entry.name;
     const reader = entry.createReader();
+    let hadChildren = false;
     // readEntries returns results in batches; keep reading until empty.
     for (;;) {
       const batch = await new Promise<FsEntry[]>((res, rej) => reader.readEntries(res, rej));
       if (batch.length === 0) break;
-      for (const child of batch) await walk(child, `${prefix}${entry.name}/`, out);
+      hadChildren = true;
+      for (const child of batch) await walk(child, `${dirRel}/`, out, dirs);
     }
+    if (!hadChildren) dirs.push(dirRel);
   }
+}
+
+/** Files plus any empty folders inside a drag-and-drop selection. */
+export async function collectDroppedTree(dropped: Dropped): Promise<{ files: DroppedFile[]; emptyDirs: string[] }> {
+  const files: DroppedFile[] = [];
+  const emptyDirs: string[] = [];
+  for (const item of dropped.items) {
+    if (item.entry) await walk(item.entry, "", files, emptyDirs);
+    else if (item.file && !item.isDirectory) files.push({ file: item.file, relativePath: item.file.name });
+  }
+  return { files, emptyDirs };
 }
 
 /** Every file in what was dropped, with paths relative to the drop (folders walked). */
 export async function collectDroppedFiles(dropped: Dropped): Promise<DroppedFile[]> {
-  const out: DroppedFile[] = [];
-  for (const item of dropped.items) {
-    if (item.entry) await walk(item.entry, "", out);
-    else if (item.file && !item.isDirectory) out.push({ file: item.file, relativePath: item.file.name });
-  }
-  return out;
+  return (await collectDroppedTree(dropped)).files;
 }
 
 export const LOOM_DRAG_TYPE = "application/x-loom-paths";

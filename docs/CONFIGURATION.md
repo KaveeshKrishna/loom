@@ -38,7 +38,7 @@ Related behavior that isn't configurable:
 - **Public sign-up is always disabled.** The first account is created on the setup page; after that the Owner adds users in Settings → Users.
 - **Sign-in is rate-limited** to 10 attempts per minute per IP address (password changes to 5 per minute). Pass `X-Forwarded-For` from your proxy so this applies per visitor.
 - **Sessions** last 30 days and are refreshed once a day while in use. Changing a user's password signs them out everywhere, including their apps.
-- **Apps** (see [APPS.md](APPS.md)) sign in with a device token instead of a password: paired by approving the request in Loom, or with a one-time code from the Devices page. Only a hash of each token is stored. Removing a device in Devices signs it out at once. Device tokens can't do Owner administration, manage devices or create share links.
+- **Apps** (see [APPS.md](APPS.md)) sign in with a device token instead of storing a user's password: paired by approving the request in Loom, redeeming a one-time pairing/QR code, or exchanging credentials once via email & password sign-in. Only a hash of each token is stored. Under **Devices**, every user sees their paired apps and **Signed-in Web Browsers** and can rename or remove them; removing a device signs it out at once. Device tokens can't do Owner administration, manage devices or create share links.
 - **Share links** are off until the Owner enables them in Settings → Sharing. Link tokens are stored encrypted with a key derived from `BETTER_AUTH_SECRET`; changing the secret doesn't break existing links, but they can no longer be copied again from the UI.
 
 ## Uploads and background work
@@ -54,9 +54,10 @@ All optional, with sensible defaults. Leave them unset unless you have a reason.
 | `LOOM_UPLOAD_PARALLEL_PER_USER` | `8` | 1 to 64 | Chunks one user's apps may send at the same time, across files. |
 | `LOOM_UPLOAD_MAX_INFLIGHT` | `16` | 1 to 128 | Chunks being written at once on the whole server. |
 | `LOOM_UPLOAD_WINDOW_MB` | `512` | 64 to 16384 | How far ahead of the first missing part an app's chunk may land. Drives without sparse files (exFAT, common on external disks) fill any gap with zeros on the spot, so this keeps that to a bounded amount. |
-| `LOOM_WORKER_CONCURRENCY` | `2` | 1 to 8 | How many files the scanner processes in parallel (thumbnails, previews, video posters, metadata). Raise it on a machine with more cores; use `1` on a Raspberry Pi. |
-| `LOOM_SHARP_THREADS` | `2` | 1 to 4 | Threads the image library (sharp) uses per job. |
-| `LOOM_MAX_TRANSCODES` | `2` | at least 1 | How many videos can be converted for streaming at the same time. Each uses roughly one CPU core. |
+| `LOOM_WORKER_CONCURRENCY` | `auto` (1–4) | 1 to 8 | Parallel scanner jobs (thumbnails, previews, video posters, metadata). `auto` scales cleanly to host CPU & RAM, or choose `Auto`/`Eco`/`Balanced`/`Fast` in Settings → Scanner. |
+| `LOOM_SHARP_THREADS` | `auto` (1–4) | 1 to 4 | Threads the image library (`sharp`) uses per job (`auto` adapts to CPU count). |
+| `LOOM_MAX_TRANSCODES` | `auto` (1–4) | at least 1 | Concurrent video transcodes for HLS streaming (`auto` adapts to CPU count and available RAM). |
+| `LOOM_SCAN_UPLOAD_SETTLE_MS` | `5000` | 0 to 120000 | Milliseconds after the last upload activity before background processing resumes. Deferring thumbnails & previews gives uploads full CPU/disk bandwidth. |
 | `LOOM_AUDIT_RETENTION_DAYS` | `180` | at least 1 | How long audit log entries are kept. |
 
 ## LAN access for the apps

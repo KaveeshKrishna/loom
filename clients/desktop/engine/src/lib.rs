@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch, Notify};
 
-pub use api::{Api, ClientInfo, LanConfig, ServerConfig, Via};
+pub use api::{Api, ClientInfo, LanConfig, NetworkTestReport, ServerConfig, Via, WipeOutcome};
 pub use error::{Error, Result};
 pub use model::*;
 
@@ -91,6 +91,8 @@ struct Shared {
     /// Batches being scanned (cancel flag), and whose name check is running.
     scans: Mutex<HashMap<BatchId, CancelFlag>>,
     checking: Mutex<HashSet<BatchId>>,
+    ensured_dirs: Mutex<HashSet<(BatchId, String)>>,
+    capabilities: Mutex<HashSet<String>>,
     shutdown: AtomicBool,
 }
 
@@ -142,6 +144,8 @@ impl Engine {
                 all_paused: AtomicBool::new(all_paused),
                 scans: Mutex::new(HashMap::new()),
                 checking: Mutex::new(HashSet::new()),
+                ensured_dirs: Mutex::new(HashSet::new()),
+                capabilities: Mutex::new(HashSet::new()),
                 shutdown: AtomicBool::new(false),
             }),
         };
@@ -206,8 +210,13 @@ impl Engine {
     pub async fn refresh_server(&self) {
         match self.s.api.client_info().await {
             Ok(info) => {
+                if info.user.is_none() {
+                    self.signed_out();
+                    return;
+                }
                 let was_offline = self.s.offline.swap(false, Ordering::SeqCst);
                 *self.s.limits.lock().unwrap() = Some(info.upload.clone());
+                *self.s.capabilities.lock().unwrap() = info.capabilities.iter().cloned().collect();
                 let cfg = self.s.api.config();
                 if cfg.instance_id.as_deref() != Some(info.instance_id.as_str()) {
                     self.s.api.set_instance_id(Some(info.instance_id.clone()));
@@ -464,11 +473,11 @@ impl Engine {
 
     pub fn resume(&self, batch: Option<BatchId>) -> Result<()> {
         self.s.store.set_paused(batch, false)?;
-        if batch.is_none() {
-            self.s.all_paused.store(false, Ordering::SeqCst);
-            self.s.store.set_meta("all_paused", "0")?;
-            self.s.disk_full.store(false, Ordering::SeqCst);
-        }
+        // Resuming an individual batch from the Paused tab must also clear
+        // `all_paused`, while previously paused sibling batches keep `paused = 1`.
+        self.s.all_paused.store(false, Ordering::SeqCst);
+        self.s.store.set_meta("all_paused", "0")?;
+        self.s.disk_full.store(false, Ordering::SeqCst);
         self.s.wake.notify_one();
         self.publish();
         Ok(())
@@ -477,7 +486,14 @@ impl Engine {
     /// Cancel a batch (or one of its files). Unfinished uploads are discarded
     /// on the server, partial downloads on disk.
     pub async fn cancel(&self, batch: BatchId, item: Option<ItemId>) -> Result<()> {
+        self.cancel_mode(batch, item, false).await.map(|_| ())
+    }
+
+    /// Cancel a batch, pausing immediately first and optionally permanently wiping
+    /// every file and newly created empty directory created by that batch.
+    pub async fn cancel_mode(&self, batch: BatchId, item: Option<ItemId>, wipe: bool) -> Result<WipeOutcome> {
         if item.is_none() {
+            let _ = self.pause(Some(batch));
             if let Some(f) = self.s.scans.lock().unwrap().get(&batch) {
                 f.cancel();
             }
@@ -486,6 +502,21 @@ impl Engine {
             if r.batch == batch && (item.is_none() || item == Some(*id)) {
                 r.cancel.cancel();
             }
+        }
+        // Let running chunk workers drop cleanly before deleting partial/final artifacts.
+        if wipe && item.is_none() {
+            for _ in 0..40 {
+                let busy = self.s.running.lock().unwrap().values().any(|r| r.batch == batch);
+                if !busy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let (remote_batch_id, sessions) = self.s.store.wipe_cancel(batch)?;
+            let outcome = self.s.api.wipe_batch(remote_batch_id.as_deref(), &sessions).await?;
+            self.s.ensured_dirs.lock().unwrap().retain(|(b, _)| *b != batch);
+            self.publish();
+            return Ok(outcome);
         }
         let sessions = self.s.store.cancel(batch, item)?;
         for s in sessions {
@@ -499,7 +530,7 @@ impl Engine {
             }
         }
         self.publish();
-        Ok(())
+        Ok(WipeOutcome::default())
     }
 
     /// Try failed (and waiting) transfers again now.
@@ -600,6 +631,12 @@ impl Engine {
     fn schedule(&self) {
         // Batches with nothing left: tell the app.
         if let Ok(done) = self.s.store.finish_batches() {
+            if !done.is_empty() {
+                let mut cache = self.s.ensured_dirs.lock().unwrap();
+                for (batch_id, ..) in &done {
+                    cache.retain(|(b, _)| b != batch_id);
+                }
+            }
             for (batch_id, title, direction, done, failed, skipped) in done {
                 let _ = self.s.events.send(Event::BatchFinished { batch_id, title, direction, done, failed, skipped });
             }
@@ -686,15 +723,54 @@ impl Engine {
         self.s.wake.notify_one();
     }
 
-    async fn transfer(&self, item: &store::Item, cancel: CancelFlag, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
-        if item.kind == "dir" {
-            // An empty folder: create each level (existing ones are fine).
-            let full = join_remote(&item.remote_dir, &item.remote_path);
+    async fn ensure_dir_path(&self, batch_id: BatchId, full: &str, remote_batch_id: Option<&str>) -> Result<()> {
+        if full.is_empty() || self.s.ensured_dirs.lock().unwrap().contains(&(batch_id, full.to_string())) {
+            return Ok(());
+        }
+        let supports_reuse = {
+            let caps = self.s.capabilities.lock().unwrap();
+            caps.is_empty() || caps.contains("mkdir.ifExists.v1")
+        };
+        if supports_reuse {
+            let (parent, name) = full.rsplit_once('/').unwrap_or(("", full));
+            self.s.api.mkdir_reuse(parent, name, remote_batch_id).await?;
+        } else {
             let mut parent = String::new();
             for part in full.split('/') {
-                self.s.api.mkdir(&parent, part).await?;
-                parent = join_remote(&parent, part);
+                let seg = join_remote(&parent, part);
+                if !self.s.ensured_dirs.lock().unwrap().contains(&(batch_id, seg.clone())) {
+                    let exists = self
+                        .s
+                        .api
+                        .list(&parent)
+                        .await
+                        .map(|l| l.children.iter().any(|n| n.name == part && n.is_dir()))
+                        .unwrap_or(false);
+                    if !exists {
+                        self.s.api.mkdir(&parent, part).await?;
+                    }
+                    self.s.ensured_dirs.lock().unwrap().insert((batch_id, seg.clone()));
+                }
+                parent = seg;
             }
+        }
+        let mut cache = self.s.ensured_dirs.lock().unwrap();
+        if cache.len() > 20_000 {
+            cache.clear();
+        }
+        let mut cur = String::new();
+        for part in full.split('/') {
+            cur = join_remote(&cur, part);
+            cache.insert((batch_id, cur.clone()));
+        }
+        Ok(())
+    }
+
+    async fn transfer(&self, item: &store::Item, cancel: CancelFlag, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
+        let remote_batch_id = self.s.store.batch_remote_id(item.batch_id).ok().flatten();
+        if item.kind == "dir" {
+            let full = join_remote(&item.remote_dir, &item.remote_path);
+            self.ensure_dir_path(item.batch_id, &full, remote_batch_id.as_deref()).await?;
             return Ok(Ok(full));
         }
         match item.direction {
@@ -709,6 +785,7 @@ impl Engine {
                     store: self.s.store.clone(),
                     meter: self.s.meter.clone(),
                     limiter: self.s.limiter.clone(),
+                    batch_id: remote_batch_id,
                     parallel_chunks: settings.parallel_chunks.clamp(1, server_par.max(1)),
                     chunk_lan: settings.chunk_lan,
                     chunk_internet: settings.chunk_internet,

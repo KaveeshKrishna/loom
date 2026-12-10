@@ -1,13 +1,36 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Loader2, Play, CheckCircle2, XCircle, Clock, Trash2, Square, ListX } from "lucide-react";
+import { Loader2, Play, Pause, CheckCircle2, XCircle, Clock, Trash2, Square, ListX, Cpu, Zap } from "lucide-react";
 
 interface ScanJob {
   id: string; type: string; status: string;
   requestedAt: string; startedAt: string | null; completedAt: string | null; error: string | null;
   processedFiles?: number;
   totalFiles?: number;
+}
+
+interface HardwareReport {
+  cpuCount: number;
+  ramMb: number;
+  detectedTier: "low" | "medium" | "high";
+  selectedProfile: "auto" | "eco" | "balanced" | "fast";
+  effectiveProfile: "eco" | "balanced" | "fast";
+  envPinned: boolean;
+  limits: {
+    workerConcurrency: number;
+    sharpThreads: number;
+    ffmpegThreads: number;
+    maxTranscodes: number;
+    uploadSettleMs: number;
+  };
+}
+
+interface UploadActivity {
+  activeUploads: number;
+  pausedByUser: boolean;
+  forced: boolean;
+  waitingForUploads: boolean;
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -22,6 +45,9 @@ export function ScanPanel() {
   const [scannerStatus, setScannerStatus] = useState("idle");
   const [online, setOnline] = useState(true);
   const [queue, setQueue] = useState<{ pending: number; running: number; failedLast24h: number } | null>(null);
+  const [hardware, setHardware] = useState<HardwareReport | null>(null);
+  const [activity, setActivity] = useState<UploadActivity | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
   const [loading, setLoading] = useState(true);
   const [triggering, setTriggering] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -32,9 +58,42 @@ export function ScanPanel() {
   };
 
   const load = () => {
-    fetch("/api/scan").then(r => r.json()).then(d => {
-      setJobs(d.jobs ?? []); setScannerStatus(d.scannerStatus ?? "idle"); setOnline(d.scannerOnline !== false); setQueue(d.processing ?? null); setLoading(false);
+    fetch("/api/scan", { cache: "no-store" }).then(r => r.json()).then(d => {
+      setJobs(d.jobs ?? []);
+      setScannerStatus(d.scannerStatus ?? "idle");
+      setOnline(d.scannerOnline !== false);
+      setQueue(d.processing ?? null);
+      if (d.hardware) setHardware(d.hardware);
+      if (d.uploadActivity) setActivity(d.uploadActivity);
+      setLoading(false);
     }).catch(() => setLoading(false));
+  };
+
+  const setProfile = async (profile: HardwareReport["selectedProfile"]) => {
+    setSavingProfile(true);
+    try {
+      const r = await fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set_profile", profile }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d.hardware) setHardware(d.hardware);
+      }
+      load();
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const sendAction = async (action: "process_now" | "pause_processing" | "resume_processing") => {
+    await fetch("/api/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    load();
   };
 
   const isRunning = jobs.some(j => j.status === "RUNNING") || !!(queue && queue.pending + queue.running > 0);
@@ -94,25 +153,83 @@ export function ScanPanel() {
         </p>
       </div>
 
-      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex items-center justify-between">
+      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <p className="text-sm font-medium flex items-center gap-2">
             Scanner
             <span className={`inline-block w-2 h-2 rounded-full ${online ? "bg-emerald-500" : "bg-red-500"}`} title={online ? "Running" : "Not responding"} />
           </p>
           <p className="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
-            {!online ? "Not responding — check `docker compose logs loom-scanner`" : scannerStatus === "scanning" ? "Scanning…" : "Idle"}
-            {queue && (queue.pending + queue.running > 0) && ` · processing ${queue.running + queue.pending} file(s) in the background`}
+            {!online
+              ? "Not responding — check `docker compose logs loom-scanner`"
+              : scannerStatus === "scanning"
+                ? "Scanning…"
+                : scannerStatus === "waiting_for_uploads"
+                  ? "Paused automatically while uploads finish (keeping transfers fast)"
+                  : scannerStatus === "paused"
+                    ? "Paused by Owner"
+                    : scannerStatus === "processing"
+                      ? "Generating thumbnails in background…"
+                      : "Idle"}
+            {queue && (queue.pending + queue.running > 0) && ` · ${queue.running + queue.pending} queued`}
             {queue && queue.failedLast24h > 0 && ` · ${queue.failedLast24h} failed in the last 24h`}
           </p>
         </div>
-        <div className="flex gap-2">
-          
+        <div className="flex flex-wrap gap-2">
+          {activity?.pausedByUser ? (
+            <button onClick={() => sendAction("resume_processing")} className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border rounded-lg hover:bg-[hsl(var(--accent))]">
+              <Play size={13} /> Resume Background
+            </button>
+          ) : (
+            <button onClick={() => sendAction("pause_processing")} className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border rounded-lg hover:bg-[hsl(var(--accent))]">
+              <Pause size={13} /> Pause Background
+            </button>
+          )}
+          {queue && queue.pending > 0 && (activity?.waitingForUploads || activity?.pausedByUser) && (
+            <button onClick={() => sendAction("process_now")} className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border rounded-lg hover:bg-[hsl(var(--accent))]">
+              <Zap size={13} /> Process Now
+            </button>
+          )}
           <button id="scan-full" onClick={() => trigger()} disabled={triggering} className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 transition-opacity disabled:opacity-60">
             {triggering ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Scan Now
           </button>
         </div>
       </div>
+
+      {hardware && (
+        <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium flex items-center gap-2">
+                <Cpu size={15} className="text-[hsl(var(--primary))]" />
+                Hardware Auto-Tuning
+              </p>
+              <p className="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
+                Detected {hardware.cpuCount} CPU core{hardware.cpuCount === 1 ? "" : "s"} · {(hardware.ramMb / 1024).toFixed(1)} GB RAM ({hardware.detectedTier} tier).
+                Thumbnails defer until active uploads settle so transfers stay responsive.
+              </p>
+            </div>
+            <select
+              aria-label="Performance profile"
+              disabled={savingProfile}
+              value={hardware.selectedProfile}
+              onChange={(e) => setProfile(e.target.value as HardwareReport["selectedProfile"])}
+              className="px-3 py-1.5 text-sm rounded-lg border bg-[hsl(var(--background))] shrink-0"
+            >
+              <option value="auto">Auto ({hardware.effectiveProfile})</option>
+              <option value="eco">Eco (1 worker, low impact)</option>
+              <option value="balanced">Balanced (2 workers)</option>
+              <option value="fast">Fast (max concurrency)</option>
+            </select>
+          </div>
+          <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+            Active limits: {hardware.limits.workerConcurrency} background worker{hardware.limits.workerConcurrency === 1 ? "" : "s"} ·{" "}
+            {hardware.limits.ffmpegThreads} FFmpeg thread{hardware.limits.ffmpegThreads === 1 ? "" : "s"} ·{" "}
+            {hardware.limits.maxTranscodes} max concurrent stream transcode{hardware.limits.maxTranscodes === 1 ? "" : "s"}
+            {hardware.envPinned ? " (some values pinned by environment)" : ""}
+          </p>
+        </div>
+      )}
 
       {/* ── Thumbnail & Preview Cache ──────────────────────────────────── */}
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex items-center justify-between">
@@ -139,9 +256,9 @@ export function ScanPanel() {
         </div>
       </div>
 
-      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex items-center justify-between">
+      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <p className="text-sm font-medium">HLS Video Cache (NVMe)</p>
+          <p className="text-sm font-medium">HLS Video Cache</p>
           <p className="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
             {videoCacheStats ? (
               `${(videoCacheStats.usedBytes / 1e9).toFixed(2)} GB of converted video segments (${videoCacheStats.cachedVideos} videos probed)`

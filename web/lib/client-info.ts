@@ -78,18 +78,33 @@ export async function lanInfo(): Promise<LanInfo | null> {
 }
 
 export async function clientInfo(user: SessionUser | null) {
+  const configuredLanUrl = lanUrl();
+  const lan = user ? await lanInfo() : null;
   return {
     product: "loom",
     version: pkg.version,
     apiVersion: API_VERSION,
     instanceId: await instanceId(),
     publicUrl: process.env.BETTER_AUTH_URL || null,
-    capabilities: ["devices.v1", "pair.approve", "pair.code", "pair.tokenHash", "weblogin.v1", "upload.chunks.v1", "lan.v1"],
+    capabilities: [
+      "devices.v1",
+      "devices.login.v1",
+      "pair.approve",
+      "pair.code",
+      "pair.tokenHash",
+      "weblogin.v1",
+      "upload.chunks.v1",
+      "upload.wipe.v1",
+      "mkdir.ifExists.v1",
+      "network.speedtest.v1",
+      "lan.v1",
+    ],
     upload: UPLOAD_LIMITS,
     // Only for signed-in callers: who they are, and the LAN address (a
     // private detail of the network) with its certificate authority.
     user: user ? { id: user.id, name: user.name, email: user.email, role: user.role } : null,
     deviceId: user?.deviceId ?? null,
-    lan: user ? await lanInfo() : null,
+    lanConfigured: Boolean(configuredLanUrl && lan),
+    lan,
   };
 }

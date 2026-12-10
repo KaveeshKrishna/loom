@@ -4,6 +4,14 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.2.0
+
+- **Direct email & password sign-in** alongside browser approval and one-time QR/pairing codes. Syncs app version on launch and detects removed device tokens cleanly.
+- **Pause-first Cancel dialog** defaulting to **Cancel & keep uploaded** on Enter, with a **Wipe everything uploaded** option to permanently remove newly uploaded files and newly created empty folders right away (needs Loom 2.3.0).
+- **Fixed Paused tab resume bug**: resuming a single transfer from the Paused view works properly without unpausing unrelated transfers.
+- **Zero duplicate folders & faster LAN transfers**: deduplicates nested folder creation, lifts 64 KB piece-slicing bottlenecks, tolerates transient LAN packet drops, and raises probe timeouts for multi-router home setups.
+- **Home network & speed test** in Settings to verify direct LAN reachability and measure live upload/download Mbps, plus instant WebView refreshes when tray restores or batches finish.
+
 ## 1.1.1
 
 - Loom's new logo, woven threads, for the app, the taskbar, the tray and the installer.

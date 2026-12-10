@@ -12,7 +12,7 @@
  */
 import { prisma } from "./prisma";
 import type { AclEvaluator } from "./acl";
-import { publish, publishChange } from "./events";
+import { publish, publishTreeChange } from "./events";
 import { runTransfer, measureSources, type FileAction, type TransferSummary } from "./transfer";
 import type { SessionUser } from "./http";
 
@@ -115,5 +115,5 @@ async function run(
     await prisma.backgroundJob.update({ where: { id }, data: { status: "FAILED", error: message } }).catch(() => {});
     await event("FAILED", { error: message });
   }
-  await publishChange([opts.destDir]);
+  await publishTreeChange([opts.destDir]);
 }

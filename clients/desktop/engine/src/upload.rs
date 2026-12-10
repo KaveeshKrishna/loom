@@ -38,6 +38,7 @@ pub struct UploadCtx {
     pub store: Store,
     pub meter: Arc<Meter>,
     pub limiter: Arc<Limiter>,
+    pub batch_id: Option<String>,
     pub parallel_chunks: usize,
     pub chunk_lan: u64,
     pub chunk_internet: u64,
@@ -133,7 +134,7 @@ impl UploadCtx {
                 None => {
                     let s = self
                         .api
-                        .create_session(&item.remote_dir, &item.remote_path, size, item.mtime_ms, &item.client_ref, self.chunk_size_for(size))
+                        .create_session(&item.remote_dir, &item.remote_path, size, item.mtime_ms, &item.client_ref, self.batch_id.as_deref(), self.chunk_size_for(size))
                         .await?;
                     self.store.set_session(item.id, Some(&s.id))?;
                     session_id = Some(s.id.clone());
@@ -247,7 +248,7 @@ impl UploadCtx {
                             let meter = meter.clone();
                             let progress = progress.clone();
                             let sent = sent.clone();
-                            piece_stream(data.clone(), 64 * 1024, move |n| {
+                            piece_stream(data.clone(), 512 * 1024, move |n| {
                                 let limiter = limiter.clone();
                                 let meter = meter.clone();
                                 let progress = progress.clone();

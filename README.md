@@ -21,12 +21,13 @@ It is built around one rule: **your files stay exactly where they are, organized
 **Uploading**
 - Drag and drop files or whole folders, or use the New button.
 - Any size. Files are sent in verified 32 MB chunks straight to disk, so a 50 GB video uses as little server memory as a photo, and uploads work behind Cloudflare and other proxies with request size limits.
+- Idempotent folder uploads and pause-first cancellation: nested folders reuse existing directories without creating duplicates, and cancelling mid-upload immediately pauses so you can safely keep uploaded files (default) or permanently wipe newly uploaded files and newly created empty folders.
 - Resumable after a dropped connection, a closed tab, or a power cut. Nothing half-finished ever appears in your folders.
-- An upload counts as done the moment its last byte is safely stored. Thumbnails and previews are generated in the background a few seconds later.
+- An upload counts as done the moment its last byte is safely stored. Hardware-tuned thumbnail and preview generation automatically defers while uploads are active and runs gently in the background afterward.
 
 **Apps**
-- [Loom for Windows and Loom for Android](docs/APPS.md) (phones and tablets): Loom in an app, with uploads and downloads that keep going in the background, survive restarts, and go straight to your server over your home network. "Upload to Loom" in File Explorer, Share › Loom on Android. Both update themselves.
-- Pair an app by approving it in Loom or scanning a code; remove it any time under Devices.
+- [Loom for Windows and Loom for Android](docs/APPS.md) (phones and tablets): Loom in an app, with uploads and downloads that keep going in the background, survive restarts, and go straight to your server over your home network. Includes a built-in Settings network & speed test, "Upload to Loom" in File Explorer, and Share › Loom on Android. Both update themselves.
+- Pair an app by approving it in Loom, signing in directly with email and password, or scanning a code; manage all paired apps and signed-in web browsers any time under Devices.
 
 **Organizing**
 - Rename inline (F2), create folders and text files, cut/copy/paste, Move to… and Copy to… with a folder picker.
@@ -53,7 +54,7 @@ It is built around one rule: **your files stay exactly where they are, organized
 - Crash safety: copies, edits and uploads are written to hidden temp files and only put in place when complete. A journal lets Loom finish or undo interrupted operations on the next start.
 - File health: corrupt and unsupported files are flagged on their own page, so you don't confuse them with missing ones.
 - Content deduplication: identical files share one thumbnail, preview and video cache.
-- Idle by default: no filesystem watcher, no scan on startup, no hashing during a rescan. Drives can spin down and stay down.
+- Idle by default: no filesystem watcher, no scan on startup, no hashing during a rescan, and dynamic hardware auto-optimization (`Auto`, `Eco`, `Balanced`, `Fast` profiles) so lower-power servers stay responsive. Drives can spin down and stay down.
 
 ## Requirements
 

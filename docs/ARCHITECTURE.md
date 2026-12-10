@@ -42,7 +42,7 @@ All background work is a row in the `scan_jobs` table:
 | Job type | Queued by | Lane |
 |---|---|---|
 | `FULL_RESCAN` | The Owner clicking Scan Now | Rescan lane, one at a time |
-| `PROCESS_FILE` | A finished upload, File Health's Check again, crash recovery of an upload, or a rescan that found new or changed photos and videos (or missing thumbnails) | Processing lane, `LOOM_WORKER_CONCURRENCY` jobs in parallel (default 2) |
+| `PROCESS_FILE` | A finished upload, File Health's Check again, crash recovery of an upload, or a rescan that found new or changed photos and videos (or missing thumbnails) | Processing lane, auto-tuned to host hardware (`Auto` default, 1–4 workers, `nice -n 10`), and automatically deferred during active uploads (`LOOM_SCAN_UPLOAD_SETTLE_MS`) |
 | `INDEX_FILE` | Legacy (pre-2.0); still handled | Processing lane |
 
 The two lanes are independent, so a freshly uploaded photo gets its thumbnail within seconds even while a long rescan is running.
@@ -64,13 +64,8 @@ Originals are only ever opened for reading. Every output is written to a temp fi
 Uploads are chunked, resumable and verified. The browser side is `web/components/layout/UploadContext.tsx`; the server side is `web/lib/uploads.ts`.
 
 1. **Session.** The browser asks for an upload session (`POST /api/upload/sessions`). The server checks the name, the path, the user's permissions and the free disk space, then creates an empty `/media/.tmp-upload/<id>.partial`.
-2. **Chunks.** The browser sends the file in chunks, 32 MB by default (`LOOM_UPLOAD_CHUNK_MB`), each as a plain `PUT` with the chunk's SHA-256 in a header. The server:
-   - streams each chunk straight to disk with backpressure, so nothing is held in memory and a 50 GB video uses as much RAM as a 5 MB photo;
-   - verifies the checksum and flushes the chunk to disk (`fdatasync`) before acknowledging it;
-   - throws away a corrupted chunk, which the browser then re-sends automatically.
-
-   Because each chunk is a separate request, uploads work behind proxies with body-size limits, such as Cloudflare's 100 MB.
-3. **Resuming.** If the connection drops, the browser retries with backoff and asks the server how much it actually has. If the tab is closed or the server loses power, choosing the same file again later resumes from the last acknowledged byte, for 24 hours. The browser finds the unfinished session by destination, path and size, so this works even from another browser. The upload panel lists unfinished uploads on load, with a Discard button.
+2. **Directory creation & uploads.** Nested folder creation supports idempotent `ifExists: "reuse"`, ensuring parallel uploads into existing folders reuse them instead of spawning numbered `(1)` clones, and records newly created folders in `upload_batch_artifacts` keyed by `batchId`.
+3. **Resuming & pause-first Wipe Cancel.** If the connection drops, the browser or app retries with backoff. Clicking Cancel immediately pauses the batch and asks whether to keep finished files or call `POST /api/upload/wipe`, which permanently removes only files and newly created empty folders produced by that upload batch without touching pre-existing data.
 4. **Conflicts.** Before any bytes are sent, the browser asks which files already exist (`POST /api/fs/conflicts`) and asks the user what to do with each: Replace, Skip or Keep both, with "do this for all". Skipped files are never sent.
 5. **Finalizing.** The last chunk finalizes the upload in the same request:
    - a journal entry is written first (see [Surviving power cuts](#surviving-power-cuts));
@@ -98,7 +93,8 @@ The [apps](APPS.md) use a second mode of the same protocol, `mode: "chunks"`, bu
 
 The apps show Loom's own web UI in a window and add a transfer engine and OS integration around it. On the server:
 
-- **Device tokens.** An app calls the API with `Authorization: Bearer loomd_…`. Only the token's SHA-256 is stored (`devices`). The app generates the token itself and sends only the hash while pairing, so no token ever crosses the wire. Lookups are cached for 15 seconds; removing a device (Devices page, password reset, deleting the user) cuts it off within that time and cascades to its web session and unfinished uploads.
+- **Device logins & browser sessions.** Apps can authenticate by browser approval, QR/pairing code, or directly with email & password (`POST /api/devices/login`, verified via Better Auth password hashing, generating only a client-hashed `loomd_…` token). `GET /api/devices` returns both paired `Device` rows and active web `Session` rows (`deviceId: null`) so every user sees and can manage/remove all logins on their account.
+- **Network diagnostics (`/api/network/ping`, `/api/network/speedtest`).** Zero-disk in-memory latency, upload, and download endpoints used by Settings across Web, Desktop, and Android to verify direct LAN throughput vs. Internet proxies without touching `/media`.
 - **Pairing**, valid 10 minutes, single use (`device_pairings`): either the app asks and the user approves on `/pair/<id>` after checking a six-digit code shown on both sides, or the user creates a one-time code on the Devices page (shown as a QR code) and the app redeems it. Pairing endpoints are rate-limited.
 - **Signing the app's window in.** The app asks for a one-time link (`POST /api/devices/web-login`); opening it sets a normal session cookie tied to the device and redirects into Loom. Links from other sites are refused.
 - **Limits of a device token.** It can't do Owner administration, manage devices, create pairing codes or share links; those need a browser sign-in, so a lost device can't mint more access.
@@ -113,7 +109,7 @@ Optional (`./scripts/lan.sh enable`): a small Caddy (`loom-lan`, compose profile
 
 ## Live updates
 
-Whenever the index changes, the web app or the scanner publishes a small event on the Postgres channel `loom_events`, saying which folders changed and optionally which files. Examples: an upload finishing, a thumbnail becoming ready, another user renaming something. An upload that creates folders on its way (uploading a folder) also announces each new folder to the folder it appears in, so it shows up there without a refresh. Pages refresh at most every 1.5 seconds while a long stream of changes arrives.
+Whenever the index changes, the web app or the scanner publishes a small event on the Postgres channel `loom_events`, saying which folders (and all ancestor folders via `publishTreeChange`, falling back to wildcard refresh on very deep trees) changed. Examples: an upload finishing, a thumbnail becoming ready, a wipe cancel, or another user renaming something. Client views use `Cache-Control: no-store` and automatically emit a catchup refresh when `/api/events` reconnects or an app window regains visibility/tray focus. Pages refresh at most every 1.5 seconds while a long stream of changes arrives.
 
 The web process keeps one listening connection and forwards events to every open tab through `/api/events` (Server-Sent Events), filtered by each user's permissions. Pages reload only the folder that changed, without a spinner. If a proxy buffers or blocks the stream, pages fall back to light polling while thumbnails are still being generated.
 

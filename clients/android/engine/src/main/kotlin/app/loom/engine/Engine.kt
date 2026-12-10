@@ -49,11 +49,19 @@ class Engine private constructor(
     private val files: LocalFiles,
     /** True while the phone is on a metered network (mobile data). */
     private val metered: () -> Boolean,
+    private val onServerUpdated: ((ServerConfig) -> Unit)? = null,
 ) {
     companion object {
         /** Open the queue at [db] and start working. */
-        fun start(db: File, server: ServerConfig, settings: Settings, userAgent: String, files: LocalFiles = JvmFiles(), metered: () -> Boolean = { false }) =
-            Engine(Store.open(db), server, settings, userAgent, files, metered).also { it.launch() }
+        fun start(
+            db: File,
+            server: ServerConfig,
+            settings: Settings,
+            userAgent: String,
+            files: LocalFiles = JvmFiles(),
+            metered: () -> Boolean = { false },
+            onServerUpdated: ((ServerConfig) -> Unit)? = null,
+        ) = Engine(Store.open(db), server, settings, userAgent, files, metered, onServerUpdated).also { it.launch() }
 
         private fun backoffMs(attempts: Long): Long {
             // 1 s, 2 s, 4 s … up to a minute, with jitter so retries don't line up.
@@ -87,6 +95,8 @@ class Engine private constructor(
     /** Batches being scanned (stop flag), and whose name check is running. */
     private val scans = ConcurrentHashMap<BatchId, StopFlag>()
     private val checking = ConcurrentHashMap.newKeySet<BatchId>()
+    private val ensuredDirs = ConcurrentHashMap.newKeySet<Pair<BatchId, String>>()
+    @Volatile private var canMkdirReuse = true
     private val shutdown = AtomicBoolean(false)
 
     private fun poke() {
@@ -132,11 +142,21 @@ class Engine private constructor(
     suspend fun refreshServer() {
         try {
             val info = api.clientInfo()
+            if (!info.hasUser) throw LoomException.SignedOut()
             offline.set(false)
             limits = info.upload
-            if (api.config.instanceId != info.instanceId) api.setInstanceId(info.instanceId)
+            canMkdirReuse = "mkdir.ifExists.v1" in info.capabilities || "mkdir.reuse" in info.capabilities
+            var changed = false
+            if (api.config.instanceId != info.instanceId) {
+                api.setInstanceId(info.instanceId)
+                changed = true
+            }
             val lan = info.lan?.takeIf { settings.useLan }?.let { LanConfig(it.url, it.caPem) }
-            if (api.config.lan != lan) runCatching { api.setLan(lan) }
+            if (api.config.lan != lan) {
+                runCatching { api.setLan(lan) }
+                changed = true
+            }
+            if (changed) onServerUpdated?.invoke(api.config)
             api.probeLan(true)
             poke()
         } catch (e: LoomException.SignedOut) {
@@ -145,6 +165,9 @@ class Engine private constructor(
             offline.set(true)
         }
     }
+
+    /** Run a zero-disk latency & speed benchmark from Settings. */
+    suspend fun networkTest(): NetworkTestReport = api.networkTest(settings.useLan)
 
     /** The network changed (Wi-Fi ↔ mobile data): check where Loom is now, and go. */
     fun networkChanged() {
@@ -410,25 +433,56 @@ class Engine private constructor(
 
     fun resume(batch: BatchId?) {
         store.setPaused(batch, false)
-        if (batch == null) {
-            allPaused.set(false)
+        // Resuming an individual batch from the Paused view must also lift any global Pause All hold;
+        // other unfinished batches keep their own per-batch `paused = 1` flag set by pause(null).
+        if (allPaused.compareAndSet(true, false)) {
             store.setMeta("all_paused", "0")
-            diskFull.set(false)
         }
+        diskFull.set(false)
         poke()
         publish()
     }
 
     /** Cancel a batch (or one of its files). Unfinished uploads are discarded on the server, partial downloads on disk. */
     suspend fun cancel(batch: BatchId, item: ItemId? = null) {
-        if (item == null) scans[batch]?.stop()
-        for ((id, r) in running) if (r.batch == batch && (item == null || item == id)) r.stop.stop()
-        val sessions = store.cancel(batch, item)
+        cancelMode(batch, item, wipe = false)
+    }
+
+    /** Cancel a batch, optionally permanently wiping newly uploaded files and newly created empty folders on Loom. */
+    suspend fun cancelMode(batch: BatchId, item: ItemId? = null, wipe: Boolean = false): WipeOutcome {
+        if (item == null) {
+            store.setPaused(batch, true)
+            scans[batch]?.stop()
+        }
+        val toWait = running.entries.filter { (id, r) -> r.batch == batch && (item == null || item == id) }.map { it.value }
+        toWait.forEach { it.stop.stop() }
+        if (wipe && item == null) {
+            withTimeoutOrNull(5_000) {
+                toWait.forEach { runCatching { it.job.join() } }
+            }
+        }
+        val wiped = wipe && item == null && store.batchInfo(batch)?.direction == Direction.Upload
+        val outcome = if (wiped) {
+            val (sessions, remoteId) = store.batchSessionsAndRemoteId(batch)
+            api.wipeBatch(remoteId, sessions)
+        } else {
+            WipeOutcome()
+        }
+        val sessions = if (wiped) {
+            store.wipeCancel(batch)
+            emptyList()
+        } else {
+            store.cancel(batch, item)
+        }
         for (s in sessions) runCatching { api.deleteSession(s) }
         if (store.batchInfo(batch)?.direction == Direction.Download) {
             for (it in store.items(batch, 0, Long.MAX_VALUE)) if (it.state == ItemState.Cancelled) files.partFile(it.localPath).delete()
         }
+        if (item == null) {
+            ensuredDirs.removeIf { it.first == batch }
+        }
         publish()
+        return outcome
     }
 
     /** Try failed (and waiting) transfers again now. */
@@ -493,7 +547,10 @@ class Engine private constructor(
 
     private fun schedule() {
         // Batches with nothing left: tell the app.
-        for (b in store.finishBatches()) emit(EngineEvent.BatchFinished(b.id, b.title, b.direction, b.done, b.failed, b.skipped))
+        for (b in store.finishBatches()) {
+            ensuredDirs.removeIf { it.first == b.id }
+            emit(EngineEvent.BatchFinished(b.id, b.title, b.direction, b.done, b.failed, b.skipped))
+        }
         if (signedOut.get() || allPaused.get() || offline.get() || waitingForWifi()) {
             // Mobile data with "Wi-Fi only": what's running stops at the next chunk.
             if (waitingForWifi()) for (r in running.values) r.stop.stop()
@@ -552,12 +609,38 @@ class Engine private constructor(
 
     private suspend fun transfer(item: Item, stop: StopFlag, progress: AtomicLong): String {
         if (item.kind == "dir") {
-            // An empty folder: create each level (existing ones are fine).
+            // An empty folder: create each missing level idempotently (existing ones are reused, never cloned).
             val full = joinRemote(item.remoteDir, item.remotePath)
-            var parent = ""
-            for (part in full.split('/')) {
-                api.mkdir(parent, part)
-                parent = joinRemote(parent, part)
+            val remoteBatch = store.batchRemoteId(item.batchId)
+            if (full.isNotEmpty() && !ensuredDirs.contains(item.batchId to full)) {
+                if (canMkdirReuse) {
+                    val idx = full.lastIndexOf('/')
+                    val parent = if (idx < 0) "" else full.substring(0, idx)
+                    val leaf = if (idx < 0) full else full.substring(idx + 1)
+                    api.mkdirReuse(parent, leaf, remoteBatch)
+                } else {
+                    var parent = ""
+                    for (part in full.split('/').filter { it.isNotEmpty() }) {
+                        val next = joinRemote(parent, part)
+                        val key = item.batchId to next
+                        if (ensuredDirs.add(key)) {
+                            try {
+                                val exists = runCatching { api.list(parent).children.any { it.isDir && it.name == part } }.getOrDefault(false)
+                                if (!exists) api.mkdir(parent, part)
+                            } catch (t: Throwable) {
+                                ensuredDirs.remove(key)
+                                throw t
+                            }
+                        }
+                        parent = next
+                    }
+                }
+                if (ensuredDirs.size > 20_000) ensuredDirs.clear()
+                var cur = ""
+                for (part in full.split('/').filter { it.isNotEmpty() }) {
+                    cur = joinRemote(cur, part)
+                    ensuredDirs.add(item.batchId to cur)
+                }
             }
             return full
         }

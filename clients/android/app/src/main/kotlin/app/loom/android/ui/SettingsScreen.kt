@@ -59,7 +59,11 @@ import app.loom.android.LoomApp
 import app.loom.android.Notifications
 import app.loom.android.UpdateMode
 import app.loom.android.UpdateState
+import app.loom.engine.NetworkTestReport
+import app.loom.engine.Via
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
@@ -70,6 +74,11 @@ fun SettingsScreen(app: LoomApp, onBack: () -> Unit, onSignOut: () -> Unit) {
     var settings by remember { mutableStateOf(app.config.settings) }
     var mode by remember { mutableStateOf(app.config.updateMode) }
     val update by app.updates.state.collectAsState()
+    val engine by app.engine.collectAsState()
+    val snapshot = engine?.snapshot?.collectAsState()?.value
+    var testingNet by remember { mutableStateOf(false) }
+    var netReport by remember { mutableStateOf<NetworkTestReport?>(null) }
+    var netError by remember { mutableStateOf<String?>(null) }
     var confirmSignOut by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) } // re-read Android's settings when coming back
     val scope = rememberCoroutineScope()
@@ -121,6 +130,88 @@ fun SettingsScreen(app: LoomApp, onBack: () -> Unit, onSignOut: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     Toggle("Wi-Fi only", "Wait for Wi-Fi instead of using mobile data", settings.wifiOnly) { save(settings.copy(wifiOnly = it)) }
                     Toggle("Directly on the home network", "Skip the internet when this device is at home with Loom", settings.useLan) { save(settings.copy(useLan = it)) }
+                }
+
+                Section("Home network & speed test") {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val routeText = when {
+                            snapshot == null -> "Checking connection…"
+                            snapshot.offline -> "Server offline"
+                            snapshot.via == "lan" -> "Connected directly on Home Network (LAN)"
+                            else -> "Connected via Internet (remote proxy)"
+                        }
+                        Text(routeText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text(
+                            "Run a quick in-memory check to verify home-network reachability and measure actual transfer throughput.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (testingNet) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        netError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                        netReport?.let { r ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        if (r.via == Via.Lan) "Route: Direct Home Network (LAN)" else "Route: Internet (Remote Proxy)",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        buildString {
+                                            append("Latency: ")
+                                            if (r.lanLatencyMs != null) append("${r.lanLatencyMs} ms LAN · ")
+                                            append("${r.internetLatencyMs} ms Internet")
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Text(
+                                        "Download: ${"%.1f".format(r.downloadMbps)} Mbps (${"%.1f".format(r.downloadMbps / 8.0)} MB/s)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Text(
+                                        "Upload: ${"%.1f".format(r.uploadMbps)} Mbps (${"%.1f".format(r.uploadMbps / 8.0)} MB/s)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    r.clientIp?.let {
+                                        Text("Client IP seen by server: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    r.warning?.let { warn ->
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                        Row {
+                            OutlinedButton(
+                                onClick = {
+                                    val e = engine ?: return@OutlinedButton
+                                    testingNet = true
+                                    netError = null
+                                    scope.launch {
+                                        try {
+                                            netReport = withContext(Dispatchers.IO) { e.networkTest() }
+                                        } catch (ex: Exception) {
+                                            netError = ex.message ?: "Speed test failed"
+                                        } finally {
+                                            testingNet = false
+                                        }
+                                    }
+                                },
+                                enabled = engine != null && !testingNet,
+                            ) {
+                                Text(if (testingNet) "Testing…" else "Test home network & speed")
+                            }
+                        }
+                    }
                 }
 
                 Section("In the background") {

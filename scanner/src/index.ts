@@ -13,16 +13,20 @@
  * never walks the media folder, so drives can stay asleep.
  */
 import pg from "pg";
+import { Prisma } from "@prisma/client";
 import { mkdir, readdir } from "fs/promises";
 import { join } from "path";
 import { prisma, log, setStatus, THUMB_DIR, PREVIEW_DIR, VIDEO_CACHE_DIR, TEMP_DIR } from "./common.js";
 import { runFullRescan, repairParentPaths } from "./rescan.js";
 import { processNodeById, indexAndProcessPath } from "./process.js";
+import { applyMediaHardware } from "./media.js";
+import { getScannerHardwareConfig } from "./hardware.js";
 import { runMaintenance } from "./maintenance.js";
 
-const CONCURRENCY = Math.max(1, Math.min(8, parseInt(process.env.LOOM_WORKER_CONCURRENCY ?? "2", 10) || 2));
+const MAX_PROCESS_WORKERS = 4;
 const POLL_MS = 15_000;
 const MAINTENANCE_MS = 60 * 60 * 1000;
+const ACTIVE_UPLOAD_WINDOW_MS = 20_000;
 
 type Lane = "rescan" | "process";
 const LANE_TYPES: Record<Lane, string[]> = {
@@ -104,8 +108,83 @@ async function runJob(job: ClaimedJob) {
   }
 }
 
+let activeProcessWorkers = 0;
+
+/**
+ * Determine whether background thumbnail/preview processing should yield:
+ * - paused manually by Owner (`scanner_paused = "true"`), or
+ * - active upload sessions / upload settle window still hot (unless Owner triggered "Process now").
+ */
+async function processWaitReason(uploadSettleMs: number): Promise<string | null> {
+  const activeCutoff = new Date(Date.now() - ACTIVE_UPLOAD_WINDOW_MS);
+  const [statuses, activeUploads] = await Promise.all([
+    prisma.systemStatus.findMany({
+      where: { key: { in: ["scanner_paused", "scanner_force_until", "last_upload_at"] } },
+    }),
+    prisma.uploadSession.count({
+      where: { result: { equals: Prisma.DbNull }, expiresAt: { gt: new Date() }, updatedAt: { gt: activeCutoff } },
+    }),
+  ]);
+  const map = new Map(statuses.map((s) => [s.key, s.value]));
+  if (map.get("scanner_paused") === "true") return "paused";
+
+  const forceUntil = map.has("scanner_force_until") ? new Date(map.get("scanner_force_until")!).getTime() : 0;
+  if (forceUntil > Date.now()) return null;
+
+  if (activeUploads > 0) return "waiting_for_uploads";
+  const lastUpload = map.has("last_upload_at") ? new Date(map.get("last_upload_at")!).getTime() : 0;
+  if (lastUpload > 0 && Date.now() - lastUpload < uploadSettleMs) return "waiting_for_uploads";
+  return null;
+}
+
+async function setIdleGateStatus(gateStatus: string) {
+  const pending = await prisma.scanJob.count({ where: { type: "PROCESS_FILE", status: "PENDING" } }).catch(() => 0);
+  if (pending === 0 && gateStatus === "waiting_for_uploads") {
+    await setStatus("scanner_status", "idle");
+  } else {
+    await setStatus("scanner_status", gateStatus);
+  }
+}
+
 async function laneWorker(lane: Lane, n: number) {
   while (!stopping) {
+    if (lane === "process") {
+      const cfg = await getScannerHardwareConfig();
+      applyMediaHardware(cfg.limits);
+      if (n > cfg.limits.workerConcurrency) {
+        await sleepUntilWoken(POLL_MS + n * 250);
+        continue;
+      }
+      const gate = await processWaitReason(cfg.limits.uploadSettleMs).catch(() => null);
+      if (gate) {
+        if (n === 1) await setIdleGateStatus(gate);
+        const waitMs = gate === "paused" ? 5000 : Math.min(2000, Math.max(500, cfg.limits.uploadSettleMs));
+        await sleepUntilWoken(waitMs);
+        continue;
+      }
+      let job: ClaimedJob | null = null;
+      try {
+        job = await claim(lane);
+      } catch (err) {
+        log("ERROR", `Could not claim a ${lane} job`, { error: String(err) });
+      }
+      if (job) {
+        activeProcessWorkers++;
+        if (activeProcessWorkers === 1) await setStatus("scanner_status", "processing");
+        try {
+          await runJob(job);
+        } finally {
+          activeProcessWorkers--;
+          if (activeProcessWorkers === 0) await setStatus("scanner_status", "idle");
+        }
+        if (cfg.limits.jobDelayMs > 0) await sleepUntilWoken(cfg.limits.jobDelayMs);
+        continue;
+      }
+      if (n === 1 && activeProcessWorkers === 0) await setStatus("scanner_status", "idle");
+      await sleepUntilWoken(POLL_MS + n * 250);
+      continue;
+    }
+
     let job: ClaimedJob | null = null;
     try {
       job = await claim(lane);
@@ -167,7 +246,12 @@ async function waitForMigrations() {
 }
 
 async function main() {
-  log("INFO", `Loom scanner starting (processing concurrency: ${CONCURRENCY})`);
+  const hw = await getScannerHardwareConfig().catch(() => null);
+  if (hw) applyMediaHardware(hw.limits);
+  log(
+    "INFO",
+    `Loom scanner starting (tier=${hw?.detectedTier ?? "unknown"}, profile=${hw?.effectiveProfile ?? "eco"}, concurrency=${hw?.limits.workerConcurrency ?? 1}, cpus=${hw?.cpuCount ?? 1}, ram=${hw?.ramMb ?? 0}MB)`
+  );
   try {
     for (const d of [THUMB_DIR, PREVIEW_DIR, VIDEO_CACHE_DIR, TEMP_DIR]) await mkdir(d, { recursive: true });
   } catch (err) {
@@ -196,7 +280,7 @@ async function main() {
   setInterval(() => runMaintenance(), MAINTENANCE_MS).unref();
 
   const workers = [laneWorker("rescan", 0)];
-  for (let i = 0; i < CONCURRENCY; i++) workers.push(laneWorker("process", i + 1));
+  for (let i = 0; i < MAX_PROCESS_WORKERS; i++) workers.push(laneWorker("process", i + 1));
   await Promise.all(workers);
 }
 

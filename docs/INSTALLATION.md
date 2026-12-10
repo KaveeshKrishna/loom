@@ -23,7 +23,7 @@ The installer:
 3. Refuses a cache folder that is the media folder or sits inside it. If the media folder doesn't exist, it asks before creating it, so a typo doesn't leave you with an empty library.
 4. Generates `.env` from `.env.example`, filling in a random `POSTGRES_PASSWORD` and `BETTER_AUTH_SECRET`.
 5. Creates the media and cache folders if they're missing, and gives the cache folder to uid 1000 (if that fails, see [Troubleshooting](TROUBLESHOOTING.md#permission-denied-writing-to-cache)). It never changes ownership of an existing media folder: that's your data.
-6. Builds the Docker images, starts the containers, and waits for `/api/health` to report ready.
+6. Builds the Docker images, starts the containers, auto-tunes background workers to this machine's CPU/RAM, and waits for `/api/health` to report ready.
 
 It's safe to re-run at any time. If a `.env` already exists, the installer uses its settings instead of asking again and never overwrites it. It stops if that `.env` still contains an example password or secret.
 

@@ -21,6 +21,8 @@ import { formatBytes } from "@/lib/utils";
 import { filesHref, parentOf } from "@/lib/client/api";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, Minimize2, RotateCcw, Sparkles, Pause, Play, Wifi } from "lucide-react";
 import { openNativeWindow, useNativeTransfers, type NativeTransfers } from "@/lib/client/native";
+import { Dialog } from "@/components/ui/Dialog";
+import { toast } from "@/components/ui/Toaster";
 
 function formatEta(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
@@ -125,9 +127,11 @@ function NativeTransfersPill({ t }: { t: NativeTransfers }) {
 }
 
 export function UploadWidget() {
-  const { uploads, isVisible, setVisible, cancelUpload, pauseUpload, resumeUpload, pauseAll, resumeAll, cancelAll, retryUpload, dismissUpload, clearCompleted, unfinished } =
+  const { uploads, isVisible, setVisible, cancelUpload, pauseUpload, resumeUpload, pauseAll, resumeAll, cancelAll, wipeAll, retryUpload, dismissUpload, clearCompleted, unfinished } =
     useUpload();
   const [collapsed, setCollapsed] = useState(false);
+  const [cancelPrompt, setCancelPrompt] = useState<{ mode: "all" } | { mode: "one"; id: string; name: string } | null>(null);
+  const [wiping, setWiping] = useState(false);
   const native = useNativeTransfers();
 
   if (native && uploads.length === 0) return <NativeTransfersPill t={native} />;
@@ -260,7 +264,10 @@ export function UploadWidget() {
                 </button>
               )}
               <button
-                onClick={cancelAll}
+                onClick={() => {
+                  pauseAll();
+                  setCancelPrompt({ mode: "all" });
+                }}
                 className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md border text-[hsl(var(--muted-foreground))] hover:text-red-500 hover:bg-red-500/10"
               >
                 <X size={12} /> Cancel all
@@ -277,7 +284,11 @@ export function UploadWidget() {
             <UploadRow
               key={entry.id}
               entry={entry}
-              onCancel={() => cancelUpload(entry.id)}
+              onCancel={() => {
+                pauseUpload(entry.id);
+                const label = entry.finalPath ? entry.finalPath.split("/").pop()! : entry.relativePath.split("/").pop()!;
+                setCancelPrompt({ mode: "one", id: entry.id, name: label });
+              }}
               onPause={() => pauseUpload(entry.id)}
               onResume={() => resumeUpload(entry.id)}
               onRetry={() => retryUpload(entry.id)}
@@ -286,6 +297,113 @@ export function UploadWidget() {
           ))}
         </div>
       )}
+
+      <Dialog
+        open={cancelPrompt !== null}
+        onClose={() => {
+          if (!wiping) setCancelPrompt(null);
+        }}
+        title={cancelPrompt?.mode === "one" ? "Cancel this upload?" : "Cancel upload?"}
+        footer={
+          cancelPrompt?.mode === "one" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  resumeUpload(cancelPrompt.id);
+                  setCancelPrompt(null);
+                }}
+                className="px-3.5 py-1.5 rounded-lg border text-sm hover:bg-[hsl(var(--accent))]"
+              >
+                Continue uploading
+              </button>
+              <button
+                type="button"
+                data-autofocus="true"
+                onClick={() => {
+                  cancelUpload(cancelPrompt.id);
+                  setCancelPrompt(null);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] text-sm font-medium hover:opacity-90"
+              >
+                Cancel upload
+              </button>
+            </>
+          ) : (
+            <div className="flex flex-wrap justify-end gap-2 w-full">
+              <button
+                type="button"
+                disabled={wiping}
+                onClick={() => {
+                  resumeAll();
+                  setCancelPrompt(null);
+                }}
+                className="px-3.5 py-1.5 rounded-lg border text-sm hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+              >
+                Continue uploading
+              </button>
+              <button
+                type="button"
+                disabled={wiping}
+                data-autofocus="true"
+                onClick={() => {
+                  cancelAll();
+                  setCancelPrompt(null);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] text-sm font-medium hover:opacity-90 disabled:opacity-50"
+              >
+                Cancel &amp; keep uploaded
+              </button>
+              <button
+                type="button"
+                disabled={wiping}
+                onClick={async () => {
+                  setWiping(true);
+                  try {
+                    const res = await wipeAll();
+                    toast.success(
+                      res.deletedFiles || res.deletedDirs
+                        ? `Wiped ${res.deletedFiles} file${res.deletedFiles === 1 ? "" : "s"} and ${res.deletedDirs} folder${res.deletedDirs === 1 ? "" : "s"}`
+                        : "Upload cancelled and wiped"
+                    );
+                    setCancelPrompt(null);
+                  } finally {
+                    setWiping(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-50"
+              >
+                {wiping && <Loader2 size={14} className="animate-spin" />}
+                Wipe everything uploaded
+              </button>
+            </div>
+          )
+        }
+      >
+        {cancelPrompt?.mode === "one" ? (
+          <p className="text-sm text-[hsl(var(--muted-foreground))]">
+            Uploading <span className="font-medium text-[hsl(var(--foreground))]">{cancelPrompt.name}</span> is paused. Cancel this upload and discard its partial progress?
+          </p>
+        ) : (
+          <div className="space-y-2 text-sm text-[hsl(var(--muted-foreground))]">
+            <p>Uploads are paused so nothing else changes while you decide:</p>
+            <ul className="list-disc pl-5 space-y-1 text-xs">
+              <li>
+                <span className="font-medium text-[hsl(var(--foreground))]">Cancel &amp; keep uploaded</span> (default): stops remaining files and keeps any{" "}
+                {(() => {
+                  const activeBatchSet = new Set(active.map((u) => u.batchId));
+                  const batchDone = completed.filter((u) => activeBatchSet.has(u.batchId)).length;
+                  return `${batchDone} file${batchDone === 1 ? "" : "s"}`;
+                })()}{" "}
+                already finished in this upload.
+              </li>
+              <li>
+                <span className="font-medium text-red-500">Wipe everything uploaded</span>: permanently deletes all files and newly created empty folders from this upload right away. Pre-existing folders are never deleted.
+              </li>
+            </ul>
+          </div>
+        )}
+      </Dialog>
     </div>
   );
 }

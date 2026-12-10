@@ -110,6 +110,13 @@ fn new_ref() -> String {
     format!("loom-{}", hex::encode(b))
 }
 
+fn new_batch_ref() -> String {
+    use rand::Rng;
+    let mut b = [0u8; 12];
+    rand::thread_rng().fill(&mut b);
+    format!("dsk_{}", hex::encode(b))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
@@ -117,6 +124,7 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Store { conn: Arc::new(Mutex::new(conn)) };
         store.recover()?;
@@ -126,6 +134,7 @@ impl Store {
     pub fn in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -157,13 +166,18 @@ impl Store {
     // ── batches ──────────────────────────────────────────────────────────────
 
     pub fn create_batch(&self, dir: Direction, title: &str, remote_dir: &str, local_dir: Option<&str>, on_conflict: OnConflict) -> Result<BatchId> {
+        let remote_id = new_batch_ref();
         self.with(|c| {
             c.execute(
-                "INSERT INTO batches (direction, title, remote_dir, local_dir, on_conflict, state, created_at) VALUES (?, ?, ?, ?, ?, 'scanning', ?)",
-                params![dir.as_str(), title, remote_dir, local_dir, on_conflict.as_str(), now_ms()],
+                "INSERT INTO batches (direction, title, remote_dir, local_dir, on_conflict, state, remote_batch_id, created_at) VALUES (?, ?, ?, ?, ?, 'scanning', ?, ?)",
+                params![dir.as_str(), title, remote_dir, local_dir, on_conflict.as_str(), remote_id, now_ms()],
             )?;
             Ok(c.last_insert_rowid())
         })
+    }
+
+    pub fn batch_remote_id(&self, id: BatchId) -> Result<Option<String>> {
+        self.with(|c| c.query_row("SELECT remote_batch_id FROM batches WHERE id = ?", [id], |r| r.get(0)).optional().map(|v| v.flatten()))
     }
 
     pub fn batch_info(&self, id: BatchId) -> Result<Option<BatchInfo>> {
@@ -493,6 +507,27 @@ impl Store {
             };
             tx.commit()?;
             Ok(sessions)
+        })
+    }
+
+    /// Cancel a batch cleanly and return `(remote_batch_id, all_known_session_ids)`
+    /// so the server can permanently wipe all uploaded files and newly created folders.
+    pub fn wipe_cancel(&self, batch: BatchId) -> Result<(Option<String>, Vec<String>)> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let remote_id: Option<String> = tx
+                .query_row("SELECT remote_batch_id FROM batches WHERE id = ?", [batch], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let sessions: Vec<String> = {
+                let mut st = tx.prepare("SELECT session_id FROM items WHERE batch_id = ? AND session_id IS NOT NULL")?;
+                let rows = st.query_map([batch], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            tx.execute("UPDATE items SET state = 'cancelled', session_id = NULL WHERE batch_id = ?", [batch])?;
+            tx.execute("UPDATE batches SET state = 'cancelled', finished_at = ? WHERE id = ?", params![now_ms(), batch])?;
+            tx.commit()?;
+            Ok((remote_id, sessions))
         })
     }
 

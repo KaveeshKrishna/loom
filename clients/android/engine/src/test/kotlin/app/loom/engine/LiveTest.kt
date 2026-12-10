@@ -426,6 +426,76 @@ class LiveTest {
         runBlocking { e.shutdown() }
     }
 
+    @Test
+    fun nestedFoldersReuseWithoutDuplicatesAndCancelWipeIsSurgical() {
+        val (token, cookie) = pair()
+        val dest = uniq("and-wipe")
+        mkdir(cookie, dest)
+        val e = engine(token, File(tmp.root, "q2.db"), settings().copy(parallelFiles = 4))
+
+        // Pre-existing folder + file inside destination must NEVER be deleted by wipe-on-cancel.
+        val pre = File(media(), "$dest/Pre")
+        pre.mkdirs()
+        File(pre, "keep.txt").writeText("preexisting")
+
+        val up = File(tmp.root, "src")
+        File(up, "Pre").mkdirs()
+        File(up, "FreshSub/EmptyNew").mkdirs()
+        File(up, "Pre/new1.bin").writeBytes(random(64 * 1024))
+        File(up, "FreshSub/new2.bin").writeBytes(random(64 * 1024))
+        File(up, "FreshSub/slow.bin").writeBytes(random(8 * MIB))
+
+        val firstId = e.upload(UploadRequest(dest, listOf(src(File(up, "Pre")), src(File(up, "FreshSub"))), OnConflict.KeepBoth))
+        waitFor("first files uploaded", 40) {
+            File(media(), "$dest/Pre/new1.bin").exists() && File(media(), "$dest/FreshSub/new2.bin").exists()
+        }
+        val names = File(media(), dest).list()!!.toSet()
+        assertFalse("Unexpected duplicate Pre folder: $names", names.any { it.startsWith("Pre (") })
+        assertFalse("Unexpected duplicate FreshSub folder: $names", names.any { it.startsWith("FreshSub (") })
+
+        e.pause(firstId)
+        val outcome = runBlocking { e.cancelMode(firstId, wipe = true) }
+        assertTrue("Expected at least 2 wiped files, got ${outcome.deletedFiles}", outcome.deletedFiles >= 2)
+        assertTrue("Pre-existing file must remain", File(media(), "$dest/Pre/keep.txt").readText() == "preexisting")
+        assertFalse("New file under pre-existing folder must be wiped", File(media(), "$dest/Pre/new1.bin").exists())
+        assertFalse("New folder tree must be wiped", File(media(), "$dest/FreshSub").exists())
+        runBlocking { e.shutdown() }
+    }
+
+    @Test
+    fun pauseAllThenResumeSingleBatch() {
+        val (token, cookie) = pair()
+        val dest = uniq("and-resume-one")
+        mkdir(cookie, dest)
+        val f1 = File(tmp.root, "f1.bin").apply { writeBytes(random(3 * MIB)) }
+        val f2 = File(tmp.root, "f2.bin").apply { writeBytes(random(3 * MIB)) }
+        val e = engine(token, File(tmp.root, "q3.db"), settings().copy(speedLimit = MIB.toLong()))
+        val b1 = e.upload(UploadRequest(dest, listOf(src(f1)), OnConflict.KeepBoth))
+        val b2 = e.upload(UploadRequest(dest, listOf(src(f2)), OnConflict.KeepBoth))
+        waitFor("batches active", 20) { e.batches(true).size == 2 }
+        e.pause(null)
+        assertTrue(e.snapshot.value.allPaused)
+        e.resume(b1)
+        assertFalse("Resuming single batch must lift global allPaused hold", e.snapshot.value.allPaused)
+        e.updateSettings(settings())
+        assertEquals(1, waitBatch(e, b1, 45).filesDone)
+        assertTrue("Second batch must remain paused", e.batches(true).first { it.id == b2 }.paused)
+        e.resume(b2)
+        assertEquals(1, waitBatch(e, b2, 45).filesDone)
+        runBlocking { e.shutdown() }
+    }
+
+    @Test
+    fun networkSpeedTestReturnsValidMetrics() {
+        val (token, _) = pair()
+        val e = engine(token, File(tmp.root, "q4.db"))
+        val report = runBlocking { e.networkTest() }
+        assertTrue(report.internetLatencyMs > 0)
+        assertTrue(report.downloadMbps > 0.0)
+        assertTrue(report.uploadMbps > 0.0)
+        runBlocking { e.shutdown() }
+    }
+
     companion object {
         /** One paired device shared by the tests (pairing is rate-limited on the server, as it should be). */
         private var shared: Pair<String, String>? = null

@@ -117,7 +117,12 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         if (lostTimer) clearTimeout(lostTimer);
         lostTimer = null;
         setLost(false);
-        if (wasLost) void checkBuild();
+        if (wasLost) {
+          void checkBuild();
+          // Catch up any index changes missed while SSE was disconnected or WebView suspended.
+          emitDirChange(["*"]);
+          window.dispatchEvent(new Event("loom-refresh"));
+        }
         wasLost = false;
       };
       es.onerror = () => {
@@ -142,8 +147,25 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       };
     };
     open();
+    let lastWakeRefresh = 0;
+    const onWake = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastWakeRefresh < 3000) return;
+      lastWakeRefresh = now;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        wasLost = true;
+        open();
+      } else {
+        window.dispatchEvent(new Event("loom-refresh"));
+      }
+    };
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
     return () => {
       closed = true;
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
       if (retry) clearTimeout(retry);
       if (lostTimer) clearTimeout(lostTimer);
       es?.close();

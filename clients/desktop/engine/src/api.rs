@@ -6,7 +6,7 @@
 //! of `<lan>/api/client/info` answers with this server's instance id; any
 //! connection failure on it switches back to the public address at once.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use url::Url;
 use crate::error::{Error, Result};
 
 const LAN_PROBE_EVERY: Duration = Duration::from_secs(60);
-const LAN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const LAN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -187,6 +187,43 @@ pub struct Listing {
     pub can_write: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WipeOutcome {
+    #[serde(default)]
+    pub cancelled_sessions: u64,
+    #[serde(default)]
+    pub deleted_files: u64,
+    #[serde(default)]
+    pub deleted_dirs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkTestReport {
+    pub route: String,
+    pub lan_configured: bool,
+    pub lan_reachable: bool,
+    pub lan_url: Option<String>,
+    pub lan_latency_ms: Option<u64>,
+    pub lan_error: Option<String>,
+    pub internet_latency_ms: Option<u64>,
+    pub download_mbps: f64,
+    pub download_bps: u64,
+    pub upload_mbps: f64,
+    pub upload_bps: u64,
+}
+
+fn describe_lan_err(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "Timed out reaching LAN address — check that all routers/extenders use Access Point (Bridge) mode on the same subnet, Client Isolation is off, and the LAN port is open in firewall.".into()
+    } else if e.is_connect() {
+        "Could not connect to LAN address — confirm this device is on the home Wi-Fi/Ethernet and the firewall allows the LAN port.".into()
+    } else {
+        format!("LAN probe failed: {e}")
+    }
+}
+
 /// Outcome of sending one numbered chunk.
 #[derive(Debug, Clone)]
 pub enum ChunkOutcome {
@@ -204,6 +241,7 @@ struct Inner {
     public: RwLock<reqwest::Client>,
     lan: RwLock<Option<(Url, reqwest::Client)>>,
     lan_ok: AtomicBool,
+    lan_failures: AtomicU32,
     lan_probed: Mutex<Option<Instant>>,
     user_agent: String,
 }
@@ -229,7 +267,7 @@ fn lan_client(user_agent: &str, ca_pem: &str) -> Result<reqwest::Client> {
     base_client(user_agent)
         .tls_built_in_root_certs(false)
         .add_root_certificate(ca)
-        .connect_timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| Error::Permanent(format!("Can't set up the LAN connection: {e}")))
 }
@@ -249,6 +287,7 @@ impl Api {
                 public: RwLock::new(public),
                 lan: RwLock::new(None),
                 lan_ok: AtomicBool::new(false),
+                lan_failures: AtomicU32::new(0),
                 lan_probed: Mutex::new(None),
                 user_agent: user_agent.to_string(),
             }),
@@ -326,6 +365,9 @@ impl Api {
         .await
         .unwrap_or(false);
         let was = self.inner.lan_ok.swap(ok, Ordering::SeqCst);
+        if ok {
+            self.inner.lan_failures.store(0, Ordering::SeqCst);
+        }
         if ok != was {
             tracing::info!(lan = ok, "LAN address {}", if ok { "is reachable: using it" } else { "isn't reachable" });
         }
@@ -334,7 +376,8 @@ impl Api {
 
     fn pick(&self) -> (Url, reqwest::Client, Via) {
         if self.inner.lan_ok.load(Ordering::SeqCst) {
-            if let Some((url, client)) = self.inner.lan.read().unwrap().clone() {
+            let lan_target = { self.inner.lan.read().unwrap().clone() };
+        if let Some((url, client)) = lan_target {
                 return (url, client, Via::Lan);
             }
         }
@@ -347,10 +390,8 @@ impl Api {
     }
 
     /// Send a request (built fresh for each attempt), over the LAN when it's
-    /// up; a LAN failure retries once over the internet. Any failure to get a
-    /// response counts, not only "can't connect": leaving the home network
-    /// also kills connections that are already open, and reusing one of those
-    /// fails as "connection closed".
+    /// up; a LAN failure retries once over the internet. Hard connect failures
+    /// (or 3 consecutive transient errors) demote LAN until the next probe.
     async fn send(&self, make: impl Fn(&reqwest::Client, Url) -> RequestBuilder, path: &str) -> Result<Response> {
         let (base, client, via) = self.pick();
         let url = base.join(path).map_err(|e| Error::Permanent(e.to_string()))?;
@@ -358,13 +399,25 @@ impl Api {
         match res {
             Err(e) if via == Via::Lan && !e.is_builder() => {
                 tracing::debug!("LAN request failed ({e}); retrying over the internet");
-                self.lan_down();
-                let (base, client, _) = self.pick();
+                let fails = self.inner.lan_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                if e.is_connect() || fails >= 3 {
+                    self.lan_down();
+                } else {
+                    self.inner.lan_ok.store(false, Ordering::SeqCst);
+                    *self.inner.lan_probed.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(52));
+                }
+                let base = Url::parse(&self.inner.cfg.read().unwrap().public_url).expect("checked when configured");
+                let pub_client = self.inner.public.read().unwrap().clone();
                 let url = base.join(path).map_err(|e| Error::Permanent(e.to_string()))?;
-                Ok(make(&client, url).bearer_auth(self.token()).send().await?)
+                Ok(make(&pub_client, url).bearer_auth(self.token()).send().await?)
             }
             Err(e) => Err(e.into()),
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                if via == Via::Lan {
+                    self.inner.lan_failures.store(0, Ordering::SeqCst);
+                }
+                Ok(r)
+            }
         }
     }
 
@@ -396,6 +449,150 @@ impl Api {
         self.json(Method::GET, "/api/devices/me", None).await
     }
 
+    pub async fn update_device(&self, app_version: &str, name: Option<&str>) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert("appVersion".into(), json!(app_version));
+        if let Some(n) = name {
+            body.insert("name".into(), json!(n));
+        }
+        let _: serde_json::Value = self.json(Method::PATCH, "/api/devices/me", Some(serde_json::Value::Object(body))).await?;
+        Ok(())
+    }
+
+    pub async fn network_test(&self) -> Result<NetworkTestReport> {
+        // Refresh client info so we always inspect current LAN status from the server.
+        let mut lan_configured = self.inner.lan.read().unwrap().is_some();
+        let mut lan_url: Option<String> = self.inner.cfg.read().unwrap().lan.as_ref().map(|l| l.url.clone());
+        if let Ok(info) = self.client_info().await {
+            if !info.instance_id.is_empty() {
+                self.set_instance_id(Some(info.instance_id));
+            }
+            if let Some(l) = info.lan {
+                lan_configured = true;
+                lan_url = Some(l.url.clone());
+                let _ = self.set_lan(Some(LanConfig { url: l.url, ca_pem: l.ca_pem }));
+            } else {
+                lan_configured = false;
+                lan_url = None;
+            }
+        }
+
+        let token = self.token();
+        let expected_id = self.inner.cfg.read().unwrap().instance_id.clone();
+        let mut lan_reachable = false;
+        let mut lan_latency_ms: Option<u64> = None;
+        let mut lan_error: Option<String> = None;
+
+        let lan_target = { self.inner.lan.read().unwrap().clone() };
+        if let Some((url, client)) = lan_target {
+            let t0 = Instant::now();
+            match client.get(url.join("/api/client/info").map_err(|e| Error::Permanent(e.to_string()))?).timeout(LAN_PROBE_TIMEOUT).send().await {
+                Ok(res) if res.status().is_success() => {
+                    let info_val: serde_json::Value = res.json().await.unwrap_or_default();
+                    let matches_id = expected_id.as_deref() == info_val.get("instanceId").and_then(|v| v.as_str());
+                    if matches_id {
+                        let ping_res = client
+                            .get(url.join("/api/network/ping").map_err(|e| Error::Permanent(e.to_string()))?)
+                            .bearer_auth(&token)
+                            .timeout(LAN_PROBE_TIMEOUT)
+                            .send()
+                            .await;
+                        match ping_res {
+                            Ok(pr) if pr.status().is_success() => {
+                                lan_latency_ms = Some(t0.elapsed().as_millis().max(1) as u64);
+                                lan_reachable = true;
+                                self.inner.lan_ok.store(true, Ordering::SeqCst);
+                                self.inner.lan_failures.store(0, Ordering::SeqCst);
+                            }
+                            Ok(pr) => lan_error = Some(format!("LAN server answered HTTP {}", pr.status().as_u16())),
+                            Err(e) => lan_error = Some(describe_lan_err(&e)),
+                        }
+                    } else {
+                        lan_error = Some("A different Loom server answered at the LAN address.".into());
+                    }
+                }
+                Ok(res) => lan_error = Some(format!("LAN address returned HTTP {}", res.status().as_u16())),
+                Err(e) => lan_error = Some(describe_lan_err(&e)),
+            }
+        } else if lan_configured {
+            lan_error = Some("Home network connection is turned off in Settings.".into());
+        } else {
+            lan_error = Some("Direct LAN access is not enabled on the server (run scripts/lan.sh enable on the server).".into());
+        }
+
+        // Measure Internet baseline latency.
+        let pub_url_str = { self.inner.cfg.read().unwrap().public_url.clone() };
+        let pub_base = Url::parse(&pub_url_str).map_err(|e| Error::Permanent(e.to_string()))?;
+        let pub_client = { self.inner.public.read().unwrap().clone() };
+        let mut internet_latency_ms: Option<u64> = None;
+        let t_pub = Instant::now();
+        if let Ok(r) = pub_client
+            .get(pub_base.join("/api/network/ping").map_err(|e| Error::Permanent(e.to_string()))?)
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                internet_latency_ms = Some(t_pub.elapsed().as_millis().max(1) as u64);
+            }
+        }
+
+        // Pick active target for throughput test (LAN when reachable, else Internet).
+        let (bench_base, bench_client, route) = if lan_reachable {
+            let (u, c) = { self.inner.lan.read().unwrap().clone() }.unwrap();
+            (u, c, "lan".to_string())
+        } else {
+            (pub_base, pub_client, "internet".to_string())
+        };
+
+        let test_bytes: usize = 8 * 1024 * 1024;
+        let dl_url = bench_base.join(&format!("/api/network/speedtest?bytes={test_bytes}")).map_err(|e| Error::Permanent(e.to_string()))?;
+        let t_dl = Instant::now();
+        let dl_res = check(bench_client.get(dl_url).bearer_auth(&token).timeout(Duration::from_secs(60)).send().await?).await?;
+        let dl_data = dl_res.bytes().await?;
+        let dl_secs = t_dl.elapsed().as_secs_f64().max(0.005);
+        let dl_bps = dl_data.len() as f64 / dl_secs;
+        let download_mbps = (dl_bps * 8.0) / 1_000_000.0;
+
+        let mut payload = vec![0u8; test_bytes];
+        let mut x: u32 = 0x1357_9bdf;
+        for chunk in payload.chunks_exact_mut(4) {
+            x = x.wrapping_mul(0x85eb_ca6b) ^ (x >> 15);
+            chunk.copy_from_slice(&x.to_le_bytes());
+        }
+        let ul_url = bench_base.join("/api/network/speedtest").map_err(|e| Error::Permanent(e.to_string()))?;
+        let t_ul = Instant::now();
+        let _ = check(
+            bench_client
+                .post(ul_url)
+                .bearer_auth(&token)
+                .header("content-type", "application/octet-stream")
+                .timeout(Duration::from_secs(60))
+                .body(payload)
+                .send()
+                .await?,
+        )
+        .await?;
+        let ul_secs = t_ul.elapsed().as_secs_f64().max(0.005);
+        let ul_bps = test_bytes as f64 / ul_secs;
+        let upload_mbps = (ul_bps * 8.0) / 1_000_000.0;
+
+        Ok(NetworkTestReport {
+            route,
+            lan_configured,
+            lan_reachable,
+            lan_url,
+            lan_latency_ms,
+            lan_error,
+            internet_latency_ms,
+            download_mbps: (download_mbps * 100.0).round() / 100.0,
+            download_bps: dl_bps.round() as u64,
+            upload_mbps: (upload_mbps * 100.0).round() / 100.0,
+            upload_bps: ul_bps.round() as u64,
+        })
+    }
+
     /// A one-time path that signs the app's web view in.
     pub async fn web_login(&self) -> Result<String> {
         let v: serde_json::Value = self.json(Method::POST, "/api/devices/web-login", Some(json!({}))).await?;
@@ -417,6 +614,24 @@ impl Api {
         let res = self.send(|c, url| c.post(url).json(&json!({ "parentPath": parent, "name": name })), "/api/fs/mkdir").await?;
         if res.status() == StatusCode::CONFLICT {
             return Ok(()); // already there
+        }
+        check(res).await?;
+        Ok(())
+    }
+
+    /// Create or reuse an existing folder without generating `(1)` duplicates.
+    pub async fn mkdir_reuse(&self, parent: &str, name: &str, batch_id: Option<&str>) -> Result<()> {
+        let mut body = serde_json::Map::new();
+        body.insert("parentPath".into(), json!(parent));
+        body.insert("name".into(), json!(name));
+        body.insert("ifExists".into(), json!("reuse"));
+        if let Some(b) = batch_id {
+            body.insert("batchId".into(), json!(b));
+        }
+        let body = serde_json::Value::Object(body);
+        let res = self.send(|c, url| c.post(url).json(&body), "/api/fs/mkdir").await?;
+        if res.status() == StatusCode::CONFLICT {
+            return Err(Error::Permanent(format!("\"{name}\" already exists as a file")));
         }
         check(res).await?;
         Ok(())
@@ -450,22 +665,29 @@ impl Api {
         size: u64,
         last_modified: i64,
         client_ref: &str,
+        batch_id: Option<&str>,
         chunk_size: u64,
     ) -> Result<Session> {
-        self.json(
-            Method::POST,
-            "/api/upload/sessions",
-            Some(json!({
-                "destDir": dest_dir,
-                "relativePath": relative_path,
-                "size": size,
-                "lastModified": last_modified,
-                "mode": "chunks",
-                "clientRef": client_ref,
-                "chunkSize": chunk_size,
-            })),
-        )
-        .await
+        let mut body = serde_json::Map::new();
+        body.insert("destDir".into(), json!(dest_dir));
+        body.insert("relativePath".into(), json!(relative_path));
+        body.insert("size".into(), json!(size));
+        body.insert("lastModified".into(), json!(last_modified));
+        body.insert("mode".into(), json!("chunks"));
+        body.insert("clientRef".into(), json!(client_ref));
+        body.insert("chunkSize".into(), json!(chunk_size));
+        if let Some(b) = batch_id {
+            body.insert("batchId".into(), json!(b));
+        }
+        self.json(Method::POST, "/api/upload/sessions", Some(serde_json::Value::Object(body))).await
+    }
+
+    pub async fn wipe_batch(&self, batch_id: Option<&str>, session_ids: &[String]) -> Result<WipeOutcome> {
+        let body = json!({
+            "batchId": batch_id,
+            "sessionIds": session_ids,
+        });
+        self.json(Method::POST, "/api/upload/wipe", Some(body)).await
     }
 
     pub async fn get_session(&self, id: &str) -> Result<Session> {

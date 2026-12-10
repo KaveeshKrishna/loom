@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import app.loom.engine.LanConfig
 import app.loom.engine.Settings
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -50,6 +51,24 @@ class Config(context: Context) {
         get() = prefs.getString("userEmail", null)
         set(v) = prefs.edit().putString("userEmail", v).apply()
 
+    var instanceId: String?
+        get() = prefs.getString("instanceId", null)
+        set(v) = prefs.edit().putString("instanceId", v).apply()
+
+    var lanConfig: LanConfig?
+        get() {
+            val u = prefs.getString("lanUrl", null) ?: return null
+            val pem = prefs.getString("lanCaPem", null) ?: return null
+            return LanConfig(u, pem)
+        }
+        set(v) = prefs.edit().apply {
+            if (v == null) {
+                remove("lanUrl").remove("lanCaPem")
+            } else {
+                putString("lanUrl", v.url).putString("lanCaPem", v.caPem)
+            }
+        }.apply()
+
     var token: String?
         get() = prefs.getString("token", null)?.let { Secrets.decrypt(it) }
         set(v) = prefs.edit().putString("token", v?.let { Secrets.encrypt(it) }).apply()
@@ -94,7 +113,15 @@ class Config(context: Context) {
         set(v) = prefs.edit().putBoolean("batteryAsked", v).apply()
 
     fun signOut() {
-        prefs.edit().remove("token").remove("userName").remove("userEmail").remove("lastFolder").apply()
+        prefs.edit()
+            .remove("token")
+            .remove("userName")
+            .remove("userEmail")
+            .remove("instanceId")
+            .remove("lanUrl")
+            .remove("lanCaPem")
+            .remove("lastFolder")
+            .apply()
     }
 
     companion object {

@@ -114,6 +114,15 @@ class LoomWeb(
         if (view.url.isNullOrEmpty() || view.url == "about:blank") load() else view.reload()
     }
 
+    /** Ask Loom's loaded web page to re-fetch folder/device state without full navigation. */
+    fun triggerRefresh() {
+        view.post {
+            if (!pairing && view.url.orEmpty().startsWith(server)) {
+                view.evaluateJavascript("window.dispatchEvent(new Event('loom-refresh'))", null)
+            }
+        }
+    }
+
     private fun openOutside(url: String) {
         runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }

@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { Client, owner, pairApp, lanRequest, sha256, randomBytes, closeDb, freshFolder, mediaFile, sql, LAN_CA } from "./helpers.ts";
+import { Client, owner, familyUser, pairApp, lanRequest, sha256, randomBytes, closeDb, freshFolder, mediaFile, sql, LAN_CA } from "./helpers.ts";
 
 after(closeDb);
 
@@ -96,4 +96,67 @@ test("LAN: an upload over the local network, and spoofed client addresses are ig
   const [row] = await sql(`SELECT "lastIp", "lastSeenAt" > now() - interval '1 minute' AS fresh FROM devices WHERE id = $1`, [deviceId]);
   assert.equal(row.fresh, true);
   assert.notEqual(row.lastIp, "6.6.6.6", "the LAN proxy replaces client-supplied addresses");
+});
+
+test("network ping & zero-disk speedtest, sharing visibility, and scanner hardware profiles", async () => {
+  const o = await owner();
+  const { app, token } = await pairApp(o);
+
+  const webPing = await app.get("/api/network/ping");
+  assert.equal(webPing.status, 200);
+  assert.equal(webPing.body.viaLan, false);
+
+  const lanPing = await lanRequest("GET", "/api/network/ping", { token });
+  assert.equal(lanPing.status, 200);
+  assert.equal(lanPing.body.viaLan, true);
+
+  const dl = await app.raw("GET", "/api/network/speedtest?bytes=131072");
+  assert.equal(dl.status, 200);
+  const dlBuf = Buffer.from(await dl.arrayBuffer());
+  assert.equal(dlBuf.length, 131072);
+
+  const ulPayload = randomBytes(131072);
+  const ulRes = await app.raw("POST", "/api/network/speedtest", {
+    body: ulPayload,
+    headers: { "content-type": "application/octet-stream", "content-length": String(ulPayload.length) },
+  });
+  assert.equal(ulRes.status, 200);
+  const ulJson = await ulRes.json();
+  assert.equal(ulJson.bytes, 131072);
+
+  // Scanner hardware report & profile toggle
+  const scanRes = await o.get("/api/scan");
+  assert.equal(scanRes.status, 200, JSON.stringify(scanRes.body));
+  assert.ok(["auto", "eco", "balanced", "fast"].includes(scanRes.body.hardware?.selectedProfile), JSON.stringify(scanRes.body));
+  assert.equal((await o.post("/api/scan", { action: "set_profile", profile: "balanced" })).status, 200);
+  const afterProfile = await o.get("/api/scan");
+  assert.equal(afterProfile.body.hardware.selectedProfile, "balanced");
+  await o.post("/api/scan", { action: "set_profile", profile: "auto" });
+
+  // Owner sharing visibility & revoke/restore toggle
+  assert.equal((await o.req("PUT", "/api/settings/sharing", { enabled: true })).status, 200);
+  const fam = await familyUser();
+  const folder = await freshFolder(fam.client);
+  const s = await fam.client.post("/api/upload/sessions", { destDir: folder, relativePath: "hi.txt", size: 2 });
+  const put = await fam.client.raw("PUT", `/api/upload/sessions/${s.body.id}?offset=0&final=1`, {
+    body: Buffer.from("hi"),
+    headers: { "x-chunk-sha256": sha256(Buffer.from("hi")) },
+  });
+  assert.equal(put.status, 200);
+
+  const famListed = await fam.client.get(`/api/files?path=${encodeURIComponent(folder)}`);
+  const nodeId = famListed.body.children[0].id;
+  const createdShare = await fam.client.post("/api/shares", { fileNodeId: nodeId });
+  assert.equal(createdShare.status, 201);
+
+  const ownerShares = await o.get("/api/shares?all=1");
+  assert.equal(ownerShares.status, 200);
+  assert.equal(ownerShares.body.canViewAll, true);
+  const shareId = createdShare.body.link.id;
+  assert.ok(ownerShares.body.links.some((x: any) => x.id === shareId));
+
+  assert.equal((await o.patch(`/api/shares/${shareId}`, { revoke: true })).status, 200);
+  const pausedShares = await o.get("/api/shares?all=1");
+  assert.ok(!pausedShares.body.links.find((x: any) => x.id === shareId)?.active);
+  assert.equal((await o.patch(`/api/shares/${shareId}`, { revoke: false })).status, 200);
 });

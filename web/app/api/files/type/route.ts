@@ -40,5 +40,8 @@ export const GET = route(async (req) => {
       break;
     }
   }
-  return NextResponse.json({ nodes: await serializeListed(out), nextCursor: exhausted ? null : cursor });
+  return NextResponse.json(
+    { nodes: await serializeListed(out), nextCursor: exhausted ? null : cursor },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 });

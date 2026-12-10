@@ -79,7 +79,12 @@ export function useFolderSizes(path: string | null, enabled: boolean) {
     setSizes({});
     load();
   }, [load]);
-  useDirChanges(path, () => load(), 1500);
+  useEffect(() => {
+    const h = () => load();
+    window.addEventListener("loom-refresh", h);
+    return () => window.removeEventListener("loom-refresh", h);
+  }, [load]);
+  useDirChanges(path, () => load(), 800);
   return sizes;
 }
 

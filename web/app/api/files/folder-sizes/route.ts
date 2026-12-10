@@ -31,5 +31,5 @@ export const GET = route(async (req) => {
     const rel = prefix + r.child;
     if (acl.canTraverse(rel)) sizes[r.child] = { size: r.size.toString(), files: Number(r.files) };
   }
-  return NextResponse.json({ path, sizes }, { headers: { "Cache-Control": "private, max-age=15" } });
+  return NextResponse.json({ path, sizes }, { headers: { "Cache-Control": "no-store" } });
 });

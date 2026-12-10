@@ -255,3 +255,45 @@ test("lastSeenAt is recorded for device requests", async () => {
   const rows = await sql(`SELECT "lastSeenAt" > now() - interval '1 minute' AS fresh FROM devices WHERE id = $1`, [deviceId]);
   assert.equal(rows[0].fresh, true);
 });
+
+test("direct email & password login links device, GET /api/devices lists browser sessions + apps, and users can sign out both", async () => {
+  const user = await familyUser();
+  const browser2 = await (await import("./helpers.ts")).signIn(user.email, user.password);
+
+  // Direct email + password sign-in from Android/Windows creates a linked Device under that email account.
+  const token = newToken();
+  const loginRes = await new Client().post("/api/devices/login", {
+    email: user.email,
+    password: user.password,
+    name: "Family Android Tablet",
+    platform: "android",
+    appVersion: "1.1.0",
+    tokenHash: sha256(token),
+  });
+  assert.equal(loginRes.status, 201, JSON.stringify(loginRes.body));
+  assert.equal(loginRes.body.status, "approved");
+  assert.equal(loginRes.body.user.email, user.email);
+  const deviceId = loginRes.body.device.id;
+
+  // Devices API lists both paired apps AND active web browser sessions (even for non-Owner Family users).
+  const listRes = await user.client.get("/api/devices");
+  assert.equal(listRes.status, 200, JSON.stringify(listRes.body));
+  assert.ok(listRes.body.devices.some((d: any) => d.id === deviceId && d.name === "Family Android Tablet"));
+  assert.ok(Array.isArray(listRes.body.sessions) && listRes.body.sessions.length >= 2, "lists web browser sessions");
+  const otherSession = listRes.body.sessions.find((s: any) => !s.current);
+  assert.ok(otherSession, "second browser session is present");
+
+  // User can sign out their other browser session and remove their own paired device.
+  const delSess = await user.client.del(`/api/devices/sessions/${otherSession.id}`);
+  assert.equal(delSess.status, 200);
+  assert.equal((await browser2.get("/api/files?path=")).status, 401, "revoked browser session loses access");
+
+  // Family user cannot revoke Owner's session.
+  const o = await owner();
+  const ownerList = await o.get("/api/devices");
+  const ownerSess = ownerList.body.sessions.find((s: any) => s.current);
+  assert.equal((await user.client.del(`/api/devices/sessions/${ownerSess.id}`)).status, 404);
+
+  assert.equal((await user.client.del(`/api/devices/${deviceId}`)).status, 200);
+  assert.equal((await new Client(token).get("/api/devices/me")).status, 401);
+});

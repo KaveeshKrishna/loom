@@ -60,4 +60,29 @@ class UnitTest {
         assertTrue(s.batches(false).single().title == "Trip")
         s.close()
     }
+
+    @Test
+    fun remoteBatchIdAndPauseSingleBatchWorkCleanly() {
+        val db = File(tmp.root, "b.db")
+        val s = Store.open(db)
+        val b1 = s.createBatch(Direction.Upload, "One", "Dest", null, OnConflict.KeepBoth)
+        val b2 = s.createBatch(Direction.Upload, "Two", "Dest", null, OnConflict.KeepBoth)
+        val remote1 = s.batchRemoteId(b1)!!
+        assertTrue(remote1.startsWith("mob-"))
+        s.setBatchState(b1, "active")
+        s.setBatchState(b2, "active")
+        s.insertItems(b1, OnConflict.KeepBoth, listOf(NewItem("file", "/1", "One/a.txt", 10, 1, null)))
+        s.insertItems(b2, OnConflict.KeepBoth, listOf(NewItem("file", "/2", "Two/b.txt", 20, 1, null)))
+        val item1 = s.pick(5, emptyList()).first { it.batchId == b1 }
+        s.setSession(item1.id, "sess-1")
+        s.setPaused(null, true)
+        assertTrue(s.batches(true).all { it.paused })
+        s.setPaused(b1, false)
+        val viewMap = s.batches(true).associateBy { it.id }
+        assertTrue(!viewMap[b1]!!.paused && viewMap[b2]!!.paused)
+        val (sessions, r) = s.batchSessionsAndRemoteId(b1)
+        assertEquals(listOf("sess-1"), sessions)
+        assertEquals(remote1, r)
+        s.close()
+    }
 }

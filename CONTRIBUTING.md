@@ -83,7 +83,7 @@ A few load-bearing patterns that aren't obvious from reading any single file. Pl
 - **Crash safety.** Anything that writes a file in more than one step must write to a `.loom-tmp-…` name and register a journal entry (`web/lib/fs-journal.ts`) so recovery can clean up after a power cut.
 - **JSON.** `FileNode` and `ContentIdentity` have `BigInt` fields. Serialize with `serializeListed()` (`web/lib/listing.ts`) or `toJson()` (`web/lib/http.ts`); a raw BigInt throws at serialization time.
 - **Queries.** Every query for files a user can see needs `inTrash: false`. A folder listing is `parentPath = <folder>`, and new rows must set `parentPath`.
-- **Background work.** Queue it with `queueProcessFile()` + `notifyScanner()` (`web/lib/jobs.ts`), and announce index changes with `publishChange()` (`web/lib/events.ts`) so open tabs update.
+- **Background work.** Queue it with `queueProcessFile()` + `notifyScanner()` (`web/lib/jobs.ts`), and announce index changes with `publishTreeChange()` (`web/lib/events.ts`) so open tabs and parent folder sizes update live.
 - **The idle-drive rule.** No filesystem watchers, no scanning on startup, no reading file contents during a rescan. See [ARCHITECTURE.md](docs/ARCHITECTURE.md#keeping-the-drive-idle).
 - **Scripts.** Shell scripts in `scripts/` share helpers from `scripts/lib.sh` and must pass `shellcheck -x`. They must never write to, move, delete or chown anything under `LOOM_MEDIA_PATH`.
 - **The demo.** The public demo (`loom-demo/`) has no server. Every new JSON API route needs a handler in `web/lib/demo/mockServer.ts`; anything loaded by `<img>`, `<video>` or `<a href>` needs `web/public/demo-sw.js` instead. See [loom-demo/README.md](loom-demo/README.md).
@@ -92,7 +92,7 @@ A few load-bearing patterns that aren't obvious from reading any single file. Pl
 
 ## Releases
 
-1. Bump `VERSION`, and the `version` in `web/package.json` and `scanner/package.json`.
+1. Bump `VERSION`, and the `version` in `web/package.json` and `scanner/package.json` (plus `clients/desktop/CHANGELOG.md` / `clients/android/CHANGELOG.md` and client version files when releasing apps).
 2. Add a section to [CHANGELOG.md](CHANGELOG.md), including anything people must do by hand. `update.sh` shows the version and change list before updating.
 3. If there are manual steps, add a version note to [docs/UPGRADING.md](docs/UPGRADING.md).
 

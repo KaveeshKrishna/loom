@@ -174,6 +174,9 @@ elif [ "$(stat -c %u "$LOOM_MEDIA_PATH" 2>/dev/null)" != "1000" ]; then
 fi
 info "Media:  $(cd "$LOOM_MEDIA_PATH" && pwd)"
 info "Cache:  $(cd "$LOOM_CACHE_PATH" && pwd)"
+CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+RAM_MB="$(awk '/MemTotal/ { printf "%d", $2/1024 }' /proc/meminfo 2>/dev/null || echo 0)"
+info "Hardware: ${CPU_CORES} CPU core(s), ${RAM_MB} MiB RAM (Loom auto-tunes concurrency & defers thumbnails during uploads)"
 echo
 
 # ── 5. Build & start ─────────────────────────────────────────────────────────

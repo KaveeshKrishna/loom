@@ -98,7 +98,15 @@ internal class Uploader(
                     continue
                 }
             } else {
-                val s = c.api.createSession(item.remoteDir, item.remotePath, size, item.mtimeMs, item.clientRef, chunkSizeFor(size))
+                val s = c.api.createSession(
+                    item.remoteDir,
+                    item.remotePath,
+                    size,
+                    item.mtimeMs,
+                    item.clientRef,
+                    chunkSizeFor(size),
+                    batchId = c.store.batchRemoteId(item.batchId),
+                )
                 c.store.setSession(item.id, s.id)
                 sessionId = s.id
                 s
@@ -217,10 +225,11 @@ internal class Uploader(
             override fun writeTo(sink: BufferedSink) {
                 // OkHttp may write the body again on a retry: count from zero each time.
                 progress.addAndGet(-sent.getAndSet(0))
+                val step = if (c.limiter.rate > 0) 64 * 1024 else 512 * 1024
                 var o = 0
                 while (o < data.size) {
                     if (c.stop.stopped) throw java.io.IOException("stopped")
-                    val n = minOf(64 * 1024, data.size - o)
+                    val n = minOf(step, data.size - o)
                     c.limiter.take(n)
                     sink.write(data, o, n)
                     c.meter.moved(batch, n.toLong())

@@ -145,6 +145,26 @@ export interface Pairing {
   checkCode: string;
 }
 
+export interface WipeOutcome {
+  cancelledSessions: number;
+  deletedFiles: number;
+  deletedDirs: number;
+}
+
+export interface NetworkTestReport {
+  route: "lan" | "internet" | string;
+  lanConfigured: boolean;
+  lanReachable: boolean;
+  lanUrl: string | null;
+  lanLatencyMs: number | null;
+  lanError: string | null;
+  internetLatencyMs: number | null;
+  downloadMbps: number;
+  downloadBps: number;
+  uploadMbps: number;
+  uploadBps: number;
+}
+
 export type EngineEvent =
   | { type: "batchFinished"; batchId: number; title: string; direction: Direction; done: number; failed: number; skipped: number }
   | { type: "conflictsFound"; batchId: number; count: number }
@@ -177,6 +197,8 @@ export const api = {
   appState: () => invoke<AppState>("app_state"),
   checkServer: (url: string) => invoke<ServerCheck>("check_server", { url }),
   startPairing: (url: string, deviceName: string) => invoke<Pairing>("start_pairing", { url, deviceName }),
+  loginWithPassword: (url: string, email: string, password: string, deviceName: string) =>
+    invoke<void>("login_with_password", { url, email, password, deviceName }),
   cancelPairing: () => invoke<void>("cancel_pairing"),
   signOut: () => invoke<void>("sign_out"),
   snapshot: () => invoke<Snapshot>("snapshot"),
@@ -187,6 +209,7 @@ export const api = {
   pause: (batchId: number | null) => invoke<void>("pause", { batchId }),
   resume: (batchId: number | null) => invoke<void>("resume", { batchId }),
   cancel: (batchId: number, itemId: number | null) => invoke<void>("cancel", { batchId, itemId }),
+  cancelWipe: (batchId: number, wipe: boolean) => invoke<WipeOutcome>("cancel_wipe", { batchId, wipe }),
   retry: (batchId: number | null, itemId: number | null) => invoke<number>("retry", { batchId, itemId }),
   removeBatch: (batchId: number) => invoke<void>("remove_batch", { batchId }),
   clearFinished: () => invoke<number>("clear_finished"),
@@ -212,4 +235,5 @@ export const api = {
   updateInfo: () => invoke<UpdateInfo>("update_info"),
   checkUpdates: () => invoke<UpdateInfo>("check_updates"),
   installUpdate: () => invoke<void>("install_update"),
+  testNetwork: () => invoke<NetworkTestReport>("test_network"),
 };

@@ -2,6 +2,18 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 2.3.0
+
+- **Zero duplicate folders during concurrent uploads.** Directory creation now supports idempotent reuse (`ifExists: "reuse"`), and client transfer engines deduplicate directory walks so nested folder uploads never create `Folder (1)`, `Folder (2)` clones on retry or parallel workers.
+- **Real-time folder & size updates.** Ancestor-aware tree change events (`publishTreeChange`), wildcard fallback for deep trees, SSE reconnect catchup, `no-store` file API responses, and focus/tray wake-up refreshes keep web views, Windows, and Android updated live without quitting or restarting Loom.
+- **Pause-first Cancel with Keep vs. Wipe choice.** Clicking Cancel during an upload immediately pauses transfers and asks whether to **Cancel & keep uploaded** (selected by default when pressing Enter) or **Wipe everything uploaded** (`POST /api/upload/wipe`), which permanently deletes only files and newly created empty folders produced by that upload batch while leaving pre-existing data untouched.
+- **Devices & web sessions.** **Devices** now lists both paired native apps (whether connected by browser approval, QR/pairing code, or direct email & password via `POST /api/devices/login`) and **Signed-in Web Browsers**, with Remove / Sign out controls for every user, startup `appVersion` syncing, and instant invalid-token sign-out recovery.
+- **Owner link visibility & pause control.** On **Shared links**, Owners can toggle between **My links** and **All users' links**, plus temporarily pause/re-enable links alongside **Settings → Sharing**.
+- **Home network & multi-router diagnostics + Speed Test.** Added zero-disk `/api/network/ping` and `/api/network/speedtest` endpoints plus a **Home network & speed test** panel in Settings across Web, Windows, and Android. Client LAN probes tolerate single transient packet drops across multi-router networks, wait 5 s on handshake/probes, use larger chunk writes, and persist LAN config on Android restarts. `scripts/lan.sh` now checks UFW/firewalld port `8443` and highlights dual-router Access Point mode.
+- **Hardware auto-optimization & upload-deferred processing.** Fresh installs and upgraded servers automatically scale scanner worker concurrency, sharp threads, `nice -n 10` priority, and HLS transcoding to CPU/RAM (`Auto` default plus `Eco` / `Balanced` / `Fast` presets in Settings → Scanner), and automatically pause heavy thumbnail/preview processing while uploads are active (`LOOM_SCAN_UPLOAD_SETTLE_MS`).
+- **Paused queue resume fix.** Resuming an individual transfer from the **Paused** view in Windows or Android now lifts global Pause All cleanly without resuming other paused transfers.
+- **Database migration:** Additive migration (`20261210000000_upload_batches_and_profiles`) adding `upload_sessions.batchId` and `upload_batch_artifacts`. No manual steps required; rollback-safe.
+
 ## 2.2.3
 
 - **New folders appear without a refresh.** Uploading a folder (from the website or a Loom app) now shows it in the folder you're looking at straight away; before, it only appeared after reloading the page. During long uploads into the open folder, new files keep appearing as they finish.

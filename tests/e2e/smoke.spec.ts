@@ -16,6 +16,8 @@ const PAGES: [string, string][] = [
   ["devices", "/devices"],
   ["trash", "/trash"],
   ["settings", "/settings"],
+  ["settings-network", "/settings?tab=network"],
+  ["settings-scanner", "/settings?tab=scanner"],
 ];
 
 /** Loaded and spinners gone ("networkidle" never comes: live updates keep a connection open). */

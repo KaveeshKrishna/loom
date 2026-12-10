@@ -1,9 +1,9 @@
 /** Settings: account, how transfers behave, downloads, Windows integration. */
 
 import { useEffect, useState } from "react";
-import { FolderOpen, LogOut, FileText, RefreshCw, Download, Loader2 } from "lucide-react";
-import { api, listen, type AppSettings, type AppState, type Snapshot, type UpdateInfo, type UpdateMode, type UpdateStatus } from "../lib/ipc";
-import { ago } from "../lib/format";
+import { FolderOpen, LogOut, FileText, RefreshCw, Download, Loader2, Activity, Wifi } from "lucide-react";
+import { api, listen, type AppSettings, type AppState, type NetworkTestReport, type Snapshot, type UpdateInfo, type UpdateMode, type UpdateStatus } from "../lib/ipc";
+import { ago, bytes } from "../lib/format";
 import { Button, Card, Field, Select, Switch } from "../components/ui";
 
 const MB = 1024 * 1024;
@@ -20,12 +20,29 @@ export function SettingsView() {
   const [s, setS] = useState<AppSettings | null>(null);
   const [app, setApp] = useState<AppState | null>(null);
   const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [netBusy, setNetBusy] = useState(false);
+  const [netReport, setNetReport] = useState<NetworkTestReport | null>(null);
+  const [netErr, setNetErr] = useState<string | null>(null);
 
   useEffect(() => {
     api.settings().then(setS);
     api.appState().then(setApp);
     api.snapshot().then(setSnap);
+    const off = listen<Snapshot>("snapshot", setSnap);
+    return () => void off.then((f) => f());
   }, []);
+
+  const runNetworkTest = async () => {
+    setNetBusy(true);
+    setNetErr(null);
+    try {
+      setNetReport(await api.testNetwork());
+    } catch (e) {
+      setNetErr(String(e));
+    } finally {
+      setNetBusy(false);
+    }
+  };
 
   const update = (patch: Partial<AppSettings>) => {
     if (!s) return;
@@ -71,6 +88,49 @@ export function SettingsView() {
           >
             <Switch label="Go straight to the server at home" checked={s.useLan} onChange={(v) => update({ useLan: v })} />
           </Field>
+          <Field
+            label="Test home network & speed"
+            hint="Checks whether this PC is on your home network and measures maximum upload and download speed"
+          >
+            <Button size="sm" disabled={netBusy} onClick={runNetworkTest}>
+              {netBusy ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+              {netBusy ? "Testing…" : "Run test"}
+            </Button>
+          </Field>
+          {netErr && (
+            <div className="px-4 py-2.5 text-xs text-[hsl(var(--danger))]">{netErr}</div>
+          )}
+          {netReport && (
+            <div className="px-4 py-3 space-y-2 text-xs bg-[hsl(var(--background))]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
+                    netReport.lanReachable
+                      ? "bg-[hsl(var(--success)/0.14)] text-[hsl(var(--success))]"
+                      : "bg-[hsl(var(--warning)/0.15)] text-[hsl(var(--warning))]"
+                  }`}
+                >
+                  <Wifi size={12} />
+                  {netReport.lanReachable ? "Home network direct LAN active" : "Using internet route"}
+                </span>
+                {netReport.lanLatencyMs != null && <span className="tabular text-[hsl(var(--muted-foreground))]">LAN latency: {netReport.lanLatencyMs} ms</span>}
+                {netReport.internetLatencyMs != null && <span className="tabular text-[hsl(var(--muted-foreground))]">Internet latency: {netReport.internetLatencyMs} ms</span>}
+              </div>
+              <div className="grid grid-cols-2 gap-3 pt-1">
+                <div className="rounded border border-[hsl(var(--border))] px-3 py-2">
+                  <div className="text-[hsl(var(--muted-foreground))]">Upload speed</div>
+                  <div className="tabular text-sm font-semibold">{netReport.uploadMbps} Mbps ({bytes(netReport.uploadBps)}/s)</div>
+                </div>
+                <div className="rounded border border-[hsl(var(--border))] px-3 py-2">
+                  <div className="text-[hsl(var(--muted-foreground))]">Download speed</div>
+                  <div className="tabular text-sm font-semibold">{netReport.downloadMbps} Mbps ({bytes(netReport.downloadBps)}/s)</div>
+                </div>
+              </div>
+              {netReport.lanError && (
+                <p className="text-[hsl(var(--muted-foreground))]">{netReport.lanError}</p>
+              )}
+            </div>
+          )}
           <Field label="Keep the PC awake while transferring" hint="Windows won't go to sleep in the middle of an upload">
             <Switch label="Keep the PC awake while transferring" checked={s.keepAwake} onChange={(v) => update({ keepAwake: v })} />
           </Field>
