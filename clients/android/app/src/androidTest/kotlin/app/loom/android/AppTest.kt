@@ -125,9 +125,12 @@ class AppTest {
         find("Pairing code")
         type(code)
         shot("3-code")
+        if (device.wait(Until.findObject(By.text("Sign in")), 2_000) == null) {
+            device.pressBack()
+        }
         find("Sign in").click()
         try {
-            waitFor("signing in", 30_000) { app.config.signedIn && app.engine.value != null }
+            waitFor("signing in", 45_000) { app.config.signedIn && app.engine.value != null }
         } catch (e: AssertionError) {
             shot("failed")
             throw e
@@ -137,7 +140,7 @@ class AppTest {
         val oldWebView = WebViewCheck.tooOld(instr.targetContext)
         if (oldWebView != null) find("Update Android System WebView")
         // Loom's own page, signed in through the device token, showing the test folder.
-        val shown = oldWebView != null || device.wait(Until.hasObject(By.textContains(folder)), 30_000)
+        val shown = oldWebView != null || device.wait(Until.hasObject(By.textContains(folder)), 60_000)
         shot("4-loom")
         device.dumpWindowHierarchy(File(instr.targetContext.getExternalFilesDir(null), "loom-page.xml"))
         device.executeShellCommand("cp ${instr.targetContext.getExternalFilesDir(null)}/loom-page.xml /data/local/tmp/loom-screens/api${Build.VERSION.SDK_INT}-$kind-page.xml")

@@ -557,9 +557,11 @@ impl Api {
 
         let mut payload = vec![0u8; test_bytes];
         let mut x: u32 = 0x1357_9bdf;
-        for chunk in payload.chunks_exact_mut(4) {
+        let mut i = 0;
+        while i + 4 <= payload.len() {
             x = x.wrapping_mul(0x85eb_ca6b) ^ (x >> 15);
-            chunk.copy_from_slice(&x.to_le_bytes());
+            payload[i..i + 4].copy_from_slice(&x.to_le_bytes());
+            i += 4;
         }
         let ul_url = bench_base.join("/api/network/speedtest").map_err(|e| Error::Permanent(e.to_string()))?;
         let t_ul = Instant::now();
@@ -658,6 +660,7 @@ impl Api {
 
     // ── uploads ──────────────────────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_session(
         &self,
         dest_dir: &str,

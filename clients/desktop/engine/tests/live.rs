@@ -668,10 +668,10 @@ async fn nested_folders_reuse_without_duplicates_and_cancel_wipe_preserves_exist
     mkdir(&base, &cookie, &dest).await;
     let tmp = tempfile::tempdir().unwrap();
 
-    // Pre-existing folder & file must survive wipe-on-cancel intact.
-    let pre_dest = media().join(&dest).join("Pre");
-    std::fs::create_dir_all(&pre_dest).unwrap();
-    std::fs::write(pre_dest.join("keep.txt"), b"preexisting").unwrap();
+    // Pre-existing folder & file created by an earlier batch must survive wipe-on-cancel intact.
+    let pre_seed = tmp.path().join("seed");
+    std::fs::create_dir_all(pre_seed.join("Pre")).unwrap();
+    std::fs::write(pre_seed.join("Pre/keep.txt"), b"preexisting").unwrap();
 
     let up_root = tmp.path().join("src");
     std::fs::create_dir_all(up_root.join("Pre")).unwrap();
@@ -681,6 +681,17 @@ async fn nested_folders_reuse_without_duplicates_and_cancel_wipe_preserves_exist
     std::fs::write(up_root.join("FreshSub/slow.bin"), random(8 * MIB)).unwrap();
 
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { parallel_files: 4, ..settings() }).await;
+    let seed_id = e
+        .upload(UploadRequest {
+            dest_dir: dest.clone(),
+            sources: vec![file_src(&pre_seed.join("Pre"))],
+            on_conflict: OnConflict::KeepBoth,
+            title: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wait_batch(&e, seed_id, 30).await.files_done, 1);
+
     let id = e
         .upload(UploadRequest {
             dest_dir: dest.clone(),

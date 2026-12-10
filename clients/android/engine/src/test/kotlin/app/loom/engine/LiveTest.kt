@@ -433,10 +433,12 @@ class LiveTest {
         mkdir(cookie, dest)
         val e = engine(token, File(tmp.root, "q2.db"), settings().copy(parallelFiles = 4))
 
-        // Pre-existing folder + file inside destination must NEVER be deleted by wipe-on-cancel.
-        val pre = File(media(), "$dest/Pre")
-        pre.mkdirs()
-        File(pre, "keep.txt").writeText("preexisting")
+        // Pre-existing folder + file created by a prior batch must NEVER be deleted by wipe-on-cancel.
+        val seedRoot = File(tmp.root, "seed")
+        File(seedRoot, "Pre").mkdirs()
+        File(seedRoot, "Pre/keep.txt").writeText("preexisting")
+        val seedId = e.upload(UploadRequest(dest, listOf(src(File(seedRoot, "Pre"))), OnConflict.KeepBoth))
+        assertEquals(1, waitBatch(e, seedId, 30).filesDone)
 
         val up = File(tmp.root, "src")
         File(up, "Pre").mkdirs()
