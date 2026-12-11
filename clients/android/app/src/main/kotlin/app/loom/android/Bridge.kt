@@ -45,6 +45,7 @@ sealed interface PageRequest {
 class Bridge(private val web: WebView, private val origin: String, private val handle: (PageRequest) -> Unit) {
     private var ready = false
     private val pending = ArrayList<String>()
+    private var lastTransfers: Snapshot? = null
 
     companion object {
         val supported get() = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
@@ -130,6 +131,7 @@ class Bridge(private val web: WebView, private val origin: String, private val h
                 ready = true
                 pending.forEach { web.evaluateJavascript(it, null) }
                 pending.clear()
+                lastTransfers?.let { transfers(it) }
                 null
             }
             "log" -> {
@@ -163,6 +165,7 @@ class Bridge(private val web: WebView, private val origin: String, private val h
     }
 
     fun transfers(s: Snapshot) {
+        lastTransfers = s
         if (!ready) return
         event("loomapp:transfers", buildJsonObject {
             put("active", s.active)

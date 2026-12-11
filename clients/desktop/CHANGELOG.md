@@ -4,6 +4,11 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.2.1
+
+- **Fixed File Explorer multi-folder "Upload to Loom" / "Send to" freeze**: coalesces simultaneous Explorer launches cleanly on an async worker instead of synchronously creating WebView2 windows inside Windows single-instance callbacks, preventing the blank white freeze when selecting multiple folders.
+- **Fixed stale homepage transfer progress after closing to tray**: re-syncs the current transfer pill and refreshes the file list immediately when reopening Loom from the tray or taskbar, and zeros out residual transfer speed once batches finish.
+
 ## 1.2.0
 
 - **Direct email & password sign-in** alongside browser approval and one-time QR/pairing codes. Syncs app version on launch and detects removed device tokens cleanly.

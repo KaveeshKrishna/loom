@@ -53,6 +53,10 @@ pub fn show_main(a: &AppRef, path: Option<String>) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        // Sync transfer state and folder contents after the window was hidden in the tray.
+        if let Some(e) = a.engine() {
+            crate::push_to_page(a, &e.snapshot());
+        }
         notify_page_refresh(a);
         if let Some(p) = path {
             let _ = w.eval(bridge::event_js("loomapp:navigate", &serde_json::json!({ "path": p })));
@@ -134,14 +138,12 @@ pub fn open_main_at(a: &AppRef, url: &str) {
 }
 
 /// Closing the main window hides it: transfers continue in the tray.
-fn watch_main(a: &AppRef, w: &WebviewWindow) {
+fn watch_main(_a: &AppRef, w: &WebviewWindow) {
     let w2 = w.clone();
-    let a2 = a.clone();
     w.on_window_event(move |e| {
         if let WindowEvent::CloseRequested { api, .. } = e {
             api.prevent_close();
             let _ = w2.hide();
-            a2.page_ready.store(false, Ordering::SeqCst);
         }
     });
 }

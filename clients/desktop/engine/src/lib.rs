@@ -815,8 +815,9 @@ impl Engine {
         let Ok((queued, waiting, failed, conflicts, paused, bytes_total, bytes_saved)) = self.s.store.totals() else { return };
         let (bps, _) = self.s.meter.tick();
         let deltas: i64 = self.live_deltas().values().sum();
+        let active = self.s.running.lock().unwrap().len() as i64;
         let snap = Snapshot {
-            active: self.s.running.lock().unwrap().len() as i64,
+            active,
             queued,
             paused,
             waiting,
@@ -824,7 +825,7 @@ impl Engine {
             conflicts,
             bytes_done: (bytes_saved + deltas).clamp(0, bytes_total),
             bytes_total,
-            bytes_per_second: bps,
+            bytes_per_second: if active > 0 { bps } else { 0.0 },
             via: Some(if self.s.api.via() == Via::Lan { "lan".into() } else { "internet".into() }),
             offline: self.s.offline.load(Ordering::SeqCst),
             signed_out: self.s.signed_out.load(Ordering::SeqCst),

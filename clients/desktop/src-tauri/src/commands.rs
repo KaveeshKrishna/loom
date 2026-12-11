@@ -284,7 +284,7 @@ pub async fn sign_out_app(a: &AppRef) {
             let _ = w.destroy();
         }
     }
-    crate::show_onboarding(a);
+    crate::show_onboarding_async(a).await;
 }
 
 #[tauri::command]
@@ -460,11 +460,20 @@ fn pending_upload(a: State<AppRef>) -> Option<PendingUpload> {
 #[tauri::command]
 async fn confirm_upload(a: State<'_, AppRef>, dest_dir: String, on_conflict: String) -> R<()> {
     let a = a.inner().clone();
-    let paths = std::mem::take(&mut a.pending.lock().unwrap().paths);
+    let paths = {
+        let p = a.pending.lock().unwrap();
+        p.paths.clone()
+    };
     let policy = OnConflict::parse(&on_conflict).unwrap_or(OnConflict::Ask);
     let n = paths.len();
     let sources = paths.into_iter().map(|p| UploadSource { path: p, relative_path: None, conflict: None }).collect();
     crate::start_upload(&a, dest_dir.clone(), sources, policy).await?;
+    {
+        let mut p = a.pending.lock().unwrap();
+        p.paths.clear();
+        p.dest = None;
+        p.started = None;
+    }
     if let Some(w) = a.handle.get_webview_window("destination") {
         let _ = w.close();
     }
@@ -482,7 +491,12 @@ async fn confirm_upload(a: State<'_, AppRef>, dest_dir: String, on_conflict: Str
 
 #[tauri::command]
 fn cancel_pending_upload(a: State<AppRef>) {
-    a.pending.lock().unwrap().paths.clear();
+    {
+        let mut p = a.pending.lock().unwrap();
+        p.paths.clear();
+        p.dest = None;
+        p.started = None;
+    }
     if let Some(w) = a.handle.get_webview_window("destination") {
         let _ = w.close();
     }
@@ -559,13 +573,15 @@ fn set_settings(a: State<AppRef>, settings: AppSettings) {
 // ─── windows and files ───────────────────────────────────────────────────────
 
 #[tauri::command]
-fn open_main(a: State<AppRef>, path: Option<String>) {
+async fn open_main(a: State<'_, AppRef>, path: Option<String>) -> R<()> {
     crate::show_main(a.inner(), path);
+    Ok(())
 }
 
 #[tauri::command]
-fn open_transfers(a: State<AppRef>) {
-    crate::show_transfers(a.inner(), false);
+async fn open_transfers(a: State<'_, AppRef>) -> R<()> {
+    crate::show_transfers_async(a.inner(), false).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -599,13 +615,14 @@ fn reload_loom(a: State<AppRef>) {
 
 /// The mini bar's Close: it and the minimized Transfers window go away.
 #[tauri::command]
-fn close_mini(a: State<AppRef>) {
+async fn close_mini(a: State<'_, AppRef>) -> R<()> {
     crate::close_mini(a.inner());
     if let Some(w) = a.handle.get_webview_window("transfers") {
         if !w.is_visible().unwrap_or(true) {
             let _ = w.destroy();
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -627,11 +644,12 @@ async fn install_update(a: State<'_, AppRef>) -> R<()> {
 
 /// Close the calling window (sign-in "Open Loom" also shows Loom).
 #[tauri::command]
-fn close_window(a: State<AppRef>, window: tauri::Window) {
+async fn close_window(a: State<'_, AppRef>, window: tauri::Window) -> R<()> {
     if window.label() == "onboarding" {
         crate::show_main(a.inner(), None);
     }
     let _ = window.close();
+    Ok(())
 }
 
 #[cfg(test)]

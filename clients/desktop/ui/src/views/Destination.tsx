@@ -3,7 +3,7 @@
  * folder in Loom, and what to do if a name is already taken.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Folder, FolderPlus, Home, Loader2, Clock, FileText } from "lucide-react";
 import { api, listen, type FolderListing, type OnConflict, type PendingUpload } from "../lib/ipc";
 import { Button, Select, cx } from "../components/ui";
@@ -27,17 +27,23 @@ export function Destination() {
   const [naming, setNaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const openSeq = useRef(0);
+  const initialized = useRef(false);
+
   const open = useCallback(async (p: string) => {
+    const seq = ++openSeq.current;
     setLoading(true);
     setError(null);
     try {
       const l = await api.listFolder(p);
+      if (openSeq.current !== seq) return;
       setListing(l);
       setPath(p);
     } catch (e) {
+      if (openSeq.current !== seq) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (openSeq.current === seq) setLoading(false);
     }
   }, []);
 
@@ -45,7 +51,10 @@ export function Destination() {
     const load = () =>
       api.pendingUpload().then((p) => {
         setPending(p);
-        open(p?.destDir ?? "");
+        if (!initialized.current) {
+          initialized.current = true;
+          open(p?.destDir ?? "");
+        }
       });
     load();
     api.recentDestinations().then(setRecent);
@@ -178,7 +187,13 @@ export function Destination() {
           title={listing?.canWrite === false ? "You can't upload into this folder" : undefined}
           onClick={async () => {
             setBusy(true);
-            await api.confirmUpload(path, policy);
+            setError(null);
+            try {
+              await api.confirmUpload(path, policy);
+            } catch (e) {
+              setError(String(e));
+              setBusy(false);
+            }
           }}
         >
           Upload to {path ? path.split("/").pop() : "Home"}

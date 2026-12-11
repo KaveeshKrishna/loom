@@ -17,9 +17,11 @@ mod updates;
 mod windows_shell;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use loom_engine::{BatchId, Engine, Event, OnConflict, ServerConfig, Snapshot, UploadRequest, UploadSource};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -63,6 +65,13 @@ pub struct App {
     pub update_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// A transfer whose name conflicts the Transfers window should open
     pub review: Mutex<Option<BatchId>>,
+    /// Signals once startup has checked config and initialized the engine
+    pub startup_tx: watch::Sender<bool>,
+    pub startup_rx: watch::Receiver<bool>,
+    /// Coalesces rapid File Explorer `--upload` launches into one picker open
+    pub dest_gen: AtomicU64,
+    /// Serializes secondary window creation/show calls across async tasks
+    pub window_lock: tokio::sync::Mutex<()>,
 }
 
 pub type AppRef = Arc<App>;
@@ -119,7 +128,7 @@ fn init_logging(dir: &std::path::Path) {
 /// Paths after `--upload` on the command line (File Explorer, Send to).
 fn upload_args(argv: &[String]) -> Vec<PathBuf> {
     match argv.iter().position(|a| a == "--upload") {
-        Some(i) => argv[i + 1..].iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect(),
+        Some(i) => argv[i + 1..].iter().filter(|a| !a.is_empty() && *a != "--hidden").map(PathBuf::from).collect(),
         None => Vec::new(),
     }
 }
@@ -159,11 +168,16 @@ pub fn run() {
     if self_test.is_none() {
         // First, so a second launch (e.g. "Upload to Loom" on more files)
         // hands its arguments to the running app instead of starting again.
+        // Never build or focus WebView2 windows synchronously inside this
+        // callback (Windows WM_COPYDATA / single-instance thread deadlock).
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let a = app.state::<AppRef>().inner().clone();
             let paths = upload_args(&argv);
             if paths.is_empty() {
-                show_main(&a, None);
+                tauri::async_runtime::spawn(async move {
+                    wait_startup(&a).await;
+                    show_main(&a, None);
+                });
             } else {
                 queue_upload_paths(&a, paths, None);
             }
@@ -199,7 +213,9 @@ pub fn run() {
             let configured = a.server().is_some() && a.config.lock().unwrap().device_id.is_some();
             let a2 = a.clone();
             tauri::async_runtime::spawn(async move {
-                if configured && start_engine(&a2).await {
+                let engine_ok = configured && start_engine(&a2).await;
+                let _ = a2.startup_tx.send(true);
+                if engine_ok {
                     apply_windows_settings(&a2);
                     if after_update.is_some() {
                         let _ = a2.handle.notification().builder().title(format!("Loom was updated to {VERSION}")).body("Transfers continue where they were.").show();
@@ -210,7 +226,7 @@ pub fn run() {
                         show_main(&a2, None);
                     }
                 } else {
-                    show_onboarding(&a2);
+                    show_onboarding_async(&a2).await;
                 }
             });
             Ok(())
@@ -242,6 +258,7 @@ pub fn new_app(
     let config = Config::load(&config_path);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (nav_tx, nav_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (startup_tx, startup_rx) = watch::channel(false);
     let a = Arc::new(App {
         handle: handle.clone(),
         config_path,
@@ -261,6 +278,10 @@ pub fn new_app(
         pause_item: Mutex::new(None),
         update_item: Mutex::new(None),
         review: Mutex::new(None),
+        startup_tx,
+        startup_rx,
+        dest_gen: AtomicU64::new(0),
+        window_lock: tokio::sync::Mutex::new(()),
     });
     (a, rx, nav_rx)
 }
@@ -310,11 +331,14 @@ pub async fn start_engine(a: &AppRef) -> bool {
 }
 
 /// The transfer summary for Loom's page (its progress pill).
-fn push_to_page(a: &AppRef, snap: &Snapshot) {
+pub fn push_to_page(a: &AppRef, snap: &Snapshot) {
     if !a.page_ready.load(Ordering::SeqCst) {
         return;
     }
     if let Some(w) = a.handle.get_webview_window("main") {
+        if !w.is_visible().unwrap_or(false) {
+            return;
+        }
         let detail = serde_json::json!({
             "active": snap.active, "queued": snap.queued + snap.waiting, "paused": snap.paused, "failed": snap.failed + snap.conflicts,
             "bytesDone": snap.bytes_done, "bytesTotal": snap.bytes_total, "bytesPerSecond": snap.bytes_per_second, "via": snap.via,
@@ -368,7 +392,7 @@ async fn forward_events(a: AppRef, engine: Engine) {
             // Someone has to choose: open the question right away.
             Event::ConflictsFound { batch_id, .. } => {
                 *a.review.lock().unwrap() = Some(batch_id);
-                show_transfers(&a, false);
+                show_transfers_async(&a, false).await;
                 let _ = a.handle.emit("review", batch_id);
             }
             _ => {}
@@ -378,7 +402,16 @@ async fn forward_events(a: AppRef, engine: Engine) {
 
 // ─── windows ─────────────────────────────────────────────────────────────────
 
-fn app_window(a: &AppRef, label: &str, route: &str, title: &str, size: (f64, f64), min: (f64, f64), resizable: bool) {
+pub async fn wait_startup(a: &AppRef) {
+    let mut rx = a.startup_rx.clone();
+    if *rx.borrow() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|ready| *ready)).await;
+}
+
+async fn app_window_async(a: &AppRef, label: &str, route: &str, title: &str, size: (f64, f64), min: (f64, f64), resizable: bool) {
+    let _guard = a.window_lock.lock().await;
     if let Some(w) = a.handle.get_webview_window(label) {
         let _ = w.unminimize();
         let _ = w.show();
@@ -393,7 +426,9 @@ fn app_window(a: &AppRef, label: &str, route: &str, title: &str, size: (f64, f64
             .resizable(resizable)
             .center()
     };
-    let attached = match visible_main(a).filter(|_| label != "onboarding") {
+    // "destination" opens from File Explorer / Tray and must stay independent
+    // of "main" so its WebView2 creation can never stall on main's owner state.
+    let attached = match visible_main(a).filter(|_| label != "onboarding" && label != "destination") {
         Some(main) => builder().owner(&main).unwrap_or_else(|e| {
             tracing::warn!("can't attach the {label} window to Loom's: {e}");
             builder()
@@ -402,18 +437,33 @@ fn app_window(a: &AppRef, label: &str, route: &str, title: &str, size: (f64, f64
     };
     match attached.build() {
         Ok(w) if label == "transfers" => watch_transfers(a, &w),
+        Ok(w) if label == "destination" => watch_destination(a, &w),
         Ok(_) => {}
         Err(e) => tracing::error!("can't open the {label} window: {e}"),
     }
 }
 
-pub fn show_transfers(a: &AppRef, settings: bool) {
+pub async fn show_transfers_async(a: &AppRef, settings: bool) {
     close_mini(a);
     if let Some(w) = a.handle.get_webview_window("transfers") {
         let _ = w.unminimize();
     }
-    app_window(a, "transfers", if settings { "settings" } else { "transfers" }, "Loom Transfers", (1000.0, 660.0), (760.0, 480.0), true);
+    app_window_async(a, "transfers", if settings { "settings" } else { "transfers" }, "Loom Transfers", (1000.0, 660.0), (760.0, 480.0), true).await;
     let _ = a.handle.emit("navigate", if settings { "settings" } else { "transfers" });
+}
+
+/// Closing "Upload to Loom" via the window frame discards unconfirmed paths so
+/// the next Explorer selection starts cleanly.
+fn watch_destination(a: &AppRef, w: &WebviewWindow) {
+    let a2 = a.clone();
+    w.on_window_event(move |e| {
+        if matches!(e, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+            let mut p = a2.pending.lock().unwrap();
+            p.paths.clear();
+            p.dest = None;
+            p.started = None;
+        }
+    });
 }
 
 /// Minimizing Transfers turns it into the floating mini bar (an attached
@@ -425,7 +475,8 @@ fn watch_transfers(a: &AppRef, w: &WebviewWindow) {
         if let WindowEvent::Resized(_) = e {
             if w2.is_minimized().unwrap_or(false) && w2.is_visible().unwrap_or(false) {
                 let _ = w2.hide();
-                show_mini(&a2);
+                let a3 = a2.clone();
+                tauri::async_runtime::spawn(async move { show_mini_async(&a3).await });
             }
         }
     });
@@ -434,7 +485,8 @@ fn watch_transfers(a: &AppRef, w: &WebviewWindow) {
 const MINI_SIZE: (f64, f64) = (360.0, 76.0);
 
 /// The floating mini Transfers bar: small, on top, draggable, no taskbar entry.
-pub fn show_mini(a: &AppRef) {
+pub async fn show_mini_async(a: &AppRef) {
+    let _guard = a.window_lock.lock().await;
     if let Some(w) = a.handle.get_webview_window("mini") {
         let _ = w.show();
         return;
@@ -488,12 +540,12 @@ pub fn close_mini(a: &AppRef) {
     }
 }
 
-pub fn show_onboarding(a: &AppRef) {
-    app_window(a, "onboarding", "onboarding", "Loom", (460.0, 640.0), (420.0, 560.0), false);
+pub async fn show_onboarding_async(a: &AppRef) {
+    app_window_async(a, "onboarding", "onboarding", "Loom", (460.0, 640.0), (420.0, 560.0), false).await;
 }
 
-pub fn show_destination(a: &AppRef) {
-    app_window(a, "destination", "destination", "Upload to Loom", (560.0, 660.0), (480.0, 520.0), true);
+pub async fn show_destination_async(a: &AppRef) {
+    app_window_async(a, "destination", "destination", "Upload to Loom", (560.0, 660.0), (480.0, 520.0), true).await;
     let _ = a.handle.emit("pending-upload", ());
 }
 
@@ -502,11 +554,7 @@ pub fn show_destination(a: &AppRef) {
 /// Files from File Explorer / Send to (several launches in a row become one
 /// upload), or from a picker: ask where they go.
 pub fn queue_upload_paths(a: &AppRef, paths: Vec<PathBuf>, dest: Option<String>) {
-    if a.engine().is_none() {
-        show_onboarding(a);
-        return;
-    }
-    {
+    let gen = {
         let mut p = a.pending.lock().unwrap();
         let fresh = p.started.map(|t| t.elapsed() > Duration::from_secs(20)).unwrap_or(true) && a.handle.get_webview_window("destination").is_none();
         if fresh {
@@ -517,8 +565,31 @@ pub fn queue_upload_paths(a: &AppRef, paths: Vec<PathBuf>, dest: Option<String>)
                 p.paths.push(path);
             }
         }
-    }
-    show_destination(a);
+        a.dest_gen.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let a2 = a.clone();
+    tauri::async_runtime::spawn(async move {
+        // Coalesce multi-process Explorer "Upload to Loom" bursts before building
+        // the WebView2 picker window.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_startup(&a2).await;
+        if a2.dest_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if a2.engine().is_none() {
+            {
+                let mut p = a2.pending.lock().unwrap();
+                p.paths.clear();
+                p.started = None;
+            }
+            show_onboarding_async(&a2).await;
+            return;
+        }
+        if a2.pending.lock().unwrap().paths.is_empty() {
+            return;
+        }
+        show_destination_async(&a2).await;
+    });
 }
 
 pub async fn start_upload(a: &AppRef, dest: String, sources: Vec<UploadSource>, on_conflict: OnConflict) -> Result<(), String> {
@@ -659,11 +730,11 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                 continue;
             }
             Message::OpenTransfers => {
-                show_transfers(&a, false);
+                show_transfers_async(&a, false).await;
                 Ok(serde_json::Value::Null)
             }
             Message::OpenSettings => {
-                show_transfers(&a, true);
+                show_transfers_async(&a, true).await;
                 Ok(serde_json::Value::Null)
             }
             Message::SetLocation { path, can_write } => {
@@ -723,19 +794,26 @@ fn build_tray(a: &AppRef) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let a = app.state::<AppRef>().inner().clone();
             match event.id().as_ref() {
-                "open" => show_main(&a, None),
+                "open" => {
+                    tauri::async_runtime::spawn(async move { show_main(&a, None) });
+                }
                 "reload" => reload_main(&a, None),
-                "transfers" => show_transfers(&a, false),
-                "settings" => show_transfers(&a, true),
+                "transfers" => {
+                    tauri::async_runtime::spawn(async move { show_transfers_async(&a, false).await });
+                }
+                "settings" => {
+                    tauri::async_runtime::spawn(async move { show_transfers_async(&a, true).await });
+                }
                 "updates" => {
                     if matches!(a.updates.status(), updates::Status::Ready { .. }) {
                         tauri::async_runtime::spawn(async move {
                             let _ = updates::install(&a).await;
                         });
                     } else {
-                        show_transfers(&a, true);
-                        let a2 = a.clone();
-                        tauri::async_runtime::spawn(async move { updates::check(&a2, true).await });
+                        tauri::async_runtime::spawn(async move {
+                            show_transfers_async(&a, true).await;
+                            updates::check(&a, true).await;
+                        });
                     }
                 }
                 "upload-files" | "upload-folder" => {
@@ -762,7 +840,7 @@ fn build_tray(a: &AppRef) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                 let a = tray.app_handle().state::<AppRef>().inner().clone();
-                show_main(&a, None);
+                tauri::async_runtime::spawn(async move { show_main(&a, None) });
             }
         })
         .build(h)?;
@@ -820,5 +898,23 @@ pub fn apply_windows_settings(a: &AppRef) {
         let _ = al.enable();
     } else if !s.start_at_login && on {
         let _ = al.disable();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upload_args;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_upload_paths_cleanly() {
+        let argv = ["Loom.exe", "--hidden"].map(String::from);
+        assert!(upload_args(&argv).is_empty());
+
+        let argv = ["Loom.exe", "--upload", r"C:\Photos\Folder 1", r"C:\Photos\--Archive", "", "--hidden"].map(String::from);
+        assert_eq!(
+            upload_args(&argv),
+            vec![PathBuf::from(r"C:\Photos\Folder 1"), PathBuf::from(r"C:\Photos\--Archive")]
+        );
     }
 }

@@ -211,14 +211,27 @@ export function openNativeWindow(which: "transfers" | "settings") {
   });
 }
 
+let latestTransfers: NativeTransfers | null = null;
+const transferListeners = new Set<(t: NativeTransfers | null) => void>();
+let transferEventsBound = false;
+
 /** Live transfer summary from the app (null in a browser or before the first update). */
 export function useNativeTransfers(): NativeTransfers | null {
   const [state, setState] = useState<NativeTransfers | null>(null);
   useEffect(() => {
     if (!hasNative("transfers")) return;
-    const on = (e: Event) => setState((e as CustomEvent<NativeTransfers>).detail);
-    window.addEventListener("loomapp:transfers", on);
-    return () => window.removeEventListener("loomapp:transfers", on);
+    if (!transferEventsBound) {
+      transferEventsBound = true;
+      window.addEventListener("loomapp:transfers", (e: Event) => {
+        latestTransfers = (e as CustomEvent<NativeTransfers>).detail;
+        transferListeners.forEach((cb) => cb(latestTransfers));
+      });
+    }
+    if (latestTransfers) setState(latestTransfers);
+    transferListeners.add(setState);
+    return () => {
+      transferListeners.delete(setState);
+    };
   }, []);
   return state;
 }
