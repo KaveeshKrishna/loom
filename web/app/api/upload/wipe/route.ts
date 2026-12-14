@@ -6,10 +6,12 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
+import { rateLimit } from "@/lib/devices";
 import { wipeUploadBatch } from "@/lib/uploads";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
+  rateLimit(`upload-wipe|${user.id}`, 30, 60_000);
   const body = await readJson<{ batchId?: unknown; sessionIds?: unknown }>(req);
   const result = await wipeUploadBatch(user, body);
   return NextResponse.json({ success: true, ...result }, { headers: { "Cache-Control": "no-store" } });

@@ -9,7 +9,8 @@
  * Reverse proxies must not buffer this route (nginx: proxy_buffering off —
  * see docs/REVERSE-PROXY.md).
  */
-import { route, requireUser } from "@/lib/http";
+import { prisma } from "@/lib/prisma";
+import { route, requireUser, SESSION_USER_SELECT } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { subscribe, filterEventForScope, type LoomEvent } from "@/lib/events";
 
@@ -17,7 +18,7 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
-  const scope = await getUserScope(user);
+  let currentScope = await getUserScope(user);
   const encoder = new TextEncoder();
   let cleanup = () => {};
 
@@ -31,7 +32,23 @@ export const GET = route(async (req) => {
         }
       };
       const onEvent = (ev: LoomEvent) => {
-        const filtered = filterEventForScope(ev, scope);
+        if (ev.type === "scope_updated") {
+          if (ev.userId === currentScope.userId || ev.userId === "*") {
+            void prisma.user
+              .findUnique({ where: { id: currentScope.userId }, select: SESSION_USER_SELECT })
+              .then(async (fresh) => {
+                if (!fresh || fresh.disabled) {
+                  cleanup();
+                  return;
+                }
+                currentScope = await getUserScope(fresh);
+                send(`data: ${JSON.stringify({ type: "changed", dirs: ["*"], reason: "scope" })}\n\n`);
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+        const filtered = filterEventForScope(ev, currentScope);
         if (!filtered) return;
         send(`data: ${JSON.stringify(filtered)}\n\n`);
       };

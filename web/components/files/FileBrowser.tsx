@@ -172,6 +172,7 @@ export function FileBrowser({
   const canDeleteNode = useCallback((n: LNode) => (n.permissions?.canDelete ?? true) && caps.canDelete, [caps.canDelete]);
   const canShareNode = useCallback((n: LNode) => (n.permissions?.canShare ?? true) && caps.canShare, [caps.canShare]);
   const canDownloadNode = useCallback((n: LNode) => n.permissions?.canDownload ?? true, []);
+  const canInspectNode = useCallback((n: LNode) => n.permissions?.canInspect ?? true, []);
 
   const open = useCallback(
     (node: LNode) => {
@@ -258,6 +259,7 @@ export function FileBrowser({
       const allowEdit = targets.every(canEditNode);
       const allowDelete = targets.every(canDeleteNode);
       const allowShare = !multi && canShareNode(node);
+      const allowInspect = targets.every(canInspectNode);
 
       const items: MenuItem[] = [];
       if (!multi) items.push({ label: isDir ? "Open" : "Open preview", icon: <FolderOpen size={15} />, onClick: () => open(node) });
@@ -292,12 +294,14 @@ export function FileBrowser({
       if (!multi && isDir && clipboard.action && allowEdit) {
         items.push({ label: "Paste into folder", icon: <ClipboardPaste size={15} />, onClick: () => paste(node.relativePath) });
       }
-      items.push({
-        label: allFav ? "Remove star" : "Star",
-        icon: <Star size={15} className={allFav ? "text-amber-500" : ""} fill={allFav ? "currentColor" : "none"} />,
-        onClick: () => toggleFav(targets),
-        separatorBefore: true,
-      });
+      if (allowInspect) {
+        items.push({
+          label: allFav ? "Remove star" : "Star",
+          icon: <Star size={15} className={allFav ? "text-amber-500" : ""} fill={allFav ? "currentColor" : "none"} />,
+          onClick: () => toggleFav(targets),
+          separatorBefore: true,
+        });
+      }
       if (!multi && isDir) {
         items.push({
           label: pinned ? "Unpin from sidebar" : "Pin to sidebar",
@@ -311,7 +315,7 @@ export function FileBrowser({
       }
       return items;
     },
-    [isFolder, effectiveCanWrite, caps.canWrite, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder, canDownloadNode, canEditNode, canDeleteNode, canShareNode]
+    [isFolder, effectiveCanWrite, caps.canWrite, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder, canDownloadNode, canEditNode, canDeleteNode, canShareNode, canInspectNode]
   );
 
   // ── drag & drop ──
@@ -349,7 +353,9 @@ export function FileBrowser({
         e.dataTransfer.setData("text/plain", targets.map((t) => t.name).join("\n"));
         e.dataTransfer.effectAllowed = "copyMove";
       },
+      canDropOnFolder: (folder) => canEditNode(folder),
       onDropOnFolder: async (folder, e) => {
+        if (!canEditNode(folder)) return;
         e.preventDefault();
         e.stopPropagation();
         dragDepth.current = 0;
@@ -365,7 +371,7 @@ export function FileBrowser({
         }
       },
     }),
-    [open, indexById, display, selected, uploadDropped]
+    [open, indexById, display, selected, uploadDropped, canEditNode]
   );
 
   // ── keyboard ──
@@ -635,7 +641,7 @@ export function FileBrowser({
             >
               {items.map((n, i) => (
                 <FileTile
-                  key={n.id}
+                  key={n.rowKey ?? n.id}
                   node={n}
                   selected={selected.has(n.id)}
                   focused={focusIdx === start + i}
@@ -684,7 +690,7 @@ export function FileBrowser({
           {virtualizer.getVirtualItems().map((row) => {
             const n = display[row.index];
             return (
-              <div key={n.id} className="absolute left-0 right-0" style={{ transform: `translateY(${row.start - scrollMargin}px)`, height: 48 }}>
+              <div key={n.rowKey ?? n.id} className="absolute left-0 right-0" style={{ transform: `translateY(${row.start - scrollMargin}px)`, height: 48 }}>
                 <FileRow
                   node={n}
                   selected={selected.has(n.id)}
@@ -738,7 +744,9 @@ export function FileBrowser({
                 {caps.canWrite && selectedNodes.every(canDownloadNode) && (
                   <BarBtn icon={<Copy size={16} />} label="Copy to" onClick={() => doMoveTo(selectedNodes, true)} />
                 )}
-                <BarBtn icon={<Star size={16} />} label="Star" onClick={() => toggleFav(selectedNodes)} />
+                {selectedNodes.every(canInspectNode) && (
+                  <BarBtn icon={<Star size={16} />} label="Star" onClick={() => toggleFav(selectedNodes)} />
+                )}
                 <BarBtn icon={<Info size={16} />} label="Details" onClick={() => setDetailsOpen(!detailsOpen)} />
                 <BarBtn icon={<CheckSquare size={16} />} label="Select all" onClick={() => setSelected(new Set(display.map((n) => n.id)))} />
                 {selectedNodes.every(canDeleteNode) && (
@@ -820,9 +828,16 @@ export function FileBrowser({
       </div>
 
       {detailsOpen && (
-        <div className="hidden lg:block w-80 shrink-0 sticky top-0 h-[calc(100svh-3.5rem)]">
-          <DetailsPanel node={detailsNode} selectionCount={selected.size} onClose={() => setDetailsOpen(false)} />
-        </div>
+        <>
+          <div
+            className="lg:hidden fixed inset-0 z-30 bg-black/40"
+            onClick={() => setDetailsOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="fixed inset-y-0 right-0 z-40 w-80 max-w-[90vw] bg-[hsl(var(--background))] shadow-2xl lg:static lg:z-auto lg:shadow-none shrink-0 lg:sticky lg:top-0 lg:h-[calc(100svh-3.5rem)]">
+            <DetailsPanel node={detailsNode} selectionCount={selected.size} onClose={() => setDetailsOpen(false)} />
+          </div>
+        </>
       )}
 
       {menu && <Menu x={menu.x} y={menu.y} items={menuItems(menu.node)} onClose={() => setMenu(null)} header={menu.node && selected.has(menu.node.id) && selected.size > 1 ? `${selected.size} items` : menu.node?.name} />}

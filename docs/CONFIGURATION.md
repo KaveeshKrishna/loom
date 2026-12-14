@@ -54,10 +54,11 @@ All optional, with sensible defaults. Leave them unset unless you have a reason.
 | `LOOM_UPLOAD_PARALLEL_PER_USER` | `8` | 1 to 64 | Chunks one user's apps may send at the same time, across files. |
 | `LOOM_UPLOAD_MAX_INFLIGHT` | `16` | 1 to 128 | Chunks being written at once on the whole server. |
 | `LOOM_UPLOAD_WINDOW_MB` | `512` | 64 to 16384 | How far ahead of the first missing part an app's chunk may land. Drives without sparse files (exFAT, common on external disks) fill any gap with zeros on the spot, so this keeps that to a bounded amount. |
+| `LOOM_HARDWARE_PROFILE` | `auto` | `auto`, `eco`, `balanced`, `fast` | Hardware profile controlling background concurrency and FFmpeg threads. Also configurable at runtime in Settings → Scanner. |
 | `LOOM_WORKER_CONCURRENCY` | `auto` (1–4) | 1 to 8 | Parallel scanner jobs (thumbnails, previews, video posters, metadata). `auto` scales cleanly to host CPU & RAM, or choose `Auto`/`Eco`/`Balanced`/`Fast` in Settings → Scanner. |
-| `LOOM_SHARP_THREADS` | `auto` (1–4) | 1 to 4 | Threads the image library (`sharp`) uses per job (`auto` adapts to CPU count). |
-| `LOOM_MAX_TRANSCODES` | `auto` (1–4) | at least 1 | Concurrent video transcodes for HLS streaming (`auto` adapts to CPU count and available RAM). |
-| `LOOM_SCAN_UPLOAD_SETTLE_MS` | `5000` | 0 to 120000 | Milliseconds after the last upload activity before background processing resumes. Deferring thumbnails & previews gives uploads full CPU/disk bandwidth. |
+| `LOOM_SHARP_THREADS` | `auto` (1–4) | 1 to 8 | Threads the image library (`sharp`) uses per job (`auto` adapts to CPU count). Also sets default `ffmpeg` threads unless overridden. |
+| `LOOM_MAX_TRANSCODES` | `auto` (1–4) | 1 to 8 | Concurrent video transcodes for HLS streaming (`auto` adapts to CPU count and available RAM). |
+| `LOOM_SCAN_UPLOAD_SETTLE_MS` | `auto` (`8000` eco / `5000` balanced / `3000` fast) | 0 to 120000 | Milliseconds after the last upload activity before background processing resumes. Deferring thumbnails & previews gives uploads full CPU/disk bandwidth. |
 | `LOOM_AUDIT_RETENTION_DAYS` | `180` | at least 1 | How long audit log entries are kept. |
 
 ## LAN access for the apps

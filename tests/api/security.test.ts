@@ -115,7 +115,7 @@ test("scoped home root confines virtual '/' and never leaks parent prefix, sibli
       assert.ok([400, 403, 404].includes(r.status), `expected blocked status for ${badPath}, got ${r.status}`);
     }
 
-    // 3. clientInfo never exposes raw homeRootPath and sets scoped + capability flags.
+    // 3. clientInfo & /api/devices/me never expose raw homeRootPath and set scoped + capability flags.
     const appPair = await pairApp(partner.client, { name: "Partner PC" });
     const info = await appPair.app.get("/api/client/info");
     assert.equal(info.status, 200);
@@ -124,6 +124,14 @@ test("scoped home root confines virtual '/' and never leaks parent prefix, sibli
     assert.equal(info.body.user.canDelete, true);
     assert.equal(info.body.user.canShare, false);
     assert.equal(JSON.stringify(info.body).includes(rootParent), false);
+    const me = await appPair.app.get("/api/devices/me");
+    assert.equal(me.status, 200);
+    assert.equal(me.body.user.scoped, true);
+    assert.equal(me.body.user.canShare, false);
+    assert.equal(JSON.stringify(me.body).includes(rootParent), false);
+    const rootProp = await partner.client.get("/api/files/properties?path=");
+    assert.equal(rootProp.status, 200);
+    assert.equal(rootProp.body.name, "Home");
 
     // 4. Storage meter for unlimited scoped user omits physical SSD total/free bytes.
     const storage = await partner.client.get("/api/storage");
@@ -201,6 +209,18 @@ test("traversed ancestors cannot leak sibling counts/sizes or allow destructive 
     assert.equal(privNode.permissions.canDelete, false);
     assert.equal(privNode.permissions.canEdit, false);
 
+    // Upload conflict preview & listing on traversed-only folder refuse oracle probes.
+    const conflictOracle = await fam.client.post("/api/fs/conflicts", {
+      op: "upload",
+      destDir: priv,
+      files: [{ path: "hidden-big.bin", size: 4096 }],
+    });
+    assert.equal(conflictOracle.status, 403);
+    const travList = await fam.client.get(`/api/files?path=${encodeURIComponent(priv)}`);
+    assert.equal(travList.status, 200);
+    assert.equal(travList.body.canDelete, false);
+    assert.equal((await fam.client.get("/api/files/health")).status, 403);
+
     // Destructive actions on traversed ancestor fail with 403.
     assert.equal((await fam.client.post("/api/fs/trash", { paths: [priv] })).status, 403);
     assert.equal((await fam.client.post("/api/fs/rename", { sourcePath: priv, newName: "renamed" })).status, 403);
@@ -274,16 +294,35 @@ test("granular permissions (read-only, upload-only, disabled) and instant share 
     const link = await uploadOnly.client.post("/api/shares", { fileNodeId: seedNode.id });
     assert.equal(link.status, 201, JSON.stringify(link.body));
     const shareToken = String(link.body.link?.url ?? link.body.url ?? "").split("/s/").pop();
-    assert.ok(shareToken);
+    const shareId = String(link.body.link?.id ?? "");
+    assert.ok(shareToken && shareId);
 
     const anon = new Client();
     assert.equal((await anon.get(`/api/share/${shareToken}`)).status, 200);
+
+    // Turning off canShare blocks PATCH on existing links and disables public resolution.
+    assert.equal((await o.patch(`/api/users/${uploadOnly.id}`, { canShare: false })).status, 200);
+    assert.equal((await uploadOnly.client.patch(`/api/shares/${shareId}`, { allowDownload: false })).status, 403);
+    assert.equal((await o.patch(`/api/users/${uploadOnly.id}`, { canShare: true })).status, 200);
 
     const app = await pairApp(uploadOnly.client, { name: "Partner Tablet" });
     assert.equal((await o.patch(`/api/users/${uploadOnly.id}`, { disabled: true })).status, 200);
 
     assert.ok([401, 403].includes((await uploadOnly.client.get("/api/files?path=")).status));
     assert.ok([401, 403].includes((await app.app.get("/api/files?path=")).status));
+    // Wrong password on disabled user returns uniform 401; valid password returns 403.
+    assert.equal(
+      (
+        await new Client().post("/api/devices/login", {
+          email: uploadOnly.email,
+          password: "WrongPassword123!",
+          name: "Blocked Tablet",
+          platform: "android",
+          tokenHash: "b".repeat(64),
+        })
+      ).status,
+      401
+    );
     assert.equal(
       (
         await new Client().post("/api/devices/login", {
@@ -414,14 +453,22 @@ test("atomic quota enforcement across concurrent upload reservations, inert zip 
     assert.equal(copyOver.status, 507, JSON.stringify(copyOver.body));
     assert.equal(copyOver.body.quotaExceeded, true);
 
-    // 3. Symlink safety: plant an external symlink inside ws and ensure serve & copy refuse it!
-    // Create & clean up via the loom-web container (UID 1000) because CI runners (UID 1001) lack write permission on container-owned MEDIA dirs.
+    // 3. Symlink safety: plant both an external symlink AND an internal symlink escaping ws
+    // into another /media folder, ensuring serve, copy, and restore refuse both!
     const symName = "evil-link.txt";
     const containerSym = `/media/${ws}/${symName}`;
+    const secretDir = uniq("outside-secret");
+    assert.equal((await o.post("/api/fs/mkdir", { parentPath: "", name: secretDir })).status, 200);
+    assert.equal((await uploadFile(o, secretDir, "secret.txt", Buffer.from("top-secret"))).status, 200);
+    const internalSym = "escape-dir";
+    const containerInternalSym = `/media/${ws}/${internalSym}`;
     compose("exec", "-T", "loom-web", "ln", "-s", "/etc/hostname", containerSym);
+    compose("exec", "-T", "loom-web", "ln", "-s", `/media/${secretDir}`, containerInternalSym);
     try {
       const serveSym = await partner.client.get(`/api/files/serve?path=${encodeURIComponent(symName)}`);
       assert.ok([400, 403, 404].includes(serveSym.status), `symlink serve must be refused, got ${serveSym.status}`);
+      const serveInternal = await partner.client.get(`/api/files/serve?path=${encodeURIComponent(`${internalSym}/secret.txt`)}`);
+      assert.ok([400, 403, 404].includes(serveInternal.status), `internal symlink escape must be refused, got ${serveInternal.status}`);
       const copySym = await partner.client.post("/api/fs/copy", { sourcePaths: [symName], destDir: "", defaultAction: "keep_both" });
       if (copySym.status === 202 && copySym.body?.jobId) {
         await new Promise((r) => setTimeout(r, 400));
@@ -432,7 +479,7 @@ test("atomic quota enforcement across concurrent upload reservations, inert zip 
         assert.ok([400, 403, 404].includes(copySym.status), `symlink copy must be refused, got ${copySym.status}`);
       }
     } finally {
-      compose("exec", "-T", "loom-web", "rm", "-f", containerSym);
+      compose("exec", "-T", "loom-web", "rm", "-f", containerSym, containerInternalSym);
     }
 
     // 4. Null-byte / backslash path injection attempts rejected.
@@ -440,6 +487,16 @@ test("atomic quota enforcement across concurrent upload reservations, inert zip 
     assert.equal(backslash.status, 400);
     const nullByte = await putBytes(partner.client, "/api/upload/sessions/nonexistent", Buffer.from("x"));
     assert.ok([400, 404].includes(nullByte.status));
+
+    // 5. Merge-move cannot orphan an active Home Root inside an existing folder.
+    const archive = uniq("archive-root");
+    const wsLeaf = ws;
+    assert.equal((await o.post("/api/fs/mkdir", { parentPath: "", name: archive })).status, 200);
+    assert.equal((await o.post("/api/fs/mkdir", { parentPath: archive, name: wsLeaf })).status, 200);
+    const mergeMove = await o.post("/api/fs/move", { sourcePaths: [wsLeaf], destDir: archive, defaultAction: "keep_both" });
+    assert.equal(mergeMove.status, 200);
+    assert.equal(mergeMove.body.results?.[0]?.status, "error", JSON.stringify(mergeMove.body));
+    assert.match(mergeMove.body.results?.[0]?.error ?? "", /Home Root/i);
   } finally {
     await o.del(`/api/users/${partner.id}`);
   }

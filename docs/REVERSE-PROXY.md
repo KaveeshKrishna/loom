@@ -109,7 +109,7 @@ Two Cloudflare limits matter, and Loom is built to fit both:
 - **100 MB request bodies.** Uploads go in 32 MB chunks (maximum 95 MB), so any file size works.
 - **100-second request timeout.** Copies run as background jobs and return immediately, so big copies don't hit it.
 
-**Pass on the visitor's real address.** Behind the tunnel, every request reaches your local proxy from `127.0.0.1`, so Loom sees every visitor as the same address. Rate limits on sign-in, pairing and share-link passwords then apply to everyone at once instead of per visitor, and Devices shows `127.0.0.1` as each app's address. Tell Caddy to trust the tunnel's `Cf-Connecting-Ip` header. On Caddy 2.7 or later (`caddy version`), in the global options at the top of the Caddyfile:
+**Pass on the visitor's real address.** Behind the tunnel, every request reaches your local proxy from `127.0.0.1`, so Loom sees every visitor as the same address. Rate limits on sign-in, pairing and share-link passwords then apply to everyone at once instead of per visitor, and **Devices** (both paired apps and signed-in web browsers) shows `127.0.0.1` as each client's address. Open **Settings → Network** (Owner only) to check `Client IP seen by server` and verify header forwarding. Tell Caddy to trust the tunnel's `Cf-Connecting-Ip` header. On Caddy 2.7 or later (`caddy version`), in the global options at the top of the Caddyfile:
 
 ```caddyfile
 {

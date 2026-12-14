@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, Trash2, RotateCcw, X, AlertTriangle, FolderInput, History, Search } from "lucide-react";
-import { useNav } from "@/components/layout/TopBarContext";
+import { useNav, useUserCaps } from "@/components/layout/TopBarContext";
 import { formatBytes, cn } from "@/lib/utils";
 import { FileIcon } from "@/components/files/FileIcon";
 import { restoreItems } from "@/components/files/actions";
@@ -30,6 +30,7 @@ function daysLeft(expires: string) {
 
 export default function TrashPage() {
   const { setBreadcrumbs } = useNav();
+  const { isOwner } = useUserCaps();
   const [items, setItems] = useState<TrashEntry[]>([]);
   const [caps, setCaps] = useState<{ canWrite: boolean; canDelete: boolean }>({ canWrite: true, canDelete: true });
   const [loading, setLoading] = useState(true);
@@ -91,7 +92,9 @@ export default function TrashPage() {
   const emptyTrash = async () => {
     const ok = await dialogs.confirm({
       title: "Empty Trash?",
-      message: `All ${items.length} item(s) will be permanently deleted. This can't be undone.`,
+      message: isOwner
+        ? `All ${items.length} item(s) across Loom will be permanently deleted. This can't be undone.`
+        : `All ${items.length} item(s) in Trash within your accessible folders will be permanently deleted. This can't be undone.`,
       confirmLabel: "Empty Trash",
       danger: true,
     });
@@ -113,7 +116,11 @@ export default function TrashPage() {
           <h1 className="text-lg font-semibold flex items-center gap-2">
             <Trash2 size={19} /> Trash
           </h1>
-          <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">Items are permanently deleted 15 days after they were moved here.</p>
+          <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">
+            {isOwner
+              ? "Items are permanently deleted 15 days after they were moved here."
+              : "Shared across folders you have access to. Items are permanently deleted 15 days after deletion."}
+          </p>
         </div>
         <div className="relative">
           <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />

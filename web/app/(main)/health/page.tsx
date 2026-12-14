@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useCallback, useEffect, useState, useMemo } from "react";
 import { api, filesHref } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
-import { useTopBar } from "@/components/layout/TopBarContext";
+import { useTopBar, useUserCaps } from "@/components/layout/TopBarContext";
 import {
   Loader2,
   ShieldAlert,
@@ -44,33 +44,49 @@ type FilterMode = "ALL" | "CORRUPT" | "UNSUPPORTED";
 
 export default function HealthPage() {
   const { setBreadcrumbs } = useTopBar();
+  const { isOwner } = useUserCaps();
   const [nodes, setNodes] = useState<HealthNode[]>([]);
   const [summary, setSummary] = useState<HealthSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterMode>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  useEffect(() => {
-    setBreadcrumbs([{ label: "File Health", href: "/health" }]);
-    fetchHealth();
-  }, [setBreadcrumbs]);
-
-  const fetchHealth = async () => {
+  const fetchHealth = useCallback(async () => {
+    if (!isOwner) return;
     setLoading(true);
+    setError(null);
     try {
       const res = await fetch("/api/files/health");
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(typeof data.error === "string" ? data.error : `Failed to load File Health (${res.status})`);
+        setNodes([]);
+        setSummary(null);
+        return;
+      }
       if (data.nodes) {
         setNodes(data.nodes);
         setSummary(data.summary);
       }
     } catch (err) {
       console.error("Failed to fetch health data", err);
+      setError("Failed to fetch health data.");
     } finally {
       setLoading(false);
     }
-  };
+  }, [isOwner]);
+
+  useEffect(() => {
+    setBreadcrumbs([{ label: "File Health", href: "/health" }]);
+    if (!isOwner) {
+      setError("File Health is restricted to the server owner.");
+      setLoading(false);
+      return;
+    }
+    fetchHealth();
+  }, [setBreadcrumbs, isOwner, fetchHealth]);
 
   const [rechecking, setRechecking] = useState(false);
   const recheck = async (ids: string[]) => {
@@ -124,8 +140,8 @@ export default function HealthPage() {
   return (
     <div>
       {/* Header */}
-      <div className="px-6 py-5 border-b">
-        <div className="flex items-center justify-between gap-4">
+      <div className="px-4 sm:px-6 py-5 border-b">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
               <ShieldAlert size={20} className="text-amber-500" />
@@ -135,25 +151,27 @@ export default function HealthPage() {
               Files that Loom could not fully analyze or generate previews for.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-          <button
-            onClick={() => recheck(filteredNodes.map((n) => n.id))}
-            disabled={loading || rechecking || filteredNodes.length === 0}
-            title="Analyze the listed files again, e.g. after replacing them or updating Loom"
-            className="flex items-center gap-2 px-3 py-2 text-sm rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))] transition-colors disabled:opacity-50"
-          >
-            <RotateCcw size={14} className={rechecking ? "animate-spin" : ""} />
-            Check again
-          </button>
-          <button
-            onClick={fetchHealth}
-            disabled={loading}
-            className="flex items-center gap-2 px-3 py-2 text-sm rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))] transition-colors disabled:opacity-50"
-          >
-            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-            Refresh
-          </button>
-          </div>
+          {isOwner && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                onClick={() => recheck(filteredNodes.map((n) => n.id))}
+                disabled={loading || rechecking || filteredNodes.length === 0}
+                title="Analyze the listed files again, e.g. after replacing them or updating Loom"
+                className="flex items-center gap-2 px-3 py-2 text-sm rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))] transition-colors disabled:opacity-50"
+              >
+                <RotateCcw size={14} className={rechecking ? "animate-spin" : ""} />
+                Check again
+              </button>
+              <button
+                onClick={fetchHealth}
+                disabled={loading}
+                className="flex items-center gap-2 px-3 py-2 text-sm rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--accent))] transition-colors disabled:opacity-50"
+              >
+                <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+                Refresh
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Summary Cards */}
@@ -225,6 +243,11 @@ export default function HealthPage() {
       {loading ? (
         <div className="flex items-center justify-center py-24">
           <Loader2 size={24} className="animate-spin text-[hsl(var(--muted-foreground))]" />
+        </div>
+      ) : error ? (
+        <div className="flex flex-col items-center justify-center py-24 px-4 text-center text-[hsl(var(--muted-foreground))]">
+          <ShieldAlert size={48} className="mb-4 text-amber-500 opacity-70" />
+          <p className="font-medium text-[hsl(var(--foreground))]">{error}</p>
         </div>
       ) : filteredNodes.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-24 text-[hsl(var(--muted-foreground))]">

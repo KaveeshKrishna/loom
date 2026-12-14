@@ -52,8 +52,8 @@ check_firewall() {
   if command -v ufw >/dev/null 2>&1; then
     local status
     status="$(ufw status 2>/dev/null || true)"
-    if echo "$status" | grep -qi "Status: active"; then
-      if ! echo "$status" | grep -qE "(^|[^0-9])${port}(/tcp)?\b.*ALLOW"; then
+    if grep -qi "Status: active" <<< "$status"; then
+      if ! grep -qE "(^|[^0-9])${port}(/tcp)?\b.*ALLOW" <<< "$status"; then
         warn "UFW firewall is active and port ${port}/tcp may not be open for LAN clients."
         info "Allow home network devices to reach Loom LAN with:  sudo ufw allow ${port}/tcp"
       else

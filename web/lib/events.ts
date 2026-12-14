@@ -17,9 +17,10 @@ import { prisma } from "./prisma";
 import type { UserScope } from "./scope";
 
 export interface LoomEvent {
-  type: "changed" | "job";
+  type: "changed" | "job" | "scope_updated";
   dirs?: string[];
   nodeIds?: string[];
+  userId?: string;
   /** "processed" when the scanner finished generating thumbnails/previews */
   reason?: string;
   job?: {
@@ -134,15 +135,21 @@ export async function subscribe(listener: Listener): Promise<() => void> {
   };
 }
 
+/** Notify open SSE streams that a user's scope, ACL, or disabled flag changed. */
+export async function publishScopeChange(userId: string): Promise<void> {
+  await publish({ type: "scope_updated", userId });
+}
+
 /**
  * Filter and rewrite an SSE event for a connected user's scope:
- *  - Owner receives all events untouched.
+ *  - Owner receives all events untouched (except internal scope_updated control events).
  *  - Job events are delivered only to their owner (or Owner).
  *  - Folder change events strip directories outside ACL/homeRootPath,
- *    rewrite paths via `scope.toVirtual`, and withhold `nodeIds` or
- *    `.LoomTrash` pings when no user-visible folder was affected.
+ *    rewrite paths via `scope.toVirtual`, never leak `nodeIds` from traversed-only
+ *    or wildcard events, and isolate `__devices__` pings per user when `userId` is set.
  */
 export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent | null {
+  if (ev.type === "scope_updated") return null;
   if (scope.disabled) return null;
   if (scope.isOwner) return ev;
 
@@ -157,16 +164,26 @@ export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent 
   let hasTrash = false;
 
   for (const d of ev.dirs) {
-    if (d === "__devices__" || d === "*") special.add(d);
-    else if (d === ".LoomTrash") hasTrash = true;
-    else nonSpecial.push(d);
+    if (d === "__devices__") {
+      if (!ev.userId || ev.userId === scope.userId) special.add(d);
+    } else if (d === "*") {
+      special.add(d);
+    } else if (d === ".LoomTrash") {
+      hasTrash = true;
+    } else {
+      nonSpecial.push(d);
+    }
   }
 
   const visibleDirs: string[] = [];
+  let hasReadableDir = false;
   for (const d of nonSpecial) {
     if (!scope.acl.canTraverse(d)) continue;
     const v = scope.toVirtual(d);
-    if (v !== null) visibleDirs.push(v);
+    if (v !== null) {
+      visibleDirs.push(v);
+      if (scope.canRead(d)) hasReadableDir = true;
+    }
   }
 
   if (visibleDirs.length === 0 && special.size === 0) {
@@ -186,7 +203,7 @@ export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent 
   return {
     type: "changed",
     dirs: [...new Set(outDirs)],
-    ...(ev.nodeIds?.length && (visibleDirs.length > 0 || special.has("*")) ? { nodeIds: ev.nodeIds } : {}),
+    ...(ev.nodeIds?.length && hasReadableDir ? { nodeIds: ev.nodeIds } : {}),
     ...(ev.reason ? { reason: ev.reason } : {}),
   };
 }

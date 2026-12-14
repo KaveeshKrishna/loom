@@ -35,15 +35,21 @@ export function TransfersWindow() {
   const [wiping, setWiping] = useState(false);
   const [wipeNotice, setWipeNotice] = useState<string | null>(null);
   const [canUpload, setCanUpload] = useState(true);
+  const [canDelete, setCanDelete] = useState(true);
 
   const refresh = useCallback(async () => {
     setBatches(await api.batches(true));
   }, []);
 
   useEffect(() => {
+    const loadCaps = () =>
+      api.appState().then((s) => {
+        setCanUpload(s.user?.canWrite !== false);
+        setCanDelete(s.user?.canDelete !== false);
+      });
     refresh();
     api.snapshot().then(setSnap);
-    api.appState().then((s) => setCanUpload(s.user?.canWrite !== false));
+    loadCaps();
     // Name conflicts found for a new upload: ask right away.
     const review = () =>
       api.takeReview().then((id) => {
@@ -56,6 +62,7 @@ export function TransfersWindow() {
     const offs = [
       listen<Snapshot>("snapshot", setSnap),
       listen("engine-event", () => refresh()),
+      listen("user-updated", () => loadCaps()),
       listen<string>("navigate", (to) => setView(to === "settings" ? "settings" : "transfers")),
       listen("review", () => review()),
     ];
@@ -122,7 +129,7 @@ export function TransfersWindow() {
             )}
             <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
               {shown.length === 0 ? (
-                <Empty filter={filter} />
+                <Empty filter={filter} canUpload={canUpload} />
               ) : (
                 <ul className="space-y-2 pt-1" aria-label="Transfers list">
                   {shown.map((b) => (
@@ -186,7 +193,7 @@ export function TransfersWindow() {
               >
                 {cancelTarget.direction === "upload" ? "Cancel & keep uploaded" : "Cancel download"}
               </Button>
-              {cancelTarget.direction === "upload" && (
+              {cancelTarget.direction === "upload" && canDelete && (
                 <Button
                   variant="danger"
                   disabled={wiping}
@@ -198,6 +205,9 @@ export function TransfersWindow() {
                       setCancelTarget(null);
                       setWipeNotice(`Wiped ${res.deletedFiles} file${res.deletedFiles === 1 ? "" : "s"} and ${res.deletedDirs} new folder${res.deletedDirs === 1 ? "" : "s"}.`);
                       refresh();
+                    } catch (e) {
+                      setCancelTarget(null);
+                      setWipeNotice(`Could not wipe all uploaded items: ${String(e)}`);
                     } finally {
                       setWiping(false);
                     }
@@ -216,9 +226,11 @@ export function TransfersWindow() {
                 <li>
                   <strong className="text-[hsl(var(--foreground))]">Cancel &amp; keep uploaded</strong> (default): stops remaining items and keeps any files already uploaded.
                 </li>
-                <li>
-                  <strong className="text-[hsl(var(--danger))]">Wipe everything uploaded</strong>: permanently deletes every file and newly created empty folder from this upload right away. Pre-existing folders are never touched.
-                </li>
+                {canDelete && (
+                  <li>
+                    <strong className="text-[hsl(var(--danger))]">Wipe everything uploaded</strong>: permanently deletes every file and newly created empty folder from this upload right away. Pre-existing folders are never touched.
+                  </li>
+                )}
               </ul>
             ) : (
               <p className="text-xs">Already finished files stay on disk; unfinished partial downloads are discarded.</p>
@@ -392,9 +404,12 @@ function Banner({ tone, icon, title, body, children }: { tone: "danger" | "warni
   );
 }
 
-function Empty({ filter }: { filter: Filter }) {
+function Empty({ filter, canUpload }: { filter: Filter; canUpload: boolean }) {
   const text: Record<Filter, [string, string]> = {
-    all: ["Nothing is transferring", "Drop files on Loom, use “Upload to Loom” in File Explorer, or choose Upload."],
+    all: [
+      "Nothing is transferring",
+      canUpload ? "Drop files on Loom, use “Upload to Loom” in File Explorer, or choose Upload." : "This account is read-only. Downloads you start in Loom appear here.",
+    ],
     uploads: ["No uploads", "Uploads you start show up here."],
     downloads: ["No downloads", "Downloads you start in Loom show up here."],
     paused: ["Nothing is paused", ""],
@@ -409,7 +424,7 @@ function Empty({ filter }: { filter: Filter }) {
       </div>
       <p className="text-sm font-medium">{title}</p>
       {body && <p className="mt-1 max-w-xs text-xs text-[hsl(var(--muted-foreground))]">{body}</p>}
-      {filter === "all" && (
+      {filter === "all" && canUpload && (
         <div className="mt-4 flex gap-2">
           <Button size="sm" onClick={() => api.pickUpload("files")}>
             <Upload size={14} /> Upload files
@@ -492,6 +507,11 @@ function BatchRow({
             {!done && b.bytesPerSecond > 0 && <span>{timeLeft(b.bytesTotal - b.bytesDone, b.bytesPerSecond)}</span>}
             {done && b.finishedAt && <span>{ago(b.finishedAt)}</span>}
           </p>
+          {b.filesFailed > 0 && b.lastError && (
+            <p className="mt-1 truncate text-xs text-[hsl(var(--danger))]" title={b.lastError}>
+              {b.lastError}
+            </p>
+          )}
         </div>
         <span
           className={cx(

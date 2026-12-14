@@ -18,11 +18,13 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
+import { rateLimit } from "@/lib/devices";
 import { getUserScope } from "@/lib/scope";
 import { createUploadSession, sessionJson, cancelUpload, UNFINISHED } from "@/lib/uploads";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
+  rateLimit(`upload-sessions|${user.id}`, 600, 60_000);
   const body = await readJson(req);
   const scope = await getUserScope(user);
   const session = await createUploadSession(user, body);

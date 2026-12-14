@@ -43,6 +43,7 @@ export function FolderPickerHost() {
   const [req, setReq] = useState<Req | null>(null);
   const [path, setPath] = useState("");
   const [dirs, setDirs] = useState<Dir[]>([]);
+  const [folderCanWrite, setFolderCanWrite] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -57,22 +58,28 @@ export function FolderPickerHost() {
     };
   }, []);
 
-  const load = useCallback(async (p: string) => {
+  const load = useCallback(async (p: string, allowFallback = false) => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api<{ children: (Dir & { type: string })[] }>(`/api/files?path=${encodeURIComponent(p)}`);
+      const data = await api<{ children: (Dir & { type: string })[]; canWrite?: boolean }>(`/api/files?path=${encodeURIComponent(p)}`);
       setDirs(data.children.filter((c) => c.type === "DIRECTORY").sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" })));
+      setFolderCanWrite(data.canWrite !== false);
     } catch (err) {
+      if (allowFallback && p !== "") {
+        setPath("");
+        return;
+      }
       setError((err as Error).message);
       setDirs([]);
+      setFolderCanWrite(false);
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (req) load(path);
+    if (req) load(path, path === req.start && path !== "");
   }, [req, path, load]);
 
   if (!req) return null;
@@ -91,7 +98,7 @@ export function FolderPickerHost() {
       title={req.title}
       footer={
         <>
-          {canWrite && (
+          {canWrite && folderCanWrite && (
             <Button
               variant="ghost"
               className="mr-auto flex items-center gap-1.5"
@@ -110,7 +117,7 @@ export function FolderPickerHost() {
             </Button>
           )}
           <Button onClick={() => close(null)}>Cancel</Button>
-          <Button variant="primary" disabled={excluded(path)} onClick={() => close(path)}>
+          <Button variant="primary" disabled={excluded(path) || (canWrite && !folderCanWrite && req.confirmLabel !== "Use")} onClick={() => close(path)}>
             {req.confirmLabel} here
           </Button>
         </>

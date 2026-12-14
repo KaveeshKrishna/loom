@@ -114,6 +114,10 @@ test.describe("Security, scoped root & privilege UI", () => {
       const pOverflow = await pPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(pOverflow).toBeLessThanOrEqual(1);
       await pPage.screenshot({ path: `e2e-results/screens/${info.project.name}/partner-trash.png` });
+      await pPage.goto("/health");
+      await expect(pPage.getByText(/restricted to the server owner/i)).toBeVisible();
+      await expect(pPage.getByText(/All files are healthy/i)).toHaveCount(0);
+
       await bCtx.close();
 
       await page.goto("/favorites");
@@ -121,7 +125,8 @@ test.describe("Security, scoped root & privilege UI", () => {
       await expect(page.getByRole("button", { name: "All users' starred" })).toBeVisible();
       await expect(page.getByText("brief.txt")).toHaveCount(0);
       await page.getByRole("button", { name: "All users' starred" }).click();
-      await expect(page.getByText("brief.txt · Partner UI")).toBeVisible();
+      await expect(page.getByText("brief.txt")).toBeVisible();
+      await expect(page.getByText(/★ Partner UI/i)).toBeVisible();
 
       const oOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(oOverflow).toBeLessThanOrEqual(1);

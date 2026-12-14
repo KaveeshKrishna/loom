@@ -129,8 +129,16 @@ export function DevicesPage() {
       danger: true,
     });
     if (!ok) return;
-    await api(`/api/devices/sessions/${s.id}`, { method: "DELETE" }).catch((e) => toast.error((e as Error).message));
-    load();
+    try {
+      await api(`/api/devices/sessions/${s.id}`, { method: "DELETE" });
+      if (s.current) {
+        window.location.href = "/login";
+        return;
+      }
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
   };
 
   const mineDevices = devices?.filter((d) => d.mine) ?? [];
@@ -208,7 +216,7 @@ export function DevicesPage() {
       {(otherDevices.length > 0 || otherSessions.length > 0) && (
         <section aria-labelledby="other-devices" className="space-y-3">
           <h2 id="other-devices" className="text-sm font-semibold">
-            Other family members&apos; devices
+            Other users&apos; devices &amp; sessions
           </h2>
           {otherDevices.length > 0 && <DeviceList devices={otherDevices} onRemove={remove} showUser />}
           {otherSessions.length > 0 && <SessionList sessions={otherSessions} onRemove={removeSession} showUser />}

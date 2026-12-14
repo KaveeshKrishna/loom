@@ -58,7 +58,7 @@ export const GET = route(async (req) => {
   return NextResponse.json(
     toJson({
       id: node.id,
-      name: node.name,
+      name: scope.isScoped && !scope.toVirtual(node.relativePath) ? "Home" : node.name,
       type: node.type,
       mimeType: node.mimeType,
       relativePath: scope.toVirtual(node.relativePath) ?? "",

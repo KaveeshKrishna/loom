@@ -15,7 +15,7 @@ import { publish, publishTreeChange } from "./events";
 import { runTransfer, measureSources, type FileAction, type TransferSummary } from "./transfer";
 import { HttpError, forbidden, type SessionUser } from "./http";
 import type { UserScope } from "./scope";
-import { assertQuotaAvailable, withQuotaLock } from "./quota";
+import { assertQuotaAvailable, quotaLockKey, releaseCopyQuota, reserveCopyQuota, withQuotaLock } from "./quota";
 
 const MAX_COPY_JOBS_PER_USER = 2;
 const MAX_COPY_FILES_NON_OWNER = 100_000;
@@ -42,22 +42,29 @@ export async function startCopyJob(
   if (!scope.isOwner && totals.files > MAX_COPY_FILES_NON_OWNER) {
     throw forbidden(`Copy exceeds the per-operation file limit (${MAX_COPY_FILES_NON_OWNER.toLocaleString()} files)`);
   }
-  await withQuotaLock(user.id, () => assertQuotaAvailable(user, totals.bytes));
-
   const virtualSources = opts.sources.slice(0, 100).map((s) => scope.rewriteOpPath(s));
   const virtualDestDir = scope.rewriteOpPath(opts.destDir);
 
-  const job = await prisma.backgroundJob.create({
-    data: {
-      type: "COPY",
-      status: "RUNNING",
-      userId: user.id,
-      payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files },
-    },
+  const lockKey = quotaLockKey(user);
+  const job = await withQuotaLock(lockKey, async () => {
+    await assertQuotaAvailable(user, totals.bytes);
+    const created = await prisma.backgroundJob.create({
+      data: {
+        type: "COPY",
+        status: "RUNNING",
+        userId: user.id,
+        payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files },
+      },
+    });
+    reserveCopyQuota(lockKey, created.id, totals.bytes);
+    return created;
   });
   const ctrl = new AbortController();
   running.set(job.id, { userId: user.id, ctrl });
-  void run(job.id, user, scope, opts, totals, virtualSources, virtualDestDir, ctrl.signal).finally(() => running.delete(job.id));
+  void run(job.id, user, scope, opts, totals, virtualSources, virtualDestDir, ctrl.signal).finally(() => {
+    releaseCopyQuota(job.id);
+    running.delete(job.id);
+  });
   return { jobId: job.id, bytesTotal: totals.bytes, filesTotal: totals.files };
 }
 

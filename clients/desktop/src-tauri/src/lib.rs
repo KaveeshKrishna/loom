@@ -389,6 +389,25 @@ async fn forward_events(a: AppRef, engine: Engine) {
             Event::SignedOut => ("This PC was signed out of Loom".into(), "Sign in again to continue your transfers.".into()),
             Event::DiskFull => ("Loom's drive is full".into(), "Uploads are paused until there's space again.".into()),
             Event::ScanFinished { .. } => continue,
+            Event::UserUpdated { user } => {
+                let mut scope_changed = false;
+                {
+                    let mut c = a.config.lock().unwrap();
+                    let prev_scope = c.user.as_ref().map(|p| (p.id.clone(), p.email.clone(), p.scope_version));
+                    if matches!(prev_scope, Some((ref pid, ref pem, pv)) if (pid.as_deref().is_some() && pid.as_deref() != Some(user.id.as_str())) || pem != &user.email || pv != user.scope_version) {
+                        scope_changed = true;
+                        *a.last_folder.lock().unwrap() = None;
+                        *a.location.lock().unwrap() = None;
+                    }
+                    c.apply_user_info(user);
+                    c.save(&a.config_path);
+                }
+                let _ = a.handle.emit("user-updated", ());
+                if scope_changed {
+                    main_window::notify_page_refresh(&a);
+                }
+                continue;
+            }
         };
         let _ = a.handle.notification().builder().title(title).body(body).show();
         match ev {

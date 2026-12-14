@@ -278,6 +278,7 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         app.config.token = r.token
         app.config.userName = r.userName
         app.config.userEmail = r.userEmail
+        r.user?.let { app.config.applyUserInfo(it) }
         app.startEngine()
         checkCode = null
         pendingPair = null

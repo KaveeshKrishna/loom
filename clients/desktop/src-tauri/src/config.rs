@@ -54,6 +54,7 @@ fn default_scope_version() -> i64 {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UserInfo {
+    pub id: Option<String>,
     pub name: String,
     pub email: String,
     pub role: String,
@@ -107,16 +108,18 @@ impl Config {
     }
 
     pub fn apply_user_json(&mut self, v: &serde_json::Value) {
+        let id = v["id"].as_str().map(String::from);
         let email = v["email"].as_str().unwrap_or_default().to_string();
         let scope_version = v["scopeVersion"].as_i64().unwrap_or(1);
         let clear_recent = match &self.user {
-            Some(prev) => prev.email != email || prev.scope_version != scope_version,
+            Some(prev) => (prev.id.is_some() && id.is_some() && prev.id != id) || prev.email != email || prev.scope_version != scope_version,
             None => false,
         };
         if clear_recent {
             self.recent_destinations.clear();
         }
         self.user = Some(UserInfo {
+            id,
             name: v["name"].as_str().unwrap_or_default().to_string(),
             email,
             role: v["role"].as_str().unwrap_or("FAMILY").to_string(),
@@ -131,13 +134,14 @@ impl Config {
 
     pub fn apply_user_info(&mut self, u: &loom_engine::UserInfo) {
         let clear_recent = match &self.user {
-            Some(prev) => prev.email != u.email || prev.scope_version != u.scope_version,
+            Some(prev) => (prev.id.is_some() && prev.id.as_deref() != Some(u.id.as_str())) || prev.email != u.email || prev.scope_version != u.scope_version,
             None => false,
         };
         if clear_recent {
             self.recent_destinations.clear();
         }
         self.user = Some(UserInfo {
+            id: Some(u.id.clone()),
             name: u.name.clone(),
             email: u.email.clone(),
             role: u.role.clone(),

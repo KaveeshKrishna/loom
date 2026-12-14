@@ -21,6 +21,7 @@ export interface TileHandlers {
   onRenameCommit: (node: LNode, name: string | null) => void;
   onDragStart: (node: LNode, e: React.DragEvent) => void;
   onDropOnFolder: (folder: LNode, e: React.DragEvent) => void;
+  canDropOnFolder?: (folder: LNode) => boolean;
 }
 
 interface TileProps {
@@ -98,7 +99,7 @@ function RenameInput({ node, onDone }: { node: LNode; onDone: (name: string | nu
 }
 
 function dragProps(node: LNode, h: TileHandlers, setOver: (v: boolean) => void) {
-  const isDir = node.type === "DIRECTORY";
+  const isDir = node.type === "DIRECTORY" && (h.canDropOnFolder ? h.canDropOnFolder(node) : true);
   return {
     draggable: true,
     onDragStart: (e: React.DragEvent) => h.onDragStart(node, e),
@@ -211,8 +212,9 @@ export const FileTile = memo(function FileTile({ node, selected, focused, favori
           </p>
         )}
         {showPath && <p className="text-[10px] text-[hsl(var(--muted-foreground))] truncate mt-0.5">{node.relativePath.split("/").slice(0, -1).join("/") || "Home"}</p>}
-        <p className="text-[10px] sm:text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">
+        <p className="text-[10px] sm:text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5 truncate">
           {node.type === "FILE" ? (node.size != null ? formatBytes(Number(node.size)) : "") : folderSize ?? ""}
+          {node.attribution ? `${node.type === "FILE" || folderSize ? " · " : ""}★ ${node.attribution}` : ""}
         </p>
       </div>
 
@@ -300,7 +302,13 @@ export const FileRow = memo(function FileRow({ node, selected, focused, favorite
             {node.processing && !thumb && <Loader2 size={12} className="animate-spin text-[hsl(var(--muted-foreground))] shrink-0" />}
           </span>
         )}
-        {showPath && <span className="text-xs text-[hsl(var(--muted-foreground))] truncate">{node.relativePath.split("/").slice(0, -1).join("/") || "Home"}</span>}
+        {(showPath || node.attribution) && (
+          <span className="text-xs text-[hsl(var(--muted-foreground))] truncate">
+            {showPath ? (node.relativePath.split("/").slice(0, -1).join("/") || "Home") : ""}
+            {showPath && node.attribution ? " · " : ""}
+            {node.attribution ? `★ ${node.attribution}` : ""}
+          </span>
+        )}
       </div>
       <span className="w-32 shrink-0 hidden md:block text-xs text-[hsl(var(--muted-foreground))] truncate">{formatDate(node.modifiedAt)}</span>
       <span className="w-20 shrink-0 text-right text-xs text-[hsl(var(--muted-foreground))]">

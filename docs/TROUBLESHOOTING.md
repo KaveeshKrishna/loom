@@ -34,7 +34,13 @@ Uploads go in chunks (32 MB by default) and each one is retried on its own, so a
 
 If the page was closed mid-upload, pick the same file again in the same folder and Loom continues where it stopped. Unfinished uploads are cleaned up after 24 hours.
 
-Uploads are also refused when they'd leave less than 256 MB free on the drive, or when a file is larger than `LOOM_MAX_UPLOAD_GB` (if you've set it).
+Uploads are also refused when they'd leave less than 256 MB free on the drive, when a file is larger than `LOOM_MAX_UPLOAD_GB` (if you've set it), or when an account exceeds its per-user **Storage Quota** (`507 Storage quota exceeded` — note that items in accessible Trash and unfinished upload sessions count toward quota, and empty Trash or wait for expired sessions to free space).
+
+## "Access denied", "account disabled", or "Home Root" errors
+
+- **`403 This account has been disabled` / signed out everywhere:** The Owner has suspended the account in **Settings → Users**. Re-enabling it restores access without deleting files.
+- **Can't upload, create folders, rename, or move to Trash (`403` / hidden buttons):** The Owner configured the account as **Read-Only** (`canWrite` off) or **Upload-Only / no-delete** (`canDelete` off), or the current folder is a traversed-only parent leading to a permitted child folder.
+- **Owner can't Trash or delete a folder (`409` / Home Root error):** That folder is or contains an active **Scoped Workspace Home Root** (`User.homeRootPath`). Change or remove the user's Home Root in **Settings → Users** before trashing that folder.
 
 ## The server lost power (or crashed) during an upload or copy
 

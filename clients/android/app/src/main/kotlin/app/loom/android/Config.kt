@@ -44,6 +44,10 @@ class Config(context: Context) {
         get() = prefs.getString("deviceName", null) ?: defaultDeviceName()
         set(v) = prefs.edit().putString("deviceName", v).apply()
 
+    var userId: String?
+        get() = prefs.getString("userId", null)
+        set(v) = prefs.edit().putString("userId", v).apply()
+
     var userName: String?
         get() = prefs.getString("userName", null)
         set(v) = prefs.edit().putString("userName", v).apply()
@@ -79,8 +83,12 @@ class Config(context: Context) {
         set(v) = prefs.edit().putLong("scopeVersion", v).apply()
 
     fun applyUserInfo(u: UserInfo) {
-        val clearLast = (userEmail != null && userEmail != u.email) || scopeVersion != u.scopeVersion
+        val clearLast =
+            (userId != null && userId != u.id) ||
+            (userEmail != null && userEmail != u.email) ||
+            scopeVersion != u.scopeVersion
         prefs.edit().apply {
+            putString("userId", u.id)
             putString("userName", u.name)
             putString("userEmail", u.email)
             putBoolean("scoped", u.scoped)
@@ -158,6 +166,7 @@ class Config(context: Context) {
     fun signOut() {
         prefs.edit()
             .remove("token")
+            .remove("userId")
             .remove("userName")
             .remove("userEmail")
             .remove("scoped")

@@ -23,6 +23,7 @@ import { Upload, X, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, 
 import { openNativeWindow, useNativeTransfers, type NativeTransfers } from "@/lib/client/native";
 import { Dialog } from "@/components/ui/Dialog";
 import { toast } from "@/components/ui/Toaster";
+import { useUserCaps } from "./TopBarContext";
 
 function formatEta(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
@@ -129,6 +130,7 @@ function NativeTransfersPill({ t }: { t: NativeTransfers }) {
 export function UploadWidget() {
   const { uploads, isVisible, setVisible, cancelUpload, pauseUpload, resumeUpload, pauseAll, resumeAll, cancelAll, wipeAll, retryUpload, dismissUpload, clearCompleted, unfinished } =
     useUpload();
+  const { canDelete } = useUserCaps();
   const [collapsed, setCollapsed] = useState(false);
   const [cancelPrompt, setCancelPrompt] = useState<{ mode: "all" } | { mode: "one"; id: string; name: string } | null>(null);
   const [wiping, setWiping] = useState(false);
@@ -354,28 +356,30 @@ export function UploadWidget() {
               >
                 Cancel &amp; keep uploaded
               </button>
-              <button
-                type="button"
-                disabled={wiping}
-                onClick={async () => {
-                  setWiping(true);
-                  try {
-                    const res = await wipeAll();
-                    toast.success(
-                      res.deletedFiles || res.deletedDirs
-                        ? `Wiped ${res.deletedFiles} file${res.deletedFiles === 1 ? "" : "s"} and ${res.deletedDirs} folder${res.deletedDirs === 1 ? "" : "s"}`
-                        : "Upload cancelled and wiped"
-                    );
-                    setCancelPrompt(null);
-                  } finally {
-                    setWiping(false);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-50"
-              >
-                {wiping && <Loader2 size={14} className="animate-spin" />}
-                Wipe everything uploaded
-              </button>
+              {canDelete && (
+                <button
+                  type="button"
+                  disabled={wiping}
+                  onClick={async () => {
+                    setWiping(true);
+                    try {
+                      const res = await wipeAll();
+                      toast.success(
+                        res.deletedFiles || res.deletedDirs
+                          ? `Wiped ${res.deletedFiles} file${res.deletedFiles === 1 ? "" : "s"} and ${res.deletedDirs} folder${res.deletedDirs === 1 ? "" : "s"}`
+                          : "Upload cancelled and wiped"
+                      );
+                      setCancelPrompt(null);
+                    } finally {
+                      setWiping(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-50"
+                >
+                  {wiping && <Loader2 size={14} className="animate-spin" />}
+                  Wipe everything uploaded
+                </button>
+              )}
             </div>
           )
         }
@@ -397,9 +401,11 @@ export function UploadWidget() {
                 })()}{" "}
                 already finished in this upload.
               </li>
-              <li>
-                <span className="font-medium text-red-500">Wipe everything uploaded</span>: permanently deletes all files and newly created empty folders from this upload right away. Pre-existing folders are never deleted.
-              </li>
+              {canDelete && (
+                <li>
+                  <span className="font-medium text-red-500">Wipe everything uploaded</span>: permanently deletes all files and newly created empty folders from this upload right away. Pre-existing folders are never deleted.
+                </li>
+              )}
             </ul>
           </div>
         )}

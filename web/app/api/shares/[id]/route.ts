@@ -6,6 +6,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireBrowserUser, readJson, badRequest, forbidden, notFound } from "@/lib/http";
+import { getUserScope } from "@/lib/scope";
 import { hashSharePassword } from "@/lib/shares";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -20,6 +21,12 @@ async function own(id: string) {
 
 export const PATCH = route<Ctx>(async (req, { params }) => {
   const { user, link } = await own((await params).id);
+  if (user.role !== "OWNER") {
+    const scope = await getUserScope(user);
+    if (!scope.canShare || !scope.canShareTree(link.fileNode.relativePath)) {
+      throw forbidden("Creating or updating share links is not permitted for your account or scope");
+    }
+  }
   const body = await readJson<{ expiresInDays?: unknown; password?: unknown; allowDownload?: unknown; revoke?: unknown }>(req);
   const data: { expiresAt?: Date | null; passwordHash?: string | null; allowDownload?: boolean; revokedAt?: Date | null } = {};
   if (body.expiresInDays !== undefined) {

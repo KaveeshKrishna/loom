@@ -71,7 +71,11 @@ fun DestinationPicker(engine: Engine, start: String, what: String, accountCanWri
         } catch (e: LoomException.SignedOut) {
             problem = "This device was signed out of Loom."
         } catch (e: Exception) {
-            if (path.isNotEmpty() && e is LoomException.Permanent) path = "" else problem = "Can't reach Loom right now."
+            if (path.isNotEmpty() && e is LoomException.Permanent) {
+                path = ""
+            } else {
+                problem = if (e is LoomException.Permanent) (e.message ?: "Access denied.") else "Can't reach Loom right now."
+            }
             folders = emptyList()
         }
     }
@@ -87,8 +91,8 @@ fun DestinationPicker(engine: Engine, start: String, what: String, accountCanWri
             actions = { TextButton(onClick = onCancel) { Text("Cancel") } },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
         )
-        // Where we are: Loom › Photos › 2026
-        val crumbs = listOf("" to "Loom") + path.split('/').filter { it.isNotEmpty() }.runningReduce { a, b -> "$a/$b" }.map { it to it.substringAfterLast('/') }
+        // Where we are: Home › Photos › 2026
+        val crumbs = listOf("" to "Home") + path.split('/').filter { it.isNotEmpty() }.runningReduce { a, b -> "$a/$b" }.map { it to it.substringAfterLast('/') }
         LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             items(crumbs) { (p, name) ->
                 TextButton(onClick = { path = p }) { Text(name, maxLines = 1) }

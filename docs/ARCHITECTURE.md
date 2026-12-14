@@ -214,8 +214,15 @@ People without an account can open a file or folder through a link like `https:/
 - **Checks on every request:** the link isn't revoked or expired, the item isn't in Trash, sharing is still on, and the person who created the link can still read everything in it. A Family user who loses access to a folder therefore can't keep a link to it alive.
 - **Confinement.** Paths inside a shared folder are resolved relative to the shared item, so a link can never reach anything outside it.
 - **Links follow the item.** A link points at the `FileNode`, so it survives renames and moves, pauses while the item is in Trash, and is deleted along with it.
-- **Who can create links.** Any signed-in user, for items they can fully access (`canAccessTree`). The Owner can see and delete everyone's links.
+- **Who can create links.** Any signed-in user with `canShare` enabled (enabled by default for Family accounts, disabled by default for Scoped accounts), for items they can fully access (`canAccessTree`). The Owner can see and delete everyone's links.
 - **Logging.** Creating, changing and deleting links is audit-logged, and each link counts how often it was opened.
+
+## Favorites (Starred items)
+
+Starred items are stored per user and queried through `GET /api/favorites`:
+
+- **Personal by default (including the Owner):** `/favorites` lists only the signed-in user's own starred items, always filtered through their current `homeRootPath` and ACL rules so revoking folder access immediately hides stale stars.
+- **Owner inspector:** The Owner has an optional **My starred | All users' starred** view (`?all=1`, `403` for non-Owners) with user attribution.
 
 ## Permissions, Scoped Home Roots, and Quotas
 

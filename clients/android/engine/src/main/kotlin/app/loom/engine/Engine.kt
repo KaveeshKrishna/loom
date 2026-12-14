@@ -127,12 +127,14 @@ class Engine private constructor(
                 delay(400)
             }
         }
-        // Server limits, the LAN probe, and "are we back online?".
+        // Server limits, scope sync, the LAN probe, and "are we back online?".
         scope.launch {
             refreshServer()
+            var ticks = 0
             while (!shutdown.get()) {
                 delay(20_000)
-                if (offline.get() || limits == null) refreshServer() else api.probeLan(false)
+                ticks++
+                if (offline.get() || limits == null || ticks % 3 == 0) refreshServer() else api.probeLan(false)
             }
         }
     }

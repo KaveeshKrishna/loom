@@ -45,7 +45,7 @@ import { prisma } from "./prisma";
 import { UPLOAD_TEMP_DIR, MEDIA_ROOT } from "./path-security";
 import { initFs } from "./fs-operations";
 import { getUserScope, type UserScope } from "./scope";
-import { assertQuotaAvailable, withQuotaLock } from "./quota";
+import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
   validateRelativeFilePath,
@@ -265,7 +265,7 @@ export async function createUploadSession(
   const deviceId = user.deviceId ?? null;
   let session: UploadSession;
   try {
-    session = await withQuotaLock(user.id, async () => {
+    session = await withQuotaLock(quotaLockKey(user), async () => {
       await assertSpace(size);
       await assertQuotaAvailable(user, size);
       return prisma.uploadSession.create({

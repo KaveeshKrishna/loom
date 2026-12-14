@@ -18,7 +18,7 @@ import fs from "fs/promises";
 import path from "path";
 import { prisma } from "./prisma";
 import type { AclEvaluator } from "./acl";
-import type { UserScope } from "./scope";
+import { assertNoExactHomeRoot, type UserScope } from "./scope";
 import {
   resolveMediaPath,
   parentOf,
@@ -114,6 +114,8 @@ export async function previewTransfer(
 
   const compare = async (srcAbs: string, dstAbs: string, key: string): Promise<void> => {
     if (conflicts.length >= MAX_CONFLICTS) return;
+    const dstRel = joinRel(destDir, key);
+    if (!acl.canAccess(dstRel)) return;
     const d = await lstatOrNull(dstAbs);
     if (!d) return;
     const s = await lstatOrNull(srcAbs);
@@ -167,6 +169,9 @@ export async function previewUpload(
       rel = validateRelativeFilePath(entry.path);
     } catch {
       continue; // the upload itself will report the bad name
+    }
+    if (!scope.canWriteFileOrChild(joinRel(destDir, rel))) {
+      throw forbidden("You don't have permission to upload here");
     }
     const d = await lstatOrNull(path.join(destDirAbs, ...rel.split("/")));
     if (!d || d.isSymbolicLink()) continue;
@@ -303,6 +308,7 @@ export async function runTransfer(
 
     if (s.isDirectory() && d.isDirectory() && !d.isSymbolicLink()) {
       if (!acl.canAccessTree(srcRel)) throw forbidden("Access denied to source");
+      if (op === "move") await assertNoExactHomeRoot(srcRel);
       for (const e of await fs.readdir(srcAbs, { withFileTypes: true })) {
         if (skipEntry(e.name) || e.isSymbolicLink()) continue;
         await merge(joinRel(srcRel, e.name), dstRel, `${key}/${e.name}`);

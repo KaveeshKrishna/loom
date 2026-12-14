@@ -246,4 +246,6 @@ pub enum Event {
     DiskFull,
     #[serde(rename_all = "camelCase")]
     ScanFinished { batch_id: BatchId, files: i64 },
+    #[serde(rename_all = "camelCase")]
+    UserUpdated { user: Box<crate::api::UserInfo> },
 }

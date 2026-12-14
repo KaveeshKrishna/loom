@@ -117,6 +117,11 @@ const attempts = (g.__loomShareAttempts ??= new Map());
 export function checkUnlockRate(ip: string, linkId: string) {
   const k = `${ip}|${linkId}`;
   const now = Date.now();
+  if (attempts.size > 5_000) {
+    for (const [entryKey, v] of attempts) {
+      if (v.reset < now) attempts.delete(entryKey);
+    }
+  }
   const cur = attempts.get(k);
   if (!cur || cur.reset < now) {
     attempts.set(k, { n: 1, reset: now + 10 * 60_000 });

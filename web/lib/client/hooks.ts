@@ -121,10 +121,18 @@ export function useFavoriteIds(): Set<string> {
   const [ids, setIds] = useState<Set<string>>(favCache ?? new Set());
   useEffect(() => {
     favSubs.add(setIds);
-    if (!favCache && !favLoading) favLoading = loadFavs().finally(() => (favLoading = null));
-    else if (favCache) setIds(favCache);
+    const refresh = () => {
+      if (!favLoading) favLoading = loadFavs().finally(() => (favLoading = null));
+    };
+    if (!favCache) refresh();
+    else {
+      setIds(favCache);
+      refresh();
+    }
+    window.addEventListener("loom-refresh", refresh);
     return () => {
       favSubs.delete(setIds);
+      window.removeEventListener("loom-refresh", refresh);
     };
   }, []);
   return ids;

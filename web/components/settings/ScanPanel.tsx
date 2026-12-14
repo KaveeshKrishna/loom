@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Loader2, Play, Pause, CheckCircle2, XCircle, Clock, Trash2, Square, ListX, Cpu, Zap } from "lucide-react";
+import { dialogs } from "@/components/ui/Dialog";
 
 interface ScanJob {
   id: string; type: string; status: string;
@@ -126,9 +127,13 @@ export function ScanPanel() {
   useEffect(() => { loadStats(); loadThumbStats(); }, []);
 
   const resetThumbnailCache = async () => {
-    if (!confirm(
-      "This deletes all thumbnails and previews and regenerates them in the background.\n\nYour original files are not touched.\n\nContinue?"
-    )) return;
+    const ok = await dialogs.confirm({
+      title: "Reset Thumbnail & Preview Cache?",
+      message: "This deletes all thumbnails and previews and regenerates them in the background. Your original files are not touched.",
+      confirmLabel: "Reset Cache",
+      danger: true,
+    });
+    if (!ok) return;
     setResettingThumbs(true);
     await fetch("/api/thumbnail-cache", { method: "DELETE" }); // also queues the rescan
     loadThumbStats();
@@ -137,7 +142,13 @@ export function ScanPanel() {
   };
 
   const clearVideoCache = async () => {
-    if (!confirm("Clear the converted-video cache? Videos are converted again the next time they're played. Your original files are not touched.")) return;
+    const ok = await dialogs.confirm({
+      title: "Clear Converted-Video Cache?",
+      message: "Videos are converted again the next time they're played. Your original files are not touched.",
+      confirmLabel: "Clear Cache",
+      danger: true,
+    });
+    if (!ok) return;
     setClearingCache(true);
     await fetch("/api/video-cache", { method: "DELETE" });
     loadStats();
@@ -232,7 +243,7 @@ export function ScanPanel() {
       )}
 
       {/* ── Thumbnail & Preview Cache ──────────────────────────────────── */}
-      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex items-center justify-between">
+      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <p className="text-sm font-medium">Thumbnail &amp; Preview Cache</p>
           <p className="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
@@ -244,12 +255,12 @@ export function ScanPanel() {
             Resets all thumbnail/preview data and queues a fresh rescan to regenerate everything.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 shrink-0">
           <button
             id="reset-thumbnail-cache"
             onClick={resetThumbnailCache}
             disabled={resettingThumbs}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--destructive)/0.1)] text-[hsl(var(--destructive))] rounded-lg hover:bg-[hsl(var(--destructive)/0.2)] transition-colors disabled:opacity-60"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--destructive)/0.1)] text-[hsl(var(--destructive))] rounded-lg hover:bg-[hsl(var(--destructive)/0.2)] transition-colors disabled:opacity-60 shrink-0"
           >
             {resettingThumbs ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />} Reset Cache
           </button>

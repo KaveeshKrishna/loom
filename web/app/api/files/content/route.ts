@@ -20,7 +20,7 @@ import { beginTemp, fsyncDir, tempName, type JournalHandle } from "@/lib/fs-jour
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest, forbidden, conflict, HttpError } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
-import { assertQuotaAvailable, withQuotaLock } from "@/lib/quota";
+import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "@/lib/quota";
 import { validateName, resolveMediaPath, baseName, parentOf, joinRel } from "@/lib/fs-guard";
 import { acquireMultiPathLock } from "@/lib/fs-locks";
 import { ensureDirectoryNodes, upsertFileNodeFromDisk, sourceVersionOf } from "@/lib/node-index";
@@ -64,11 +64,10 @@ export const POST = route(async (req) => {
   await scope.ensureHomeRootExists();
   const parentAbs = await resolveMediaPath(parent, true);
 
-  // O_EXCL: never overwrite; pick "name (1).ext" if taken.
   const ext = path.extname(name);
   const base = ext ? name.slice(0, -ext.length) : name;
   let finalName = name;
-  await withQuotaLock(user.id, async () => {
+  const node = await withQuotaLock(quotaLockKey(user), async () => {
     await assertQuotaAvailable(user, byteLen);
     for (let n = 1; ; n++) {
       try {
@@ -79,10 +78,11 @@ export const POST = route(async (req) => {
         finalName = `${base} (${n})${ext}`;
       }
     }
+    const createdRel = joinRel(parent, finalName);
+    await ensureDirectoryNodes(parent);
+    return upsertFileNodeFromDisk(createdRel);
   });
-  const rel = joinRel(parent, finalName);
-  await ensureDirectoryNodes(parent);
-  const node = await upsertFileNodeFromDisk(rel);
+  const rel = node.relativePath;
   await prisma.auditLog.create({ data: { userId: user.id, action: "CREATE_FILE", details: { path: rel } } });
   await publishTreeChange([parent], [node.id]);
   return NextResponse.json({ path: scope.toVirtual(rel) ?? finalName, name: finalName, id: node.id }, { status: 201 });
@@ -95,7 +95,8 @@ export const PUT = route(async (req) => {
   const body = await readJson<{ path?: string; content?: unknown; baseVersion?: string }>(req);
   const rel = scope.toRealNonRoot(body.path, "edit");
   if (typeof body.content !== "string") throw badRequest("content must be a string");
-  const byteLen = Buffer.byteLength(body.content);
+  const nextContent = body.content;
+  const byteLen = Buffer.byteLength(nextContent);
   if (byteLen > MAX_EDITABLE_BYTES) throw new HttpError(413, "Too large to save from the editor (limit 5 MB)");
   if (!scope.canWriteFileOrChild(rel)) throw forbidden();
   if (!isEditableName(baseName(rel))) throw badRequest("This file type can't be edited in the browser");
@@ -104,42 +105,51 @@ export const PUT = route(async (req) => {
   const release = await acquireMultiPathLock([abs]);
   const tmp = path.join(path.dirname(abs), tempName());
   let journal: JournalHandle | null = null;
+  let node: Awaited<ReturnType<typeof upsertFileNodeFromDisk>>;
   try {
-    const st = await fs.lstat(abs);
-    if (st.isSymbolicLink() || !st.isFile()) throw badRequest("Not a file");
-    if (body.baseVersion && body.baseVersion !== sourceVersionOf(st)) {
-      throw conflict("The file changed on disk since you opened it. Reload to see the latest version, or save a copy.", {
-        currentVersion: sourceVersionOf(st),
-      });
-    }
-    if (looksBinary((await fs.readFile(abs)).subarray(0, 8192))) throw badRequest("Not a text file");
+    node = await withQuotaLock(quotaLockKey(user), async () => {
+      const st = await fs.lstat(abs);
+      if (st.isSymbolicLink() || !st.isFile()) throw badRequest("Not a file");
+      if (body.baseVersion && body.baseVersion !== sourceVersionOf(st)) {
+        throw conflict("The file changed on disk since you opened it. Reload to see the latest version, or save a copy.", {
+          currentVersion: sourceVersionOf(st),
+        });
+      }
+      const fhCheck = await fs.open(abs, "r");
+      try {
+        const probeBuf = Buffer.alloc(Math.min(8192, st.size));
+        const { bytesRead } = await fhCheck.read(probeBuf, 0, probeBuf.length, 0);
+        if (looksBinary(probeBuf.subarray(0, bytesRead))) throw badRequest("Not a text file");
+      } finally {
+        await fhCheck.close();
+      }
 
-    // Previous copy stays in Trash, so both previous version and new contents reserve quota.
-    await withQuotaLock(user.id, () => assertQuotaAvailable(user, byteLen));
-    await saveVersionToTrash(user, rel, abs);
+      // Previous copy stays in Trash, so both previous version and new contents reserve quota.
+      await assertQuotaAvailable(user, byteLen);
+      await saveVersionToTrash(user, rel, abs);
 
-    // The new contents go to a hidden temp file first; if the power goes out
-    // mid-write, the original stays untouched and the temp file is removed on
-    // the next start (fs-journal.ts).
-    journal = await beginTemp(tmp);
-    const fh = await fs.open(tmp, "wx", st.mode & 0o777);
-    try {
-      await fh.writeFile(body.content, "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await fs.rename(tmp, abs);
-    await fsyncDir(path.dirname(abs));
+      // The new contents go to a hidden temp file first; if the power goes out
+      // mid-write, the original stays untouched and the temp file is removed on
+      // the next start (fs-journal.ts).
+      journal = await beginTemp(tmp);
+      const fh = await fs.open(tmp, "wx", st.mode & 0o777);
+      try {
+        await fh.writeFile(nextContent, "utf8");
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await fs.rename(tmp, abs);
+      await fsyncDir(path.dirname(abs));
+      return upsertFileNodeFromDisk(rel);
+    });
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => {});
     throw err;
   } finally {
-    await journal?.done();
+    await (journal as JournalHandle | null)?.done();
     release();
   }
-
-  const node = await upsertFileNodeFromDisk(rel);
   await prisma.auditLog.create({ data: { userId: user.id, action: "EDIT", details: { path: rel, size: Number(node.size ?? 0) } } });
   await publishTreeChange([parentOf(rel), ".LoomTrash"], [node.id]);
   return NextResponse.json({ success: true, version: node.sourceVersion, size: Number(node.size ?? 0) });

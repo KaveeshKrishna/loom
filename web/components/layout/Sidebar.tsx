@@ -248,7 +248,7 @@ export function Sidebar({ isOwner, userName, userEmail, onClose, isMobile, colla
                       collapsed={collapsed}
                       onClick={onClose}
                       active={active}
-                      dropTo={(paths, copy) => (copy ? copyItems(paths, pinPath) : moveItems(paths, pinPath))}
+                      dropTo={isOwner || caps.canWrite ? (paths, copy) => (copy ? copyItems(paths, pinPath) : moveItems(paths, pinPath)) : undefined}
                     />
                   </div>
                   {!collapsed && (

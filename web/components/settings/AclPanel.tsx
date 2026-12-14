@@ -84,7 +84,8 @@ export function AclPanel() {
 
     const failed = results.filter((r) => !r.ok);
     if (failed.length > 0) {
-      setFormError(`${failed.length} rule(s) failed to save.`);
+      const firstErr = await failed[0].json().catch(() => null);
+      setFormError(firstErr?.error ?? `${failed.length} rule(s) failed to save.`);
     } else {
       setSelectedUser(""); setEntries([emptyEntry()]); setOriginalEntries([]); setShowForm(false);
     }

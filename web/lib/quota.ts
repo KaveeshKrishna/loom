@@ -11,11 +11,11 @@
  * process) so parallel upload/copy/edit requests cannot race past the limit.
  */
 
-import { Prisma } from "@prisma/client";
+import { Prisma, type Role } from "@prisma/client";
 import { prisma } from "./prisma";
 import { likeEscape } from "./fs-guard";
 import { HttpError } from "./http-errors";
-import { normalizeAclPath } from "./acl";
+import { getAcl, normalizeAclPath } from "./acl";
 
 export interface QuotaUsage {
   quotaBytes: bigint | null;
@@ -24,31 +24,56 @@ export interface QuotaUsage {
   pendingUploadBytes: bigint;
   /** Committed bytes (live + trash) — what `/api/storage` displays. */
   committedBytes: bigint;
-  /** Total reserved footprint including in-progress uploads. */
+  /** Total reserved footprint including in-progress uploads and active copy jobs. */
   reservedBytes: bigint;
 }
 
-const g = globalThis as unknown as { __loomQuotaQueues?: Map<string, Promise<unknown>> };
+const g = globalThis as unknown as {
+  __loomQuotaQueues?: Map<string, Promise<unknown>>;
+  __loomCopyReservations?: Map<string, { lockKey: string; bytes: bigint }>;
+};
 const queues = (g.__loomQuotaQueues ??= new Map());
+const copyReservations = (g.__loomCopyReservations ??= new Map());
 
-/** Run `fn` exclusively per `userId` so quota checks and reservations are atomic. */
-export async function withQuotaLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = queues.get(userId) ?? Promise.resolve();
+/** Lock key shared by users sharing a workspace Home Root, else per-user. */
+export function quotaLockKey(user: { id: string; homeRootPath: string | null }): string {
+  const root = user.homeRootPath ? normalizeAclPath(user.homeRootPath) : null;
+  return root ? `root:${root}` : `user:${user.id}`;
+}
+
+export function reserveCopyQuota(lockKey: string, jobId: string, bytes: number | bigint) {
+  const b = typeof bytes === "bigint" ? bytes : BigInt(Math.max(0, Math.floor(bytes)));
+  copyReservations.set(jobId, { lockKey, bytes: b });
+}
+
+export function releaseCopyQuota(jobId: string) {
+  copyReservations.delete(jobId);
+}
+
+function pendingCopyBytesForKey(lockKey: string): bigint {
+  let sum = BigInt(0);
+  for (const entry of copyReservations.values()) {
+    if (entry.lockKey === lockKey) sum += entry.bytes;
+  }
+  return sum;
+}
+
+/** Run `fn` exclusively per `lockKey` so quota checks and reservations are atomic. */
+export async function withQuotaLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = queues.get(lockKey) ?? Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>((r) => (release = r));
-  queues.set(
-    userId,
-    prev.then(
-      () => next,
-      () => next
-    )
+  const tail = prev.then(
+    () => next,
+    () => next
   );
+  queues.set(lockKey, tail);
   await prev.catch(() => {});
   try {
     return await fn();
   } finally {
     release();
-    if (queues.get(userId) === next) queues.delete(userId);
+    if (queues.get(lockKey) === tail) queues.delete(lockKey);
   }
 }
 
@@ -73,20 +98,23 @@ export async function getUserQuotaUsage(
   }
 
   const root = user.homeRootPath ? normalizeAclPath(user.homeRootPath) : null;
-  const pendingRow = excludeSessionId
-    ? await prisma.$queryRaw<{ bytes: bigint }[]>`
-        SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
-        FROM "upload_sessions"
-        WHERE "userId" = ${user.id} AND "result" IS NULL AND "expiresAt" > now() AND id <> ${excludeSessionId}`
-    : await prisma.$queryRaw<{ bytes: bigint }[]>`
-        SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
-        FROM "upload_sessions"
-        WHERE "userId" = ${user.id} AND "result" IS NULL AND "expiresAt" > now()`;
-  const pendingUploadBytes = pendingRow[0]?.bytes ?? BigInt(0);
+  const lockKey = quotaLockKey(user);
+  const copyReserved = pendingCopyBytesForKey(lockKey);
 
   if (root) {
     const prefix = likeEscape(root) + "/%";
-    const [liveRow, trashRow] = await Promise.all([
+    const [pendingRow, liveRow, trashRow] = await Promise.all([
+      excludeSessionId
+        ? prisma.$queryRaw<{ bytes: bigint }[]>`
+            SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
+            FROM "upload_sessions"
+            WHERE "result" IS NULL AND "expiresAt" > now() AND id <> ${excludeSessionId}
+              AND ("destDir" = ${root} OR "destDir" LIKE ${prefix} ESCAPE '\\')`
+        : prisma.$queryRaw<{ bytes: bigint }[]>`
+            SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
+            FROM "upload_sessions"
+            WHERE "result" IS NULL AND "expiresAt" > now()
+              AND ("destDir" = ${root} OR "destDir" LIKE ${prefix} ESCAPE '\\')`,
       prisma.$queryRaw<{ bytes: bigint }[]>`
         SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
         FROM "file_nodes"
@@ -101,6 +129,7 @@ export async function getUserQuotaUsage(
          AND (fn.id = ti."fileNodeId" OR split_part(fn."relativePath", '/', 2) = ti."trashPath")
         WHERE ti."originalPath" LIKE ${prefix} ESCAPE '\\'`,
     ]);
+    const pendingUploadBytes = (pendingRow[0]?.bytes ?? BigInt(0)) + copyReserved;
     const liveBytes = liveRow[0]?.bytes ?? BigInt(0);
     const trashBytes = trashRow[0]?.bytes ?? BigInt(0);
     const committedBytes = liveBytes + trashBytes;
@@ -114,23 +143,49 @@ export async function getUserQuotaUsage(
     };
   }
 
-  // Unscoped Family member with an optional quota: track their own Trash + active uploads.
-  const trashRow = await prisma.$queryRaw<{ bytes: bigint }[]>`
-    SELECT COALESCE(SUM(fn."size"), 0)::bigint AS bytes
-    FROM "trash_items" ti
-    JOIN "file_nodes" fn
-      ON fn."inTrash" = true
-     AND fn."type" = 'FILE'
-     AND (fn.id = ti."fileNodeId" OR split_part(fn."relativePath", '/', 2) = ti."trashPath")
-    WHERE ti."deletedByUserId" = ${user.id}`;
-  const trashBytes = trashRow[0]?.bytes ?? BigInt(0);
+  // Unscoped Family member with an optional quota: sum accessible folder footprints + their accessible Trash + pending uploads/copies.
+  const [acl, pendingRow, folderRows, trashRows] = await Promise.all([
+    getAcl({ id: user.id, role: user.role as Role, homeRootPath: user.homeRootPath }),
+    excludeSessionId
+      ? prisma.$queryRaw<{ bytes: bigint }[]>`
+          SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
+          FROM "upload_sessions"
+          WHERE "userId" = ${user.id} AND "result" IS NULL AND "expiresAt" > now() AND id <> ${excludeSessionId}`
+      : prisma.$queryRaw<{ bytes: bigint }[]>`
+          SELECT COALESCE(SUM("size"), 0)::bigint AS bytes
+          FROM "upload_sessions"
+          WHERE "userId" = ${user.id} AND "result" IS NULL AND "expiresAt" > now()`,
+    prisma.$queryRaw<{ parentPath: string; bytes: bigint }[]>`
+      SELECT "parentPath", COALESCE(SUM("size"), 0)::bigint AS bytes
+      FROM "file_nodes"
+      WHERE "inTrash" = false AND "type" = 'FILE'
+      GROUP BY "parentPath"`,
+    prisma.$queryRaw<{ originalPath: string; bytes: bigint }[]>`
+      SELECT ti."originalPath", COALESCE(SUM(fn."size"), 0)::bigint AS bytes
+      FROM "trash_items" ti
+      JOIN "file_nodes" fn
+        ON fn."inTrash" = true
+       AND fn."type" = 'FILE'
+       AND (fn.id = ti."fileNodeId" OR split_part(fn."relativePath", '/', 2) = ti."trashPath")
+      GROUP BY ti.id, ti."originalPath"`,
+  ]);
+  let liveBytes = BigInt(0);
+  for (const r of folderRows) {
+    if (acl.canAccess(r.parentPath)) liveBytes += r.bytes;
+  }
+  let trashBytes = BigInt(0);
+  for (const t of trashRows) {
+    if (acl.canAccessTree(t.originalPath)) trashBytes += t.bytes;
+  }
+  const pendingUploadBytes = (pendingRow[0]?.bytes ?? BigInt(0)) + copyReserved;
+  const committedBytes = liveBytes + trashBytes;
   return {
     quotaBytes: user.storageQuotaBytes,
-    liveBytes: BigInt(0),
+    liveBytes,
     trashBytes,
     pendingUploadBytes,
-    committedBytes: trashBytes,
-    reservedBytes: trashBytes + pendingUploadBytes,
+    committedBytes,
+    reservedBytes: committedBytes + pendingUploadBytes,
   };
 }
 

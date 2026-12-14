@@ -23,9 +23,12 @@ export function StorageMeter({ isOwner }: { isOwner: boolean }) {
         .then((d) => alive && d?.media && setMedia(d.media))
         .catch(() => {});
     load();
+    const onRefresh = () => load();
+    window.addEventListener("loom-refresh", onRefresh);
     const t = setInterval(() => document.visibilityState === "visible" && load(), 5 * 60_000);
     return () => {
       alive = false;
+      window.removeEventListener("loom-refresh", onRefresh);
       clearInterval(t);
     };
   }, []);

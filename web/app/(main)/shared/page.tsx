@@ -72,6 +72,7 @@ export default function SharedPage() {
         <LinksTable
           links={links}
           showCreator={viewAll}
+          emptyHint={canShare && enabled ? undefined : ""}
           onToggleActive={toggleRevoke}
           onDelete={async (id) => {
             if (!(await dialogs.confirm({ title: "Delete this link?", message: "Anyone using it will lose access.", confirmLabel: "Delete", danger: true }))) return;

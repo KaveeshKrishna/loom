@@ -269,7 +269,7 @@ function PromptBody({ p, close }: { p: Extract<Pending, { kind: "prompt" }>; clo
 export function validateFileName(name: string): string | null {
   if (!name.trim()) return "Name can't be empty";
   if (name === "." || name === "..") return "That name isn't allowed";
-  if (name.includes("/")) return "Names can't contain /";
+  if (name.includes("/") || name.includes("\\")) return "Names can't contain / or \\";
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f]/.test(name)) return "Name contains invalid characters";
   if (new TextEncoder().encode(name).length > 255) return "Name is too long";

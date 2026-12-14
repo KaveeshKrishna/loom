@@ -263,9 +263,10 @@ interface Probe {
 }
 
 async function probe(absolutePath: string): Promise<Probe | null> {
+  // `-protocol_whitelist file` blocks network/concat/subfile SSRF; `enable_drefs` defaults false.
   const r = await run(
     "ffprobe",
-    ["-protocol_whitelist", "file,pipe", "-v", "error", "-show_entries", "format=duration:format_tags=creation_time:stream=codec_type,codec_name,pix_fmt,width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json", absolutePath],
+    ["-protocol_whitelist", "file", "-v", "error", "-show_entries", "format=duration:format_tags=creation_time:stream=codec_type,codec_name,pix_fmt,width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json", absolutePath],
     30_000
   );
   try {
@@ -364,7 +365,7 @@ export async function processVideo(
   const attempt = (ss: number) =>
     run(
       "ffmpeg",
-      ["-nostdin", "-protocol_whitelist", "file,pipe", "-hide_banner", "-loglevel", "error", "-y", "-threads", String(mediaFfmpegThreads), "-ss", ss.toFixed(2), "-i", absolutePath, "-frames:v", "1",
+      ["-nostdin", "-protocol_whitelist", "file", "-hide_banner", "-loglevel", "error", "-y", "-threads", String(mediaFfmpegThreads), "-ss", ss.toFixed(2), "-i", absolutePath, "-frames:v", "1",
         "-vf", "scale=w=480:h=480:force_original_aspect_ratio=decrease", "-c:v", "libwebp", "-quality", "75", tmp],
       60_000
     );

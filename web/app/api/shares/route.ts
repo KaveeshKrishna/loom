@@ -16,7 +16,16 @@ function listQuery(where: object) {
   return prisma.shareLink.findMany({
     where,
     include: {
-      fileNode: { select: { id: true, name: true, relativePath: true, type: true, inTrash: true } },
+      fileNode: {
+        select: {
+          id: true,
+          name: true,
+          relativePath: true,
+          type: true,
+          inTrash: true,
+          trashItem: { select: { originalPath: true } },
+        },
+      },
       createdBy: { select: { id: true, name: true } },
     },
     orderBy: { createdAt: "desc" },
@@ -24,14 +33,19 @@ function listQuery(where: object) {
   });
 }
 
+function effectiveLinkPath(l: LinkRow): string {
+  return l.fileNode.inTrash ? (l.fileNode.trashItem?.originalPath ?? l.fileNode.relativePath) : l.fileNode.relativePath;
+}
+
 function serializeLink(l: LinkRow, scope: UserScope) {
   const token = decryptToken(l.tokenEnc);
   const now = new Date();
-  const rel = scope.isOwner ? l.fileNode.relativePath : (scope.toVirtualChild(l.fileNode.relativePath) ?? baseName(l.fileNode.relativePath));
+  const effPath = effectiveLinkPath(l);
+  const rel = scope.isOwner ? effPath : (scope.toVirtualChild(effPath) ?? baseName(effPath));
   return {
     id: l.id,
     url: token ? shareUrl(token) : null,
-    fileNode: { ...l.fileNode, relativePath: rel },
+    fileNode: { id: l.fileNode.id, name: l.fileNode.name, relativePath: rel, type: l.fileNode.type, inTrash: l.fileNode.inTrash },
     createdBy: l.createdBy,
     hasPassword: !!l.passwordHash,
     allowDownload: l.allowDownload,
@@ -61,7 +75,10 @@ export const GET = route(async (req) => {
   const links = await listQuery(where);
   const visible = scope.isOwner
     ? links
-    : links.filter((l) => scope.toVirtualChild(l.fileNode.relativePath) !== null && scope.canReadTree(l.fileNode.relativePath));
+    : links.filter((l) => {
+        const eff = effectiveLinkPath(l);
+        return scope.toVirtualChild(eff) !== null && scope.canReadTree(eff);
+      });
   return NextResponse.json(
     {
       enabled: await isSharingEnabled(),

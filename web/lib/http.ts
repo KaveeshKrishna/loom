@@ -40,7 +40,7 @@ export interface SessionUser {
   deviceId?: string;
 }
 
-const SESSION_USER_SELECT = {
+export const SESSION_USER_SELECT = {
   id: true,
   email: true,
   name: true,

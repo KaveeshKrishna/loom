@@ -13,7 +13,7 @@
  *     to outside the root).
  */
 
-import { realpath, access } from "fs/promises";
+import { realpath, access, lstat } from "fs/promises";
 import { constants } from "fs";
 import path from "path";
 
@@ -94,6 +94,23 @@ export async function resolveAndValidate(
   const candidate = path.resolve(allowedRoot, normalized);
   if (!candidate.startsWith(allowedRoot + path.sep) && candidate !== allowedRoot) {
     throw new PathSecurityError(`Candidate path escapes root: ${relativePath}`);
+  }
+
+  // Walk every relative segment with lstat so neither internal symlinks
+  // (/media/A/link -> /media/Secret), external symlinks, nor dangling symlinks
+  // can ever be traversed, read, overwritten, or removed.
+  const segments = normalized.split("/").filter(Boolean);
+  let walkCur = allowedRootReal;
+  for (const seg of segments) {
+    walkCur = path.join(walkCur, seg);
+    const st = await lstat(walkCur).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      throw new PathSecurityError(`Symbolic link blocked inside storage: ${relativePath}`);
+    }
   }
 
   // Resolve symlinks: if candidate doesn't exist yet, resolve the deepest

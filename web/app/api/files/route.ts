@@ -37,7 +37,7 @@ export const GET = route(async (req) => {
       path: scope.toVirtual(realPath) ?? "",
       children: await serializeListed(visible, scope),
       canWrite: scope.canWriteDir(realPath),
-      canDelete: scope.canDelete && scope.canBrowse(realPath),
+      canDelete: scope.canDelete && scope.canDeleteTree(realPath),
       canShare: scope.canShare,
     },
     { headers: { "Cache-Control": "no-store" } }

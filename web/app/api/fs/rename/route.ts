@@ -24,9 +24,11 @@ export const POST = route(async (req) => {
   if (result.targetRel !== undefined) result.targetRel = scope.rewriteOpPath(result.targetRel);
   const status =
     result.status === "error"
-      ? /Access denied|disabled|required|workspace root/i.test(result.error ?? "")
-        ? 403
-        : 400
+      ? /Home Root/i.test(result.error ?? "")
+        ? 409
+        : /Access denied|disabled|required|workspace root/i.test(result.error ?? "")
+          ? 403
+          : 400
       : result.status === "conflict"
         ? 409
         : 200;

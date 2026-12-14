@@ -32,6 +32,10 @@ export interface LNode {
   /** Thumbnail/preview is being generated in the background */
   processing?: boolean;
   permissions?: NodePermissions;
+  /** Optional display attribution (e.g. which user starred an item) kept separate from `name`. */
+  attribution?: string;
+  /** Unique list key when the same `fileNode.id` can appear more than once across users. */
+  rowKey?: string;
 }
 
 export function thumbUrl(n: LNode): string | null {

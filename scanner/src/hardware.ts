@@ -88,7 +88,7 @@ function envPositiveInt(name: string, min: number, max: number): number | null {
 export function computeConfig(selected: ProfilePreset = "auto"): HardwareConfig {
   const cpuCount = detectCpuCount();
   const ramMb = detectRamMb();
-  const detectedTier: HardwareTier = cpuCount <= 2 || ramMb <= 3072 ? "low" : cpuCount <= 6 && ramMb <= 10240 ? "medium" : "high";
+  const detectedTier: HardwareTier = cpuCount <= 2 || ramMb <= 3072 ? "low" : cpuCount <= 6 || ramMb <= 10240 ? "medium" : "high";
   const effectiveProfile: EffectiveProfile =
     selected !== "auto" ? selected : detectedTier === "low" ? "eco" : detectedTier === "medium" ? "balanced" : "fast";
 

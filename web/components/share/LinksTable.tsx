@@ -13,17 +13,19 @@ export function LinksTable({
   onDelete,
   onToggleActive,
   showCreator,
+  emptyHint = "Use “Share link…” on any file or folder.",
 }: {
   links: ShareLinkRow[];
   onDelete: (id: string) => void;
   onToggleActive?: (id: string, currentlyRevoked: boolean) => void;
   showCreator?: boolean;
+  emptyHint?: string;
 }) {
   if (links.length === 0) {
     return (
       <div className="flex flex-col items-center py-16 text-[hsl(var(--muted-foreground))]">
         <Link2 size={36} strokeWidth={1.3} className="mb-2 opacity-50" />
-        <p className="text-sm">No share links yet. Use “Share link…” on any file or folder.</p>
+        <p className="text-sm text-center">{emptyHint ? `No share links yet. ${emptyHint}` : "No share links yet."}</p>
       </div>
     );
   }

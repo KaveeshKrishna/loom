@@ -61,6 +61,10 @@ web/next-env.d.ts
 # Backups / stray edit files
 *.bak
 
+# Python bytecode (avoids committing compiled host paths)
+__pycache__/
+*.py[cod]
+
 # Local runtime data created by the installer / a local deployment
 /data/
 /backups/

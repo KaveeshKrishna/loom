@@ -84,7 +84,7 @@ export function detectRamMb(): number {
 
 export function classifyHardware(cpuCount: number, ramMb: number): HardwareTier {
   if (cpuCount <= 2 || ramMb <= 3072) return "low";
-  if (cpuCount <= 6 && ramMb <= 10240) return "medium";
+  if (cpuCount <= 6 || ramMb <= 10240) return "medium";
   return "high";
 }
 

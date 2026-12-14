@@ -3,7 +3,7 @@
  * walks the media folder, so it doesn't keep the drive awake: it only touches
  * Loom's own .LoomTrash / .tmp-upload folders and the cache.
  */
-import { readdir, rm, stat, unlink } from "fs/promises";
+import { lstat, readdir, rm, stat, unlink } from "fs/promises";
 import { join } from "path";
 import {
   prisma,
@@ -63,8 +63,8 @@ export async function sweepOrphanTrash(): Promise<number> {
   let removed = 0;
   for (const name of names) {
     if (known.has(name)) continue;
-    const st = await stat(join(TRASH_DIR, name)).catch(() => null);
-    if (!st || Date.now() - st.ctimeMs < DAY) continue;
+    const st = await lstat(join(TRASH_DIR, name)).catch(() => null);
+    if (!st || st.isSymbolicLink() || Date.now() - st.ctimeMs < DAY) continue;
     await rm(join(TRASH_DIR, name), { recursive: true, force: true }).catch(() => {});
     await prisma.fileNode.deleteMany({ where: { OR: [{ relativePath: `.LoomTrash/${name}` }, { relativePath: { startsWith: `.LoomTrash/${name}/` } }] } });
     removed++;
@@ -83,6 +83,9 @@ export async function purgeUploads(): Promise<number> {
     removed++;
   }
   const live = new Set((await prisma.uploadSession.findMany({ select: { id: true } })).map((s) => s.id));
+  await prisma.uploadBatchArtifact
+    .deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 7 * DAY) } } })
+    .catch(() => {});
   for (const f of await readdir(UPLOAD_TEMP_DIR).catch(() => [] as string[])) {
     if (live.has(f.replace(/\.partial$/, "")) || f === "journal") continue; // journal: web/lib/fs-journal.ts
     const st = await stat(join(UPLOAD_TEMP_DIR, f)).catch(() => null);

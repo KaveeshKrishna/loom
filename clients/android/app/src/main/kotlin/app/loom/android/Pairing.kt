@@ -1,14 +1,17 @@
 package app.loom.android
 
+import app.loom.engine.UserInfo
 import app.loom.engine.await
 import app.loom.engine.sha256Hex
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -76,8 +79,26 @@ object Pairing {
     data class Started(val pairId: String, val secret: String, val checkCode: String, val approveUrl: String, val token: String)
 
     sealed interface Result {
-        data class Approved(val token: String, val userName: String?, val userEmail: String?) : Result
+        data class Approved(val token: String, val userName: String?, val userEmail: String?, val user: UserInfo? = null) : Result
         data class Failed(val message: String) : Result
+    }
+
+    private fun JsonObject?.userInfo(): UserInfo? {
+        val u = this?.get("user") as? JsonObject ?: return null
+        val id = u["id"]?.jsonPrimitive?.contentOrNull ?: ""
+        val email = u["email"]?.jsonPrimitive?.contentOrNull ?: return null
+        return UserInfo(
+            id = id,
+            name = u["name"]?.jsonPrimitive?.contentOrNull ?: "",
+            email = email,
+            role = u["role"]?.jsonPrimitive?.contentOrNull ?: "FAMILY",
+            scoped = u["scoped"]?.jsonPrimitive?.booleanOrNull ?: false,
+            canWrite = u["canWrite"]?.jsonPrimitive?.booleanOrNull ?: true,
+            canDelete = u["canDelete"]?.jsonPrimitive?.booleanOrNull ?: true,
+            canShare = u["canShare"]?.jsonPrimitive?.booleanOrNull ?: true,
+            storageQuotaBytes = u["storageQuotaBytes"]?.jsonPrimitive?.contentOrNull,
+            scopeVersion = u["scopeVersion"]?.jsonPrimitive?.longOrNull ?: 1L,
+        )
     }
 
     private suspend fun post(url: String, body: JsonObject): Pair<Int, JsonObject?> =
@@ -118,7 +139,7 @@ object Pairing {
                 continue
             }
             when {
-                code == 200 && o.s("status") == "approved" -> return Result.Approved(p.token, o.s("user", "name"), o.s("user", "email"))
+                code == 200 && o.s("status") == "approved" -> return Result.Approved(p.token, o.s("user", "name"), o.s("user", "email"), o.userInfo())
                 code == 403 -> return Result.Failed("The request was declined in Loom.")
                 code == 404 || code == 410 -> return Result.Failed("The request expired. Try again.")
             }
@@ -136,7 +157,7 @@ object Pairing {
                 put("appVersion", BuildConfig.VERSION_NAME)
                 put("tokenHash", hash)
             })
-            if (code in 200..299) Result.Approved(token, o.s("user", "name"), o.s("user", "email"))
+            if (code in 200..299) Result.Approved(token, o.s("user", "name"), o.s("user", "email"), o.userInfo())
             else Result.Failed(o.s("error") ?: "That code didn't work.")
         } catch (e: IOException) {
             Result.Failed("Can't reach Loom. Check that this phone is online.")
@@ -156,7 +177,7 @@ object Pairing {
                 put("tokenHash", hash)
             })
             if (code in 200..299 && o?.s("status") == "approved") {
-                Result.Approved(token, o.s("user", "name"), o.s("user", "email"))
+                Result.Approved(token, o.s("user", "name"), o.s("user", "email"), o.userInfo())
             } else {
                 Result.Failed(o.s("error") ?: "Invalid email or password.")
             }

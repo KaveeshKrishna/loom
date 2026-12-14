@@ -54,7 +54,15 @@ export function useInfiniteNodes<T>(fetchUrl: string, nodesKey = "nodes", pageSi
       }
       try {
         const { items, next } = await fetchPage(null, c.signal);
-        setNodes((prev) => (silent && prev.length > items.length ? [...items, ...prev.slice(items.length)] : items));
+        setNodes((prev) => {
+          if (!silent || prev.length <= items.length) return items;
+          const itemKey = (n: T) => {
+            const o = n as { rowKey?: string; id?: string };
+            return o.rowKey ?? o.id;
+          };
+          const seen = new Set(items.map(itemKey).filter(Boolean));
+          return [...items, ...prev.filter((p) => !seen.has(itemKey(p)))];
+        });
         setCursor(next);
         setError(null);
       } catch (err) {

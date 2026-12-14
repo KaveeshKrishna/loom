@@ -22,7 +22,7 @@ import { MEDIA_ROOT, TRASH_DIR, resolveAndValidate, PathSecurityError } from "./
 import { acquireMultiPathLock } from "./fs-locks";
 import { AclEvaluator, normalizeAclPath, rewriteAclPaths } from "./acl";
 import { assertNoActiveHomeRootUnder, rewriteHomeRootPaths } from "./scope";
-import { assertQuotaAvailable, withQuotaLock } from "./quota";
+import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
   validateName,
@@ -265,6 +265,9 @@ async function resolveTarget(
   let name = wantedName;
   let abs = path.join(destDirAbs, name);
   const existing = await lstatOrNull(abs);
+  if (existing?.isSymbolicLink()) {
+    throw badRequest("Symbolic links are not supported");
+  }
   if (existing && !(srcAbs && (await sameFile(srcAbs, abs)))) {
     switch (onConflict) {
       case "skip":
@@ -369,6 +372,7 @@ export async function moveItem(
     const release = await acquireMultiPathLock([srcAbs, path.join(destDirAbs, newName)]);
     try {
       const srcStat = await fs.lstat(srcAbs);
+      if (srcStat.isSymbolicLink()) throw badRequest("Symbolic links cannot be moved");
       const isDir = srcStat.isDirectory();
       const node = await findOrIndexNode(srcRel);
 
@@ -512,7 +516,7 @@ export async function copyItem(
 
       if (user.role !== "OWNER" && user.storageQuotaBytes != null) {
         const needed = isDir ? await measureTreeBytes(srcAbs) : srcStat.size;
-        await withQuotaLock(user.id, () => assertQuotaAvailable(user, needed));
+        await withQuotaLock(quotaLockKey(user), () => assertQuotaAvailable(user, needed));
       }
 
       await copyIntoPlace(srcAbs, destDirAbs, t.name, isDir, opts.onProgress);
@@ -548,6 +552,8 @@ export async function copyItem(
 
 /** Move an item into .LoomTrash. Caller must hold the lock for `abs`. */
 async function trashLocked(user: SessionUser, rel: string, abs: string, kind = "DELETE") {
+  const st = await fs.lstat(abs);
+  if (st.isSymbolicLink()) throw badRequest("Symbolic links cannot be moved to Trash");
   if (kind !== "VERSION") {
     await assertNoActiveHomeRootUnder(rel);
   }
@@ -701,6 +707,25 @@ export async function restoreItem(
       throw notFound("The item is missing from the trash folder on disk");
     });
 
+    // Enforce quota on restore: items already counted inside the caller's quota
+    // scope require zero net addition (still rejecting if already over quota);
+    // items excluded from their own Trash footprint (e.g. another user's delete
+    // for an unscoped Family quota) add their size.
+    const isDir = item.fileNode.type === "DIRECTORY";
+    if (user.role !== "OWNER" && user.storageQuotaBytes != null) {
+      let restoreBytes = item.fileNode.size ?? BigInt(0);
+      if (isDir) {
+        const prefix = `${TRASH_PREFIX}/${item.trashPath}/`;
+        const agg = await prisma.fileNode.aggregate({
+          _sum: { size: true },
+          where: { inTrash: true, type: "FILE", relativePath: { startsWith: prefix } },
+        });
+        restoreBytes = agg._sum.size ?? BigInt(0);
+      }
+      const alreadyCounted = Boolean(acl.homeRootPath) || acl.canAccessTree(item.originalPath);
+      await withQuotaLock(quotaLockKey(user), () => assertQuotaAvailable(user, alreadyCounted ? 0 : restoreBytes));
+    }
+
     // Recreate the parent folder if it was deleted or moved away meanwhile.
     const destDirAbs = await resolveMediaPath(destDirRel);
     await fs.mkdir(destDirAbs, { recursive: true });
@@ -708,7 +733,6 @@ export async function restoreItem(
 
     const release = await acquireMultiPathLock([trashAbs, path.join(destDirAbs, name)]);
     try {
-      const isDir = item.fileNode.type === "DIRECTORY";
       const t = await resolveTarget(user, acl, null, destDirRel, destDirAbs, name, isDir, opts.onConflict);
       if (!t) return { id, path: item.originalPath, status: "skipped", skipped: true };
       if (!isTarget(t)) return { ...t, id, error: "Something already exists at the original location" };

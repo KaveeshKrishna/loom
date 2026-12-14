@@ -15,7 +15,18 @@ export const GET = route(async () => {
   return NextResponse.json(
     {
       device: deviceJson(device, device.id),
-      user: { id: user.id, name: user.name, email: user.email, role: user.role },
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        scoped: user.role !== "OWNER" && Boolean(user.homeRootPath),
+        canWrite: user.role === "OWNER" || user.canWrite,
+        canDelete: user.role === "OWNER" || user.canDelete,
+        canShare: user.role === "OWNER" || user.canShare,
+        storageQuotaBytes: user.storageQuotaBytes?.toString() ?? null,
+        scopeVersion: user.scopeVersion,
+      },
     },
     { headers: { "Cache-Control": "no-store" } }
   );

@@ -39,6 +39,7 @@ import { toast } from "@/components/ui/Toaster";
 import { hasNative, nativeUploadDropped, nativeUploadFiles } from "@/lib/client/native";
 import { confirmUpload } from "@/components/files/UploadConfirm";
 import { collectDroppedTree, takeDropped } from "@/lib/client/drop";
+import { useUserCaps } from "./TopBarContext";
 
 export type UploadStatus = "pending" | "uploading" | "paused" | "finalizing" | "done" | "error" | "cancelled";
 
@@ -108,7 +109,7 @@ const StateContext = createContext<UploadState | null>(null);
 
 const MAX_PARALLEL = 3;
 const MAX_RETRIES = 8;
-const RESUME_KEY = "loom-upload-resume";
+const RESUME_PREFIX = "loom-upload-resume";
 
 function sessionKey(destDir: string, relativePath: string, size: number) {
   return `${destDir}\n${relativePath}\n${size}`;
@@ -118,20 +119,20 @@ function resumeKey(e: { destDir: string; relativePath: string; file: File }) {
   return `${e.destDir}|${e.relativePath}|${e.file.size}|${e.file.lastModified}`;
 }
 
-function loadResumeMap(): Record<string, string> {
+function loadResumeMap(storageKey: string): Record<string, string> {
   try {
-    return JSON.parse(localStorage.getItem(RESUME_KEY) ?? "{}");
+    return JSON.parse(localStorage.getItem(storageKey) ?? "{}");
   } catch {
     return {};
   }
 }
 
-function saveResume(key: string, sessionId: string | null) {
+function saveResume(storageKey: string, key: string, sessionId: string | null) {
   try {
-    const map = loadResumeMap();
+    const map = loadResumeMap(storageKey);
     if (sessionId) map[key] = sessionId;
     else delete map[key];
-    localStorage.setItem(RESUME_KEY, JSON.stringify(map));
+    localStorage.setItem(storageKey, JSON.stringify(map));
   } catch {
     /* storage unavailable */
   }
@@ -212,6 +213,20 @@ function isRetryable(err: unknown): boolean {
 }
 
 export function UploadProvider({ children }: { children: ReactNode }) {
+  const { scopeVersion } = useUserCaps();
+  const resumeStorageKey = `${RESUME_PREFIX}-v${scopeVersion}`;
+  useEffect(() => {
+    try {
+      const stale: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(RESUME_PREFIX) && key !== resumeStorageKey) stale.push(key);
+      }
+      stale.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      /* ignore */
+    }
+  }, [resumeStorageKey]);
   const [uploads, setUploads] = useState<UploadEntry[]>([]);
   const [isVisible, setVisible] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedUpload[]>([]);
@@ -223,6 +238,8 @@ export function UploadProvider({ children }: { children: ReactNode }) {
   const controllers = useRef(new Map<string, AbortController>());
   /** Uploads being paused: their abort means "paused", not "cancelled". */
   const pausing = useRef(new Set<string>());
+  /** Uploads resumed while a pause abort was still unwinding. */
+  const resumePending = useRef(new Set<string>());
   const active = useRef(0);
   const changedDirs = useRef(new Set<string>());
   const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -260,14 +277,14 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       try {
         // Resume an earlier session for this exact file, if the server still has it.
         let session: { id: string; chunkSize: number; received: number } | null = null;
-        const previous = loadResumeMap()[key] ?? serverSessions.current.get(sessionKey(entry.destDir, entry.relativePath, file.size));
+        const previous = loadResumeMap(resumeStorageKey)[key] ?? serverSessions.current.get(sessionKey(entry.destDir, entry.relativePath, file.size));
         if (previous) {
           try {
             const s = await jsonRequest(`/api/upload/sessions/${previous}`, { method: "GET" }, ctrl.signal);
             session = { id: String(s.id), chunkSize: Number(s.chunkSize), received: Number(s.received) };
             if (session.received > 0) update(id, { resumed: true });
           } catch {
-            saveResume(key, null);
+            saveResume(resumeStorageKey, key, null);
           }
         }
         if (!session) {
@@ -288,7 +305,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
             ctrl.signal
           );
           session = { id: String(s.id), chunkSize: Number(s.chunkSize), received: 0 };
-          saveResume(key, session.id);
+          saveResume(resumeStorageKey, key, session.id);
         }
         const sid = session.id;
         activeSid = sid;
@@ -371,7 +388,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        saveResume(key, null);
+        saveResume(resumeStorageKey, key, null);
         update(id, {
           status: "done",
           progress: 100,
@@ -387,7 +404,13 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         if ((err as Error).name === "AbortError") {
           paused = pausing.current.has(id);
-          update(id, { status: paused ? "paused" : "cancelled", error: undefined, speed: 0 });
+          if (paused && resumePending.current.delete(id)) {
+            paused = false;
+            update(id, { status: "pending", error: undefined, speed: 0 });
+            queue.current.push(id);
+          } else {
+            update(id, { status: paused ? "paused" : "cancelled", error: undefined, speed: 0 });
+          }
         } else {
           update(id, { status: "error", error: (err as Error).message || "Upload failed" });
         }
@@ -398,7 +421,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         if (activeSid && !paused) activeSessions.current.delete(activeSid);
       }
     },
-    [update, announce]
+    [update, announce, resumeStorageKey]
   );
 
   const pump = useCallback(() => {
@@ -441,11 +464,11 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     const list = unfinished;
     setUnfinished([]);
     await Promise.all(list.map((u) => fetch(`/api/upload/sessions/${u.id}`, { method: "DELETE", credentials: "same-origin" }).catch(() => {})));
-    const map = loadResumeMap();
+    const map = loadResumeMap(resumeStorageKey);
     const gone = new Set(list.map((u) => u.id));
-    for (const [k, v] of Object.entries(map)) if (gone.has(v)) saveResume(k, null);
+    for (const [k, v] of Object.entries(map)) if (gone.has(v)) saveResume(resumeStorageKey, k, null);
     serverSessions.current = new Map([...serverSessions.current].filter(([, id]) => !gone.has(id)));
-  }, [unfinished]);
+  }, [unfinished, resumeStorageKey]);
 
   const enqueueFiles = useCallback(
     (files: { file: File; relativePath: string }[], destDir: string, emptyDirs: string[] = []) => {
@@ -557,18 +580,19 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     queue.current = queue.current.filter((q) => q !== id);
     if (e.status === "pending" || e.status === "paused") update(id, { status: "cancelled", speed: 0 });
     // Tell the server to discard the partial data.
-    const sid = loadResumeMap()[resumeKey(e)];
+    const sid = loadResumeMap(resumeStorageKey)[resumeKey(e)];
     if (sid) {
       activeSessions.current.delete(sid);
-      saveResume(resumeKey(e), null);
+      saveResume(resumeStorageKey, resumeKey(e), null);
       fetch(`/api/upload/sessions/${sid}`, { method: "DELETE" }).catch(() => {});
     }
-  }, [update]);
+  }, [update, resumeStorageKey]);
 
   const pauseUpload = useCallback(
     (id: string) => {
       const e = entries.current.get(id);
       if (!e) return;
+      resumePending.current.delete(id);
       if (e.status === "pending") {
         queue.current = queue.current.filter((q) => q !== id);
         update(id, { status: "paused" });
@@ -583,7 +607,12 @@ export function UploadProvider({ children }: { children: ReactNode }) {
   const resumeUpload = useCallback(
     (id: string) => {
       const e = entries.current.get(id);
-      if (!e || e.status !== "paused") return;
+      if (!e) return;
+      if (e.status === "uploading" && pausing.current.has(id)) {
+        resumePending.current.add(id);
+        return;
+      }
+      if (e.status !== "paused") return;
       update(id, { status: "pending", error: undefined });
       queue.current.push(id);
       pump();
@@ -616,12 +645,13 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     if (activeBatches.length === 0) return { deletedFiles: 0, deletedDirs: 0 };
     const activeBatchSet = new Set(activeBatches);
     const sessionIds: string[] = [];
-    const resume = loadResumeMap();
+    const resume = loadResumeMap(resumeStorageKey);
 
     for (const e of list) {
       if (!activeBatchSet.has(e.batchId)) continue;
       if (e.status === "pending" || e.status === "uploading" || e.status === "paused") {
         pausing.current.delete(e.id);
+        resumePending.current.delete(e.id);
         controllers.current.get(e.id)?.abort();
         queue.current = queue.current.filter((q) => q !== e.id);
       }
@@ -630,7 +660,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       if (sid) {
         sessionIds.push(sid);
         activeSessions.current.delete(sid);
-        saveResume(k, null);
+        saveResume(resumeStorageKey, k, null);
       }
     }
 
@@ -660,7 +690,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     emitDirChange(["*"]);
     window.dispatchEvent(new Event("loom-refresh"));
     return { deletedFiles, deletedDirs };
-  }, [pauseAll]);
+  }, [pauseAll, resumeStorageKey]);
 
   const uploadDropped = useCallback(
     (dt: DataTransfer, destDir: string) => {

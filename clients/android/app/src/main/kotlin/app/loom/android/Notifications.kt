@@ -150,12 +150,12 @@ object Format {
     fun items(n: Int) = if (n == 1) "1 item" else "$n items"
 
     fun bytes(n: Long): String {
-        if (n < 1000) return "$n B"
+        if (n < 1024) return "$n B"
         val units = listOf("KB", "MB", "GB", "TB")
-        var v = n / 1000.0
+        var v = n / 1024.0
         var i = 0
-        while (v >= 1000 && i < units.size - 1) {
-            v /= 1000
+        while (v >= 1024 && i < units.size - 1) {
+            v /= 1024
             i++
         }
         return if (v >= 100) "%.0f %s".format(v, units[i]) else "%.1f %s".format(v, units[i])

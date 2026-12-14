@@ -142,6 +142,18 @@ export function TopBarProvider({
     setSortDir(sort.dir);
     setDetailsOpenState(read(k("details"), false));
     setPins(read<Pin[]>(pinsKey, [], Array.isArray));
+    // Clean up orphaned pin keys from earlier scopeVersions for this user.
+    try {
+      const prefix = `loom-pins-${userEmail}-v`;
+      const stale: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(prefix) && key !== pinsKey) stale.push(key);
+      }
+      stale.forEach((s) => localStorage.removeItem(s));
+    } catch {
+      /* ignore */
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userEmail, pinsKey]);
 

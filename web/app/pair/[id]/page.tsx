@@ -4,8 +4,7 @@
  * visitors go to the sign-in page and come back here afterwards.
  */
 import { redirect } from "next/navigation";
-import { headers } from "next/headers";
-import { auth } from "@/lib/auth";
+import { getSessionUser } from "@/lib/http";
 import { getPendingPairing } from "@/lib/devices";
 import { PairApprove } from "@/components/devices/PairApprove";
 
@@ -13,8 +12,9 @@ export const dynamic = "force-dynamic";
 
 export default async function PairPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session?.user) redirect(`/login?next=${encodeURIComponent(`/pair/${id}`)}`);
+  const user = await getSessionUser();
+  if (!user) redirect(`/login?next=${encodeURIComponent(`/pair/${id}`)}`);
+  if (user.disabled) redirect("/login?disabled=1");
   const request = await getPendingPairing(id);
-  return <PairApprove request={request && { ...request, createdAt: request.createdAt.toISOString(), expiresAt: request.expiresAt.toISOString() }} userName={session.user.name} />;
+  return <PairApprove request={request && { ...request, createdAt: request.createdAt.toISOString(), expiresAt: request.expiresAt.toISOString() }} userName={user.name} />;
 }

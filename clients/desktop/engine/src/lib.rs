@@ -185,17 +185,19 @@ impl Engine {
             }
         });
 
-        // Server limits, the LAN probe, and "are we back online?".
+        // Server limits, scope sync, the LAN probe, and "are we back online?".
         let e = engine.clone();
         tokio::spawn(async move {
             e.refresh_server().await;
             let mut tick = tokio::time::interval(Duration::from_secs(20));
+            let mut ticks = 0u64;
             loop {
                 tick.tick().await;
                 if e.s.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if e.s.offline.load(Ordering::SeqCst) || e.s.limits.lock().unwrap().is_none() {
+                ticks = ticks.wrapping_add(1);
+                if e.s.offline.load(Ordering::SeqCst) || e.s.limits.lock().unwrap().is_none() || ticks.is_multiple_of(3) {
                     e.refresh_server().await;
                 } else {
                     e.s.api.probe_lan(false).await;
@@ -210,10 +212,11 @@ impl Engine {
     pub async fn refresh_server(&self) {
         match self.s.api.client_info().await {
             Ok(info) => {
-                if info.user.is_none() {
+                let Some(user) = info.user else {
                     self.signed_out();
                     return;
-                }
+                };
+                let _ = self.s.events.send(Event::UserUpdated { user: Box::new(user) });
                 let was_offline = self.s.offline.swap(false, Ordering::SeqCst);
                 *self.s.limits.lock().unwrap() = Some(info.upload.clone());
                 *self.s.capabilities.lock().unwrap() = info.capabilities.iter().cloned().collect();

@@ -81,6 +81,7 @@ export function zipResponse(
 
   const archive = archiver("zip", { zlib: { level: 1 }, forceZip64: false });
   const out = new PassThrough();
+  const openStreams = new Set<import("fs").ReadStream>();
   let aborted = false;
   let totalBytes = 0;
   let deflatedBytes = 0;
@@ -89,14 +90,23 @@ export function zipResponse(
   const stop = (err?: Error) => {
     if (aborted) return;
     aborted = true;
+    opts.signal?.removeEventListener("abort", onSignalAbort);
     release();
+    for (const rs of openStreams) rs.destroy();
+    openStreams.clear();
     archive.abort();
     if (!out.destroyed) out.destroy(err);
   };
+  const onSignalAbort = () => stop();
 
-  opts.signal?.addEventListener("abort", () => stop(), { once: true });
-  out.once("close", release);
-  out.once("end", release);
+  const cleanup = () => {
+    opts.signal?.removeEventListener("abort", onSignalAbort);
+    release();
+  };
+
+  opts.signal?.addEventListener("abort", onSignalAbort, { once: true });
+  out.once("close", cleanup);
+  out.once("end", cleanup);
   out.once("error", () => stop());
   archive.on("warning", (err) => console.warn("[zip] warning:", err.message));
   archive.on("error", (err) => {
@@ -104,6 +114,17 @@ export function zipResponse(
     stop(err);
   });
   archive.pipe(out);
+
+  const hasSymlinkSegment = async (rel: string): Promise<boolean> => {
+    const parts = rel.split("/").filter(Boolean);
+    let cur = MEDIA_ROOT;
+    for (const p of parts) {
+      cur = path.join(cur, p);
+      const st = await fs.lstat(cur).catch(() => null);
+      if (!st || st.isSymbolicLink()) return true;
+    }
+    return false;
+  };
 
   (async () => {
     const addFile = async (abs: string, name: string, st: import("fs").Stats) => {
@@ -115,7 +136,13 @@ export function zipResponse(
       const canDeflate = !STORE_EXT.test(name) && st.size <= 64 * 1024 * 1024 && deflatedBytes + st.size <= DEFLATE_BUDGET_BYTES;
       if (canDeflate) deflatedBytes += st.size;
       const rs = createReadStream(abs);
-      opts.signal?.addEventListener("abort", () => rs.destroy(), { once: true });
+      openStreams.add(rs);
+      rs.once("close", () => openStreams.delete(rs));
+      rs.once("error", () => openStreams.delete(rs));
+      if (aborted) {
+        rs.destroy();
+        return;
+      }
       archive.append(rs, { name, date: st.mtime, store: !canDeflate });
     };
     const walk = async (rel: string, name: string) => {
@@ -140,6 +167,7 @@ export function zipResponse(
     try {
       for (const r of roots) {
         if (aborted) break;
+        if (r.rel && (await hasSymlinkSegment(r.rel))) continue;
         await walk(r.rel, r.nameInZip);
       }
       if (!aborted) await archive.finalize();

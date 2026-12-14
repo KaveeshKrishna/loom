@@ -2,6 +2,7 @@
  * cache-access.ts — serve files from /cache (thumbnails, previews) only to
  * users allowed to see at least one file with that content.
  */
+import fs from "fs/promises";
 import path from "path";
 import { prisma } from "./prisma";
 import type { AclEvaluator } from "./acl";
@@ -19,18 +20,36 @@ export function contentIdFromCachePath(rel: string): string | null {
 
 /** Validate a cache path and return its absolute location. */
 export async function resolveCachePath(rawSegments: string[], acl: AclEvaluator): Promise<string> {
+  if (rawSegments.some((s) => s.includes("\\") || s.includes("\0"))) throw badRequest("Invalid path");
   const rel = rawSegments.filter((s) => s && s !== ".").join("/");
   if (!rel || rel.split("/").includes("..")) throw badRequest("Invalid path");
-  const abs = path.join(CACHE_ROOT, rel);
-  if (!abs.startsWith(CACHE_ROOT + path.sep)) throw badRequest("Invalid path");
+  const cacheRootReal = await fs.realpath(CACHE_ROOT).catch(() => path.resolve(CACHE_ROOT));
+  const abs = path.resolve(cacheRootReal, rel);
+  if (!abs.startsWith(cacheRootReal + path.sep)) throw badRequest("Invalid path");
+  const st = await fs.lstat(abs).catch(() => null);
+  if (st?.isSymbolicLink()) throw badRequest("Invalid path");
+  if (st) {
+    const absReal = await fs.realpath(abs).catch(() => abs);
+    if (!absReal.startsWith(cacheRootReal + path.sep)) throw badRequest("Invalid path");
+  }
 
   if (!acl.isOwner) {
     const ciId = contentIdFromCachePath(rel);
     if (!ciId) throw forbidden();
     const nodes = await prisma.fileNode.findMany({
-      where: { contentIdentityId: ciId },
+      where: {
+        contentIdentityId: ciId,
+        ...(acl.homeRootPath
+          ? {
+              OR: [
+                { inTrash: false, relativePath: { startsWith: acl.homeRootPath + "/" } },
+                { inTrash: true, trashItem: { originalPath: { startsWith: acl.homeRootPath + "/" } } },
+              ],
+            }
+          : {}),
+      },
       select: { relativePath: true, inTrash: true, trashItem: { select: { originalPath: true } } },
-      take: 200,
+      take: 2000,
     });
     if (nodes.length === 0) throw notFound();
     const allowed = nodes.some((n) =>

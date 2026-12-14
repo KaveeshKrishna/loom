@@ -165,7 +165,7 @@ async function issueDevice(
   });
   forgetDeviceCache();
   await audit(userId, "DEVICE_ADDED", { deviceId: device.id, name: device.name, platform: device.platform });
-  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
+  void publish({ type: "changed", dirs: ["__devices__"], userId, reason: "devices" });
   return { device, token };
 }
 
@@ -314,6 +314,8 @@ export async function pollPairing(input: Record<string, unknown>, ip: string) {
     if (p.expiresAt < new Date()) throw new HttpError(410, "The request expired. Start again.", { status: "expired" });
     return { status: "pending" as const };
   }
+  const targetUser = await prisma.user.findUnique({ where: { id: p.userId! }, select: { disabled: true } });
+  if (!targetUser || targetUser.disabled) throw forbidden("This account has been disabled by the Owner");
   // Claim it exactly once, even if two polls race.
   const claimed = await prisma.devicePairing.updateMany({ where: { id: p.id, consumedAt: null }, data: { consumedAt: new Date() } });
   if (claimed.count === 0) return pollPairing(input, ip);
@@ -382,6 +384,8 @@ export async function redeemPairingCode(input: Record<string, unknown>, ip: stri
     throw notFound("That code was already used");
   }
   if (p.expiresAt < new Date()) throw notFound("That code is wrong or has expired");
+  const targetUser = await prisma.user.findUnique({ where: { id: p.userId }, select: { disabled: true } });
+  if (!targetUser || targetUser.disabled) throw forbidden("This account has been disabled by the Owner");
   const claimed = await prisma.devicePairing.updateMany({
     where: { id: p.id, consumedAt: null },
     data: { consumedAt: new Date(), deviceName: name, platform, requestIp: ip, tokenHash },
@@ -401,7 +405,7 @@ export async function removeDevice(actor: SessionUser, id: string) {
   await prisma.device.delete({ where: { id } });
   forgetDeviceCache();
   await audit(actor.id, "DEVICE_REMOVED", { deviceId: d.id, name: d.name, ownerId: d.userId });
-  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
+  void publish({ type: "changed", dirs: ["__devices__"], userId: d.userId, reason: "devices" });
 }
 
 /**
@@ -428,12 +432,12 @@ export async function loginDevice(input: Record<string, unknown>, ip: string) {
   if (!user || !storedHash) {
     throw new HttpError(401, "Invalid email or password");
   }
-  if (user.disabled) {
-    throw forbidden("This account has been disabled by the Owner");
-  }
   const ok = await verifyPassword({ hash: storedHash, password }).catch(() => false);
   if (!ok) {
     throw new HttpError(401, "Invalid email or password");
+  }
+  if (user.disabled) {
+    throw forbidden("This account has been disabled by the Owner");
   }
 
   const { device, token } = await issueDevice(user.id, { name, platform, appVersion }, ip, tokenHash);
@@ -532,7 +536,7 @@ export async function removeSession(actor: SessionUser, id: string) {
   if (!s || (s.userId !== actor.id && actor.role !== "OWNER")) throw notFound("Session not found");
   await prisma.session.delete({ where: { id } });
   await audit(actor.id, "SESSION_REVOKED", { sessionId: s.id, ownerId: s.userId, ip: s.ipAddress });
-  void publish({ type: "changed", dirs: ["__devices__"], reason: "devices" });
+  void publish({ type: "changed", dirs: ["__devices__"], userId: s.userId, reason: "devices" });
 }
 
 // ─── signing the app's embedded browser in ───────────────────────────────────

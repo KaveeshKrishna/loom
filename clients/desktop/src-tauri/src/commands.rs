@@ -264,6 +264,11 @@ pub async fn sign_out_app(a: &AppRef) {
         let _ = e.api().sign_out().await;
         e.shutdown().await;
     }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = a.data_dir.join("transfers.db").into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
     if let Some(server) = a.server() {
         secret::delete(&server);
     }

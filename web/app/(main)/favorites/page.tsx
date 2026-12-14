@@ -52,7 +52,7 @@ export default function FavoritesPage() {
         map={(f) => {
           const item = f as FavoriteEntry;
           return viewAll && item.user
-            ? { ...item.fileNode, name: `${item.fileNode.name} · ${item.user.name}` }
+            ? { ...item.fileNode, attribution: item.user.name, rowKey: item.id }
             : item.fileNode;
         }}
         empty={

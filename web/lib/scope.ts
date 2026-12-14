@@ -16,7 +16,7 @@
 import { Prisma, type Role } from "@prisma/client";
 import { buildAcl, normalizeAclPath, type AclEvaluator, type AclRuleLike } from "./acl";
 import { baseName, isSameOrDescendant, joinRel, likeEscape, normalizeRelPath, parentOf, resolveMediaPath } from "./fs-guard";
-import { forbidden, badRequest, notFound } from "./http-errors";
+import { forbidden, badRequest, notFound, conflict } from "./http-errors";
 import { prisma } from "./prisma";
 import type { SessionUser } from "./http";
 
@@ -307,8 +307,29 @@ export async function assertNoActiveHomeRootUnder(realPath: string): Promise<voi
   });
   if (anchored.length > 0) {
     const names = anchored.map((u) => u.name || u.email).join(", ");
-    throw forbidden(
+    throw conflict(
       `This folder is currently assigned as a workspace Home Root (${names}). Reassign or clear their Home Root in Settings → Users before deleting it.`
+    );
+  }
+}
+
+/**
+ * Prevent merging a directory that directly anchors a user's scoped home root
+ * into an already existing destination directory (which could orphan the root or
+ * expose pre-existing destination files).
+ */
+export async function assertNoExactHomeRoot(realPath: string): Promise<void> {
+  const p = normalizeAclPath(realPath);
+  if (!p) return;
+  const anchored = await prisma.user.findMany({
+    where: { role: { not: "OWNER" }, homeRootPath: p },
+    select: { name: true, email: true },
+    take: 5,
+  });
+  if (anchored.length > 0) {
+    const names = anchored.map((u) => u.name || u.email).join(", ");
+    throw conflict(
+      `Cannot merge into an existing folder while "${p}" is assigned as a workspace Home Root (${names}). Rename or move to a new location instead.`
     );
   }
 }

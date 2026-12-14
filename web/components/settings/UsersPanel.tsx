@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff, Folder, FolderLock, Ban, HardDrive } from "lucide-react";
 import { pickFolder } from "@/components/files/FolderPicker";
+import { dialogs } from "@/components/ui/Dialog";
 import { formatBytes } from "@/lib/utils";
 
 interface User {
@@ -128,8 +129,8 @@ function PrivilegeFields({
             ? "This user treats this folder as their entire Home (/). Parent and sibling folders do not exist for them."
             : "Unscoped: sees full `/` filtered only by rules in Settings → Permissions."}
         </p>
-        <div className="flex items-center gap-2">
-          <div className="flex-1 min-w-0 flex items-center gap-2 px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex-1 min-w-[160px] flex items-center gap-2 px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border">
             {homeRootPath ? <FolderLock size={14} className="text-[hsl(var(--primary))] shrink-0" /> : <Folder size={14} className="text-[hsl(var(--muted-foreground))] shrink-0" />}
             <span className="truncate font-mono text-xs">{homeRootPath || "/ (Full tree + ACL rules)"}</span>
           </div>
@@ -153,7 +154,7 @@ function PrivilegeFields({
         </div>
       </div>
 
-      {homeRootPath && (
+      {!isOwnerRole && (
         <div>
           <label className="text-xs font-medium mb-1 block">Storage quota (GB)</label>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -288,7 +289,7 @@ export function UsersPanel() {
         password: form.password,
         role: form.role,
         homeRootPath: form.role === "OWNER" ? null : form.homeRootPath,
-        storageQuotaBytes: form.role === "OWNER" || !form.homeRootPath ? null : gbInputToBytes(form.quotaGb),
+        storageQuotaBytes: form.role === "OWNER" ? null : gbInputToBytes(form.quotaGb),
         canWrite: form.canWrite,
         canDelete: form.canDelete,
         canShare: form.canShare,
@@ -303,7 +304,13 @@ export function UsersPanel() {
 
   // ── Delete ──────────────────────────────────────────────────────────────────
   const handleDelete = async (id: string, name: string) => {
-    if (!confirm(`Delete user "${name}"? This cannot be undone.`)) return;
+    const ok = await dialogs.confirm({
+      title: `Delete user "${name}"?`,
+      message: "Their sessions, paired devices, and permissions will be deleted. This cannot be undone.",
+      confirmLabel: "Delete user",
+      danger: true,
+    });
+    if (!ok) return;
     await fetch(`/api/users/${id}`, { method: "DELETE" });
     load();
   };
@@ -333,7 +340,7 @@ export function UsersPanel() {
       name: editForm.name,
       role: editForm.role,
       homeRootPath: editForm.role === "OWNER" ? null : editForm.homeRootPath,
-      storageQuotaBytes: editForm.role === "OWNER" || !editForm.homeRootPath ? null : gbInputToBytes(editForm.quotaGb),
+      storageQuotaBytes: editForm.role === "OWNER" ? null : gbInputToBytes(editForm.quotaGb),
       canWrite: editForm.canWrite,
       canDelete: editForm.canDelete,
       canShare: editForm.canShare,
@@ -483,14 +490,32 @@ export function UsersPanel() {
                       )}
                     </div>
                     <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">{user.email}</p>
-                    {isScoped && (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                        <span className="inline-flex items-center gap-1 font-mono">
-                          <FolderLock size={11} /> Home: {user.homeRootPath}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <HardDrive size={11} /> {quota ? `${formatBytes(used)} / ${formatBytes(quota)}` : `${formatBytes(used)} (no quota)`}
-                        </span>
+                    {(isScoped || quota !== null) && (
+                      <div className="mt-1.5 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                          {isScoped && (
+                            <span className="inline-flex items-center gap-1 font-mono">
+                              <FolderLock size={11} /> Home: {user.homeRootPath}
+                            </span>
+                          )}
+                          <span className="inline-flex items-center gap-1">
+                            <HardDrive size={11} /> {quota ? `${formatBytes(used)} / ${formatBytes(quota)}` : `${formatBytes(used)} (no quota)`}
+                          </span>
+                        </div>
+                        {quota && quota > 0 && (
+                          <div className="h-1.5 max-w-xs rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                            <div
+                              className={
+                                used / quota > 0.9
+                                  ? "h-full bg-red-500"
+                                  : used / quota > 0.75
+                                    ? "h-full bg-amber-500"
+                                    : "h-full bg-[hsl(var(--primary))]"
+                              }
+                              style={{ width: `${Math.min(100, Math.round((used / quota) * 100))}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -513,7 +538,11 @@ export function UsersPanel() {
 
       {/* Edit modal */}
       {editUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto"
+          onClick={(e) => { if (e.target === e.currentTarget && !editSubmitting) setEditUser(null); }}
+          onKeyDown={(e) => { if (e.key === "Escape" && !editSubmitting) setEditUser(null); }}
+        >
           <form onSubmit={handleEdit} className="bg-[hsl(var(--card))] border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 my-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Edit user</h3>

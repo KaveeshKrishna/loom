@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Loader2, ScrollText, Trash2, ChevronDown, ChevronUp } from "lucide-react";
+import { dialogs } from "@/components/ui/Dialog";
 import { formatDate } from "@/lib/utils";
 
 interface AuditLog {
@@ -34,7 +35,13 @@ export function AuditPanel() {
   };
 
   const clearAll = async () => {
-    if (!confirm("Delete all audit logs? This cannot be undone.")) return;
+    const ok = await dialogs.confirm({
+      title: "Delete all audit logs?",
+      message: "All audit log entries will be permanently removed. This cannot be undone.",
+      confirmLabel: "Clear logs",
+      danger: true,
+    });
+    if (!ok) return;
     setClearing(true);
     await fetch("/api/audit", { method: "DELETE" });
     setLogs([]);

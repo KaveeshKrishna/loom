@@ -10,6 +10,7 @@ import { hashPassword } from "better-auth/crypto";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { forgetDeviceCache } from "@/lib/devices";
+import { publishScopeChange } from "@/lib/events";
 import { parseHomeRootPath, parseStorageQuotaBytes, USER_ADMIN_SELECT } from "@/lib/user-admin";
 import { normalizeAclPath } from "@/lib/acl";
 import { isSameOrDescendant } from "@/lib/fs-guard";
@@ -124,10 +125,12 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
       await tx.session.deleteMany({ where: { userId: id } });
       await tx.device.deleteMany({ where: { userId: id } });
+      await tx.devicePairing.deleteMany({ where: { userId: id, consumedAt: null } });
     } else if (newHash) {
       await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
     } else if (data.disabled === true && id !== owner.id) {
       await tx.session.deleteMany({ where: { userId: id } });
+      await tx.devicePairing.deleteMany({ where: { userId: id, consumedAt: null } });
     }
     await tx.auditLog.create({
       data: {
@@ -142,7 +145,10 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     });
     return u;
   });
-  if (newHash || scopeChanged) forgetDeviceCache();
+  if (newHash || scopeChanged) {
+    forgetDeviceCache();
+    void publishScopeChange(id);
+  }
   return NextResponse.json(toJson({ user }));
 });
 
@@ -165,5 +171,6 @@ export const DELETE = route<Ctx>(async (_req, { params }) => {
     }),
   ]);
   forgetDeviceCache(); // their paired apps (cascaded) stop working right away
+  void publishScopeChange(id);
   return NextResponse.json({ success: true });
 });

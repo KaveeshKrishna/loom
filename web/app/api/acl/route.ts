@@ -9,6 +9,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, notFound } from "@/lib/http";
 import { normalizeAclPath } from "@/lib/acl";
+import { publishScopeChange } from "@/lib/events";
 import { isSameOrDescendant } from "@/lib/fs-guard";
 
 export const GET = route(async (req) => {
@@ -54,6 +55,7 @@ export const POST = route(async (req) => {
   await prisma.auditLog.create({
     data: { userId: owner.id, action: "ACL_CHANGED", details: { targetId: userId, path: normalized, allow } },
   });
+  void publishScopeChange(userId);
   return NextResponse.json({ rule });
 });
 
@@ -67,5 +69,6 @@ export const DELETE = route(async (req) => {
   await prisma.auditLog.create({
     data: { userId: owner.id, action: "ACL_REMOVED", details: { targetId: rule.userId, path: rule.path } },
   });
+  void publishScopeChange(rule.userId);
   return NextResponse.json({ success: true });
 });

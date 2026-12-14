@@ -36,7 +36,7 @@ export const POST = route(async (req) => {
   if (typeof password !== "string" || password.length < 8) throw badRequest("Password must be at least 8 characters");
   const normalizedEmail = email.trim().toLowerCase();
 
-  const targetRole = role === "OWNER" ? "OWNER" : "FAMILY";
+  const targetRole = role === undefined ? "FAMILY" : role === "OWNER" || role === "FAMILY" ? role : (() => { throw badRequest("Role must be OWNER or FAMILY"); })();
   const homeRootPath = await parseHomeRootPath(body.homeRootPath);
   const storageQuotaBytes = parseStorageQuotaBytes(body.storageQuotaBytes);
   const canWrite = body.canWrite === undefined ? true : Boolean(body.canWrite);

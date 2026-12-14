@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useLayoutEffect, useEffect, useCallback, type ReactNode } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, usePathname } from "next/navigation";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { TopBarProvider, useSearch, useNav, type UserCapabilities } from "./TopBarContext";
@@ -56,6 +56,11 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
 
   // Inside a Loom app: downloads go to the app, and the app can open folders.
   const router = useRouter();
+  const pathname = usePathname();
+  useEffect(() => {
+    setSearchQuery("");
+    setSearchGlobal(false);
+  }, [pathname, setSearchQuery, setSearchGlobal]);
   const openFolder = useCallback((path: string) => router.push(filesHref(path)), [router]);
   useNativeBridge(openFolder);
 

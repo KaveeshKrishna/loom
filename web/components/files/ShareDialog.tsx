@@ -74,6 +74,7 @@ export function ShareHost() {
 
 function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [canShare, setCanShare] = useState(true);
   const [links, setLinks] = useState<ShareLinkRow[]>([]);
   const [expiry, setExpiry] = useState("7");
   const [password, setPassword] = useState("");
@@ -81,8 +82,9 @@ function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void 
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const d = await api<{ enabled: boolean; links: ShareLinkRow[] }>(`/api/shares?fileNodeId=${encodeURIComponent(node.id)}`);
+    const d = await api<{ enabled: boolean; canShare?: boolean; links: ShareLinkRow[] }>(`/api/shares?fileNodeId=${encodeURIComponent(node.id)}`);
     setEnabled(d.enabled);
+    setCanShare(d.canShare !== false);
     setLinks(d.links);
   }, [node.id]);
   useEffect(() => {
@@ -122,6 +124,13 @@ function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void 
     <Dialog open onClose={onClose} title={<span className="flex items-center gap-2"><Link2 size={17} /> Share “{node.name}”</span>}>
       {enabled === null ? (
         <div className="flex justify-center py-8"><Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>
+      ) : !canShare ? (
+        <div className="flex gap-3 text-sm">
+          <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
+          <p className="text-[hsl(var(--muted-foreground))]">
+            Creating new public share links is disabled for your account. Contact the Owner if you need sharing enabled.
+          </p>
+        </div>
       ) : !enabled ? (
         <div className="flex gap-3 text-sm">
           <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />

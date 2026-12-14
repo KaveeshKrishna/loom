@@ -104,8 +104,10 @@ function spawnFfmpeg(absoluteSource: string, dir: string, job: GenerationJob, ff
   const start = job.regionStart;
   const startTime = start * SEGMENT_DURATION;
   const initName = `init_r${start}.mp4`;
+  // `-protocol_whitelist file` blocks network/concat/subfile SSRF; `mov` demuxer's
+  // `enable_drefs` already defaults to false (passing `-enable_drefs 0` rejects MKV/AVI).
   const args = [
-    "-nostdin", "-protocol_whitelist", "file,pipe",
+    "-nostdin", "-protocol_whitelist", "file",
     "-hide_banner", "-loglevel", "error", "-y",
     "-threads", String(ffmpegThreads),
     "-ss", String(startTime),

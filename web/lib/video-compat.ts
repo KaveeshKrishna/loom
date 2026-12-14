@@ -43,8 +43,9 @@ const EMPTY: VideoProbeResult = {
 /** ffprobe with a hard timeout so a damaged file can never hang a request. */
 export async function probeVideo(absolutePath: string, timeoutMs = 20_000): Promise<VideoProbeResult> {
   return new Promise((resolve) => {
+    // `-protocol_whitelist file` blocks network/concat/subfile SSRF; `enable_drefs` defaults false.
     const args = [
-      "-protocol_whitelist", "file,pipe",
+      "-protocol_whitelist", "file",
       "-v", "error",
       "-show_entries", "format=duration:stream=codec_type,codec_name,pix_fmt,width,height",
       "-of", "json",

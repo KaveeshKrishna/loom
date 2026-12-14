@@ -51,14 +51,15 @@ function useTheme() {
   return { theme, applyTheme };
 }
 
-import { useViewPrefs, useSearch, useNav, type Breadcrumb } from "./TopBarContext";
+import { useViewPrefs, useSearch, useNav, useUserCaps, type Breadcrumb } from "./TopBarContext";
 import { LOOM_DRAG_TYPE } from "@/lib/client/drop";
 import { moveItems, copyItems } from "@/components/files/actions";
 
 /** A breadcrumb you can drop files onto to move them there. */
 function CrumbLink({ crumb, last }: { crumb: Breadcrumb; last: boolean }) {
   const [over, setOver] = useState(false);
-  const droppable = crumb.path !== undefined && !last;
+  const { canWrite } = useUserCaps();
+  const droppable = canWrite && crumb.path !== undefined && !last;
   return (
     <Link
       href={crumb.href}
