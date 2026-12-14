@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   Client, owner, signIn, pairApp, randomBytes, uniq, closeDb,
-  putBytes, chunkPut, splitChunks, MEDIA,
+  putBytes, chunkPut, splitChunks, MEDIA, compose,
 } from "./helpers.ts";
 
 after(closeDb);
@@ -415,9 +415,10 @@ test("atomic quota enforcement across concurrent upload reservations, inert zip 
     assert.equal(copyOver.body.quotaExceeded, true);
 
     // 3. Symlink safety: plant an external symlink inside ws and ensure serve & copy refuse it!
+    // Create & clean up via the loom-web container (UID 1000) because CI runners (UID 1001) lack write permission on container-owned MEDIA dirs.
     const symName = "evil-link.txt";
-    const symDisk = path.join(MEDIA, ws, symName);
-    fs.symlinkSync("/etc/hostname", symDisk);
+    const containerSym = `/media/${ws}/${symName}`;
+    compose("exec", "-T", "loom-web", "ln", "-s", "/etc/hostname", containerSym);
     try {
       const serveSym = await partner.client.get(`/api/files/serve?path=${encodeURIComponent(symName)}`);
       assert.ok([400, 403, 404].includes(serveSym.status), `symlink serve must be refused, got ${serveSym.status}`);
@@ -431,7 +432,7 @@ test("atomic quota enforcement across concurrent upload reservations, inert zip 
         assert.ok([400, 403, 404].includes(copySym.status), `symlink copy must be refused, got ${copySym.status}`);
       }
     } finally {
-      fs.rmSync(symDisk, { force: true });
+      compose("exec", "-T", "loom-web", "rm", "-f", containerSym);
     }
 
     // 4. Null-byte / backslash path injection attempts rejected.
