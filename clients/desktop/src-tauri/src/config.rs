@@ -44,11 +44,29 @@ impl Default for AppSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_scope_version() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct UserInfo {
     pub name: String,
     pub email: String,
+    pub role: String,
+    pub scoped: bool,
+    #[serde(default = "default_true")]
+    pub can_write: bool,
+    #[serde(default = "default_true")]
+    pub can_delete: bool,
+    #[serde(default = "default_true")]
+    pub can_share: bool,
+    pub storage_quota_bytes: Option<String>,
+    #[serde(default = "default_scope_version")]
+    pub scope_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -86,6 +104,50 @@ impl Config {
         if std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
+    }
+
+    pub fn apply_user_json(&mut self, v: &serde_json::Value) {
+        let email = v["email"].as_str().unwrap_or_default().to_string();
+        let scope_version = v["scopeVersion"].as_i64().unwrap_or(1);
+        let clear_recent = match &self.user {
+            Some(prev) => prev.email != email || prev.scope_version != scope_version,
+            None => false,
+        };
+        if clear_recent {
+            self.recent_destinations.clear();
+        }
+        self.user = Some(UserInfo {
+            name: v["name"].as_str().unwrap_or_default().to_string(),
+            email,
+            role: v["role"].as_str().unwrap_or("FAMILY").to_string(),
+            scoped: v["scoped"].as_bool().unwrap_or(false),
+            can_write: v["canWrite"].as_bool().unwrap_or(true),
+            can_delete: v["canDelete"].as_bool().unwrap_or(true),
+            can_share: v["canShare"].as_bool().unwrap_or(true),
+            storage_quota_bytes: v["storageQuotaBytes"].as_str().map(String::from),
+            scope_version,
+        });
+    }
+
+    pub fn apply_user_info(&mut self, u: &loom_engine::UserInfo) {
+        let clear_recent = match &self.user {
+            Some(prev) => prev.email != u.email || prev.scope_version != u.scope_version,
+            None => false,
+        };
+        if clear_recent {
+            self.recent_destinations.clear();
+        }
+        self.user = Some(UserInfo {
+            name: u.name.clone(),
+            email: u.email.clone(),
+            role: u.role.clone(),
+            scoped: u.scoped,
+            can_write: u.can_write,
+            can_delete: u.can_delete,
+            can_share: u.can_share,
+            storage_quota_bytes: u.storage_quota_bytes.clone(),
+            scope_version: u.scope_version,
+        });
     }
 
     pub fn remember_destination(&mut self, dir: &str) {

@@ -33,6 +33,7 @@ export interface AclRuleLike {
 
 export interface AclEvaluator {
   isOwner: boolean;
+  homeRootPath: string | null;
   canAccess(path: string): boolean;
   canTraverse(path: string): boolean;
   canAccessTree(path: string): boolean;
@@ -56,18 +57,26 @@ function isStrictlyUnder(path: string, root: string): boolean {
 
 const OWNER_EVALUATOR: AclEvaluator = {
   isOwner: true,
+  homeRootPath: null,
   canAccess: () => true,
   canTraverse: () => true,
   canAccessTree: () => true,
 };
 
-export function buildAcl(rules: AclRuleLike[], role: Role): AclEvaluator {
+export function buildAcl(rules: AclRuleLike[], role: Role, homeRootPath?: string | null): AclEvaluator {
   if (role === "OWNER") return OWNER_EVALUATOR;
 
-  const normalized = rules.map((r) => ({ path: normalizeAclPath(r.path), allow: r.allow }));
+  const root = homeRootPath ? normalizeAclPath(homeRootPath) : null;
+  const scopedRoot = root && root.length > 0 ? root : null;
+  const normalized = rules
+    .map((r) => ({ path: normalizeAclPath(r.path), allow: r.allow }))
+    .filter((r) => !scopedRoot || isSameOrUnder(r.path, scopedRoot));
+
+  const withinRoot = (p: string) => !scopedRoot || isSameOrUnder(p, scopedRoot);
 
   const effective = (rawPath: string): boolean => {
     const p = normalizeAclPath(rawPath);
+    if (!withinRoot(p)) return false;
     let best: { path: string; allow: boolean } | null = null;
     for (const rule of normalized) {
       if (!isSameOrUnder(p, rule.path)) continue;
@@ -78,27 +87,30 @@ export function buildAcl(rules: AclRuleLike[], role: Role): AclEvaluator {
 
   return {
     isOwner: false,
+    homeRootPath: scopedRoot,
     canAccess: effective,
     canTraverse(rawPath) {
-      if (effective(rawPath)) return true;
       const p = normalizeAclPath(rawPath);
+      if (!withinRoot(p)) return false;
+      if (effective(p)) return true;
       return normalized.some((r) => r.allow && isStrictlyUnder(r.path, p));
     },
     canAccessTree(rawPath) {
-      if (!effective(rawPath)) return false;
       const p = normalizeAclPath(rawPath);
+      if (!withinRoot(p)) return false;
+      if (!effective(p)) return false;
       return !normalized.some((r) => !r.allow && isStrictlyUnder(r.path, p));
     },
   };
 }
 
-export async function getAcl(user: { id: string; role: Role }): Promise<AclEvaluator> {
+export async function getAcl(user: { id: string; role: Role; homeRootPath?: string | null }): Promise<AclEvaluator> {
   if (user.role === "OWNER") return OWNER_EVALUATOR;
   const rules = await prisma.aclRule.findMany({
     where: { userId: user.id },
     select: { path: true, allow: true },
   });
-  return buildAcl(rules, user.role);
+  return buildAcl(rules, user.role, user.homeRootPath);
 }
 
 /**

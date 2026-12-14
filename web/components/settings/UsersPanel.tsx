@@ -1,20 +1,47 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff } from "lucide-react";
+import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff, Folder, FolderLock, Ban, HardDrive } from "lucide-react";
+import { pickFolder } from "@/components/files/FolderPicker";
+import { formatBytes } from "@/lib/utils";
 
 interface User {
   id: string;
   name: string;
   email: string;
   role: string;
+  homeRootPath: string | null;
+  storageQuotaBytes: string | null;
+  usedBytes?: string;
+  canWrite: boolean;
+  canDelete: boolean;
+  canShare: boolean;
+  disabled: boolean;
   createdAt: string;
 }
+
+type AccountPreset = "FAMILY" | "SCOPED_PARTNER" | "SCOPED_VIEWER" | "OWNER";
 
 const inputCls =
   "w-full px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border focus:outline-none focus:border-[hsl(var(--primary)/0.4)]";
 const selectCls =
   "w-full px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border focus:outline-none";
+
+const QUOTA_PRESETS_GB = ["", "5", "10", "50", "100", "250", "500"] as const;
+
+function bytesToGbInput(bytes: string | null): string {
+  if (!bytes) return "";
+  const gb = Number(bytes) / 1024 ** 3;
+  return Number.isInteger(gb) ? String(gb) : gb.toFixed(2);
+}
+
+function gbInputToBytes(gbText: string): string | null {
+  const t = gbText.trim();
+  if (!t) return null;
+  const gb = Number(t);
+  if (!Number.isFinite(gb) || gb <= 0) return null;
+  return String(Math.round(gb * 1024 ** 3));
+}
 
 function PasswordInput({
   id,
@@ -55,19 +82,170 @@ function PasswordInput({
   );
 }
 
+function PrivilegeFields({
+  isOwnerRole,
+  homeRootPath,
+  onPickFolder,
+  onClearFolder,
+  quotaGb,
+  onQuotaGbChange,
+  canWrite,
+  onCanWriteChange,
+  canDelete,
+  onCanDeleteChange,
+  canShare,
+  onCanShareChange,
+  disabled,
+  onDisabledChange,
+  requireRoot,
+}: {
+  isOwnerRole: boolean;
+  homeRootPath: string | null;
+  onPickFolder: () => void;
+  onClearFolder: () => void;
+  quotaGb: string;
+  onQuotaGbChange: (v: string) => void;
+  canWrite: boolean;
+  onCanWriteChange: (v: boolean) => void;
+  canDelete: boolean;
+  onCanDeleteChange: (v: boolean) => void;
+  canShare: boolean;
+  onCanShareChange: (v: boolean) => void;
+  disabled?: boolean;
+  onDisabledChange?: (v: boolean) => void;
+  requireRoot?: boolean;
+}) {
+  if (isOwnerRole) return null;
+  return (
+    <div className="space-y-3 pt-2 border-t">
+      <div>
+        <label className="text-xs font-medium mb-1 block">
+          Home folder (Virtual Root)
+          {requireRoot && <span className="text-rose-500 ml-1">*</span>}
+        </label>
+        <p className="text-[11px] text-[hsl(var(--muted-foreground))] mb-1.5">
+          {homeRootPath
+            ? "This user treats this folder as their entire Home (/). Parent and sibling folders do not exist for them."
+            : "Unscoped: sees full `/` filtered only by rules in Settings → Permissions."}
+        </p>
+        <div className="flex items-center gap-2">
+          <div className="flex-1 min-w-0 flex items-center gap-2 px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border">
+            {homeRootPath ? <FolderLock size={14} className="text-[hsl(var(--primary))] shrink-0" /> : <Folder size={14} className="text-[hsl(var(--muted-foreground))] shrink-0" />}
+            <span className="truncate font-mono text-xs">{homeRootPath || "/ (Full tree + ACL rules)"}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onPickFolder}
+            className="px-3 py-1.5 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))] shrink-0"
+          >
+            Choose folder…
+          </button>
+          {homeRootPath && !requireRoot && (
+            <button
+              type="button"
+              onClick={onClearFolder}
+              className="px-2.5 py-1.5 text-xs rounded-lg text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] shrink-0"
+              title="Reset to full library"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      </div>
+
+      {homeRootPath && (
+        <div>
+          <label className="text-xs font-medium mb-1 block">Storage quota (GB)</label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {QUOTA_PRESETS_GB.map((gb) => (
+              <button
+                key={gb || "unlimited"}
+                type="button"
+                onClick={() => onQuotaGbChange(gb)}
+                className={`px-2 py-1 text-xs rounded-md border transition-colors ${
+                  quotaGb === gb
+                    ? "border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-medium"
+                    : "hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
+                }`}
+              >
+                {gb ? `${gb} GB` : "Unlimited"}
+              </button>
+            ))}
+            <input
+              type="number"
+              min="0.1"
+              step="any"
+              value={quotaGb}
+              onChange={(e) => onQuotaGbChange(e.target.value)}
+              placeholder="Custom GB"
+              className="w-24 px-2 py-1 text-xs bg-[hsl(var(--accent))] rounded-md border focus:outline-none"
+            />
+          </div>
+          <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1">
+            Counts live files, Trash items in this workspace, and active uploads.
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <p className="text-xs font-medium">Capabilities</p>
+        <label className="flex items-center gap-2 text-xs cursor-pointer">
+          <input type="checkbox" checked={canWrite} onChange={(e) => onCanWriteChange(e.target.checked)} />
+          <span>Can upload, create, edit, move &amp; rename files</span>
+        </label>
+        <label className="flex items-center gap-2 text-xs cursor-pointer">
+          <input type="checkbox" checked={canDelete} onChange={(e) => onCanDeleteChange(e.target.checked)} />
+          <span>Can delete items (move to Trash, overwrite &amp; empty Trash)</span>
+        </label>
+        <label className="flex items-center gap-2 text-xs cursor-pointer">
+          <input type="checkbox" checked={canShare} onChange={(e) => onCanShareChange(e.target.checked)} />
+          <span>Can create public share links</span>
+        </label>
+        {onDisabledChange && (
+          <label className="flex items-center gap-2 text-xs cursor-pointer text-rose-600 dark:text-rose-400 pt-1">
+            <input type="checkbox" checked={!!disabled} onChange={(e) => onDisabledChange(e.target.checked)} />
+            <span>Suspend account (blocks sign-in, apps &amp; public share links immediately)</span>
+          </label>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function UsersPanel() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Create form
   const [showForm, setShowForm] = useState(false);
-  const [form, setForm] = useState({ name: "", email: "", password: "", role: "FAMILY" });
+  const [preset, setPreset] = useState<AccountPreset>("FAMILY");
+  const [form, setForm] = useState({
+    name: "",
+    email: "",
+    password: "",
+    role: "FAMILY",
+    homeRootPath: null as string | null,
+    quotaGb: "",
+    canWrite: true,
+    canDelete: true,
+    canShare: true,
+  });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   // Edit modal
   const [editUser, setEditUser] = useState<User | null>(null);
-  const [editForm, setEditForm] = useState({ name: "", role: "FAMILY", password: "" });
+  const [editForm, setEditForm] = useState({
+    name: "",
+    role: "FAMILY",
+    password: "",
+    homeRootPath: null as string | null,
+    quotaGb: "",
+    canWrite: true,
+    canDelete: true,
+    canShare: true,
+    disabled: false,
+  });
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState("");
 
@@ -80,18 +258,46 @@ export function UsersPanel() {
 
   useEffect(() => { load(); }, []);
 
+  const applyPreset = (p: AccountPreset) => {
+    setPreset(p);
+    if (p === "OWNER") {
+      setForm((f) => ({ ...f, role: "OWNER", homeRootPath: null, quotaGb: "", canWrite: true, canDelete: true, canShare: true }));
+    } else if (p === "FAMILY") {
+      setForm((f) => ({ ...f, role: "FAMILY", homeRootPath: null, quotaGb: "", canWrite: true, canDelete: true, canShare: true }));
+    } else if (p === "SCOPED_PARTNER") {
+      setForm((f) => ({ ...f, role: "FAMILY", canWrite: true, canDelete: true, canShare: false }));
+    } else if (p === "SCOPED_VIEWER") {
+      setForm((f) => ({ ...f, role: "FAMILY", quotaGb: "", canWrite: false, canDelete: false, canShare: false }));
+    }
+  };
+
   // ── Create ──────────────────────────────────────────────────────────────────
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if ((preset === "SCOPED_PARTNER" || preset === "SCOPED_VIEWER") && !form.homeRootPath) {
+      setError("Choose a Home folder for this scoped account.");
+      return;
+    }
     setSubmitting(true); setError("");
     const res = await fetch("/api/users", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
+      body: JSON.stringify({
+        name: form.name,
+        email: form.email,
+        password: form.password,
+        role: form.role,
+        homeRootPath: form.role === "OWNER" ? null : form.homeRootPath,
+        storageQuotaBytes: form.role === "OWNER" || !form.homeRootPath ? null : gbInputToBytes(form.quotaGb),
+        canWrite: form.canWrite,
+        canDelete: form.canDelete,
+        canShare: form.canShare,
+      }),
     });
     const data = await res.json();
     if (!res.ok) { setError(data.error ?? "Failed"); setSubmitting(false); return; }
-    setForm({ name: "", email: "", password: "", role: "FAMILY" });
+    setPreset("FAMILY");
+    setForm({ name: "", email: "", password: "", role: "FAMILY", homeRootPath: null, quotaGb: "", canWrite: true, canDelete: true, canShare: true });
     setShowForm(false); setSubmitting(false); load();
   };
 
@@ -105,7 +311,17 @@ export function UsersPanel() {
   // ── Edit ────────────────────────────────────────────────────────────────────
   const openEdit = (user: User) => {
     setEditUser(user);
-    setEditForm({ name: user.name, role: user.role, password: "" });
+    setEditForm({
+      name: user.name,
+      role: user.role,
+      password: "",
+      homeRootPath: user.homeRootPath,
+      quotaGb: bytesToGbInput(user.storageQuotaBytes),
+      canWrite: user.canWrite,
+      canDelete: user.canDelete,
+      canShare: user.canShare,
+      disabled: user.disabled,
+    });
     setEditError("");
   };
 
@@ -113,7 +329,16 @@ export function UsersPanel() {
     e.preventDefault();
     if (!editUser) return;
     setEditSubmitting(true); setEditError("");
-    const body: Record<string, string> = { name: editForm.name, role: editForm.role };
+    const body: Record<string, unknown> = {
+      name: editForm.name,
+      role: editForm.role,
+      homeRootPath: editForm.role === "OWNER" ? null : editForm.homeRootPath,
+      storageQuotaBytes: editForm.role === "OWNER" || !editForm.homeRootPath ? null : gbInputToBytes(editForm.quotaGb),
+      canWrite: editForm.canWrite,
+      canDelete: editForm.canDelete,
+      canShare: editForm.canShare,
+      disabled: editForm.disabled,
+    };
     if (editForm.password) body.password = editForm.password;
     const res = await fetch(`/api/users/${editUser.id}`, {
       method: "PATCH",
@@ -126,17 +351,17 @@ export function UsersPanel() {
   };
 
   return (
-    <div className="max-w-2xl space-y-6">
+    <div className="max-w-3xl space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Users</h2>
-          <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">Manage who has access to Loom.</p>
+          <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">Manage accounts, scoped Home Roots, quotas, and privileges.</p>
         </div>
         <button
           id="settings-add-user"
           onClick={() => setShowForm((v) => !v)}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 transition-opacity"
+          className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 transition-opacity shrink-0"
         >
           <Plus size={15} /> Add user
         </button>
@@ -144,9 +369,33 @@ export function UsersPanel() {
 
       {/* Create form */}
       {showForm && (
-        <form onSubmit={handleCreate} className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
+        <form onSubmit={handleCreate} className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-4">
           <h3 className="text-sm font-semibold">New user</h3>
-          <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="text-xs font-medium mb-1.5 block">Account type</label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([
+                ["FAMILY", "Family", "Full / + ACL rules"],
+                ["SCOPED_PARTNER", "Scoped Partner", "1 folder as Home (/)"],
+                ["SCOPED_VIEWER", "Scoped Viewer", "1 folder, read-only"],
+                ["OWNER", "Owner", "Full admin"],
+              ] as const).map(([key, title, desc]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applyPreset(key)}
+                  className={`text-left p-2.5 rounded-lg border transition-colors ${
+                    preset === key ? "border-[hsl(var(--primary))] bg-[hsl(var(--primary)/0.08)]" : "hover:bg-[hsl(var(--accent))]"
+                  }`}
+                >
+                  <p className="text-xs font-semibold">{title}</p>
+                  <p className="text-[11px] text-[hsl(var(--muted-foreground))]">{desc}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="text-xs font-medium mb-1 block">Name</label>
               <input id="new-user-name" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} required className={inputCls} placeholder="Full name" />
@@ -159,14 +408,34 @@ export function UsersPanel() {
               <label className="text-xs font-medium mb-1 block">Password</label>
               <PasswordInput id="new-user-password" value={form.password} onChange={(v) => setForm((f) => ({ ...f, password: v }))} required />
             </div>
-            <div>
-              <label className="text-xs font-medium mb-1 block">Role</label>
-              <select id="new-user-role" value={form.role} onChange={(e) => setForm((f) => ({ ...f, role: e.target.value }))} className={selectCls}>
-                <option value="FAMILY">Family</option>
-                <option value="OWNER">Owner</option>
-              </select>
-            </div>
           </div>
+
+          <PrivilegeFields
+            isOwnerRole={form.role === "OWNER"}
+            homeRootPath={form.homeRootPath}
+            requireRoot={preset === "SCOPED_PARTNER" || preset === "SCOPED_VIEWER"}
+            onPickFolder={async () => {
+              const picked = await pickFolder({ title: "Choose Home folder (Virtual Root)", confirmLabel: "Use", start: form.homeRootPath ?? "" });
+              if (picked !== null) {
+                if (!picked) {
+                  setError("Please select a specific folder (not /) for a Scoped Home Root.");
+                  return;
+                }
+                setError("");
+                setForm((f) => ({ ...f, homeRootPath: picked }));
+              }
+            }}
+            onClearFolder={() => setForm((f) => ({ ...f, homeRootPath: null, quotaGb: "" }))}
+            quotaGb={form.quotaGb}
+            onQuotaGbChange={(v) => setForm((f) => ({ ...f, quotaGb: v }))}
+            canWrite={form.canWrite}
+            onCanWriteChange={(v) => setForm((f) => ({ ...f, canWrite: v }))}
+            canDelete={form.canDelete}
+            onCanDeleteChange={(v) => setForm((f) => ({ ...f, canDelete: v }))}
+            canShare={form.canShare}
+            onCanShareChange={(v) => setForm((f) => ({ ...f, canShare: v }))}
+          />
+
           {error && <p className="text-xs text-[hsl(var(--destructive))]">{error}</p>}
           <div className="flex gap-2 justify-end">
             <button type="button" onClick={() => setShowForm(false)} className="px-3 py-1.5 text-sm rounded-lg hover:bg-[hsl(var(--accent))] transition-colors">Cancel</button>
@@ -182,37 +451,70 @@ export function UsersPanel() {
         {loading ? (
           <div className="flex justify-center py-8"><Loader2 size={20} className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>
         ) : (
-          users.map((user) => (
-            <div key={user.id} className="flex items-center gap-3 px-4 py-3">
-              <div className="w-8 h-8 rounded-full bg-[hsl(var(--primary)/0.12)] flex items-center justify-center shrink-0">
-                <UserCircle2 size={18} className="text-[hsl(var(--primary))]" />
+          users.map((user) => {
+            const isScoped = user.role !== "OWNER" && !!user.homeRootPath;
+            const used = Number(user.usedBytes ?? "0");
+            const quota = user.storageQuotaBytes ? Number(user.storageQuotaBytes) : null;
+            return (
+              <div key={user.id} className={`flex flex-col sm:flex-row sm:items-center gap-3 px-4 py-3 ${user.disabled ? "opacity-65 bg-[hsl(var(--muted)/0.25)]" : ""}`}>
+                <div className="flex items-center gap-3 flex-1 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-[hsl(var(--primary)/0.12)] flex items-center justify-center shrink-0">
+                    <UserCircle2 size={18} className="text-[hsl(var(--primary))]" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="text-sm font-medium truncate">{user.name}</p>
+                      <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${user.role === "OWNER" ? "bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]" : isScoped ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400" : "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"}`}>
+                        {user.role === "OWNER" ? "Owner" : isScoped ? "Scoped" : "Family"}
+                      </span>
+                      {user.disabled && (
+                        <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-400 font-medium">
+                          <Ban size={10} /> Suspended
+                        </span>
+                      )}
+                      {user.role !== "OWNER" && !user.canWrite && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">Read-only</span>
+                      )}
+                      {user.role !== "OWNER" && user.canWrite && !user.canDelete && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">No delete</span>
+                      )}
+                      {user.role !== "OWNER" && !user.canShare && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">No public shares</span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">{user.email}</p>
+                    {isScoped && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-[hsl(var(--muted-foreground))]">
+                        <span className="inline-flex items-center gap-1 font-mono">
+                          <FolderLock size={11} /> Home: {user.homeRootPath}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <HardDrive size={11} /> {quota ? `${formatBytes(used)} / ${formatBytes(quota)}` : `${formatBytes(used)} (no quota)`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {user.role !== "OWNER" && (
+                  <div className="flex items-center gap-1 self-end sm:self-center shrink-0">
+                    <button id={`edit-user-${user.id}`} onClick={() => openEdit(user)} className="p-1.5 rounded-md text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--primary))] hover:bg-[hsl(var(--accent))] transition-colors" title="Edit user">
+                      <Pencil size={14} />
+                    </button>
+                    <button id={`delete-user-${user.id}`} onClick={() => handleDelete(user.id, user.name)} className="p-1.5 rounded-md text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))] hover:bg-[hsl(var(--accent))] transition-colors" title="Delete user">
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium truncate">{user.name}</p>
-                <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">{user.email}</p>
-              </div>
-              <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${user.role === "OWNER" ? "bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]" : "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"}`}>
-                {user.role === "OWNER" ? "Owner" : "Family"}
-              </span>
-              {user.role !== "OWNER" && (
-                <>
-                  <button id={`edit-user-${user.id}`} onClick={() => openEdit(user)} className="p-1.5 rounded-md text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--primary))] hover:bg-[hsl(var(--accent))] transition-colors" title="Edit user">
-                    <Pencil size={14} />
-                  </button>
-                  <button id={`delete-user-${user.id}`} onClick={() => handleDelete(user.id, user.name)} className="p-1.5 rounded-md text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))] hover:bg-[hsl(var(--accent))] transition-colors" title="Delete user">
-                    <Trash2 size={14} />
-                  </button>
-                </>
-              )}
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
       {/* Edit modal */}
       {editUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">
-          <form onSubmit={handleEdit} className="bg-[hsl(var(--card))] border rounded-2xl p-6 w-full max-w-sm shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto">
+          <form onSubmit={handleEdit} className="bg-[hsl(var(--card))] border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 my-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">Edit user</h3>
               <button type="button" onClick={() => setEditUser(null)} className="p-1 rounded-md hover:bg-[hsl(var(--accent))] transition-colors"><X size={16} /></button>
@@ -223,17 +525,18 @@ export function UsersPanel() {
               <p className="text-sm px-3 py-1.5 bg-[hsl(var(--accent)/0.5)] rounded-lg border border-dashed">{editUser.email}</p>
             </div>
 
-            <div>
-              <label className="text-xs font-medium mb-1 block">Display name</label>
-              <input id="edit-user-name" value={editForm.name} onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))} required className={inputCls} placeholder="Full name" />
-            </div>
-
-            <div>
-              <label className="text-xs font-medium mb-1 block">Role</label>
-              <select id="edit-user-role" value={editForm.role} onChange={(e) => setEditForm((f) => ({ ...f, role: e.target.value }))} className={selectCls}>
-                <option value="FAMILY">Family</option>
-                <option value="OWNER">Owner</option>
-              </select>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium mb-1 block">Display name</label>
+                <input id="edit-user-name" value={editForm.name} onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))} required className={inputCls} placeholder="Full name" />
+              </div>
+              <div>
+                <label className="text-xs font-medium mb-1 block">Role</label>
+                <select id="edit-user-role" value={editForm.role} onChange={(e) => setEditForm((f) => ({ ...f, role: e.target.value }))} className={selectCls}>
+                  <option value="FAMILY">Family / Scoped</option>
+                  <option value="OWNER">Owner</option>
+                </select>
+              </div>
             </div>
 
             <div>
@@ -243,6 +546,28 @@ export function UsersPanel() {
               </label>
               <PasswordInput id="edit-user-password" value={editForm.password} onChange={(v) => setEditForm((f) => ({ ...f, password: v }))} />
             </div>
+
+            <PrivilegeFields
+              isOwnerRole={editForm.role === "OWNER"}
+              homeRootPath={editForm.homeRootPath}
+              onPickFolder={async () => {
+                const picked = await pickFolder({ title: "Choose Home folder (Virtual Root)", confirmLabel: "Use", start: editForm.homeRootPath ?? "" });
+                if (picked !== null) {
+                  setEditForm((f) => ({ ...f, homeRootPath: picked || null }));
+                }
+              }}
+              onClearFolder={() => setEditForm((f) => ({ ...f, homeRootPath: null, quotaGb: "" }))}
+              quotaGb={editForm.quotaGb}
+              onQuotaGbChange={(v) => setEditForm((f) => ({ ...f, quotaGb: v }))}
+              canWrite={editForm.canWrite}
+              onCanWriteChange={(v) => setEditForm((f) => ({ ...f, canWrite: v }))}
+              canDelete={editForm.canDelete}
+              onCanDeleteChange={(v) => setEditForm((f) => ({ ...f, canDelete: v }))}
+              canShare={editForm.canShare}
+              onCanShareChange={(v) => setEditForm((f) => ({ ...f, canShare: v }))}
+              disabled={editForm.disabled}
+              onDisabledChange={(v) => setEditForm((f) => ({ ...f, disabled: v }))}
+            />
 
             {editError && <p className="text-xs text-[hsl(var(--destructive))]">{editError}</p>}
 

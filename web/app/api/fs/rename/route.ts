@@ -5,24 +5,26 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { moveItem, parseConflictAction } from "@/lib/file-ops";
-import { normalizeRelPath, parentOf } from "@/lib/fs-guard";
+import { parentOf } from "@/lib/fs-guard";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const body = await readJson<{ sourcePath?: string; newName?: string; action?: string }>(req);
-  const src = normalizeRelPath(body.sourcePath);
-  const acl = await getAcl(user);
-  const result = await moveItem(user, acl, {
+  const src = scope.toRealNonRoot(body.sourcePath, "rename");
+  const result = await moveItem(user, scope.acl, {
     srcRel: src,
     destDirRel: parentOf(src),
     newName: body.newName,
     onConflict: parseConflictAction(body.action),
   });
+  result.path = scope.rewriteOpPath(result.path);
+  if (result.targetRel !== undefined) result.targetRel = scope.rewriteOpPath(result.targetRel);
   const status =
     result.status === "error"
-      ? result.error === "Access denied to source" || result.error === "Access denied to destination"
+      ? /Access denied|disabled|required|workspace root/i.test(result.error ?? "")
         ? 403
         : 400
       : result.status === "conflict"

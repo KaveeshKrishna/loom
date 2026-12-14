@@ -13,6 +13,8 @@ export function useFolder(path: string) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
   const [canWrite, setCanWrite] = useState(true);
+  const [canDelete, setCanDelete] = useState(true);
+  const [canShare, setCanShare] = useState(true);
   const seq = useRef(0);
 
   const load = useCallback(
@@ -20,10 +22,14 @@ export function useFolder(path: string) {
       const my = ++seq.current;
       if (!silent) setLoading(true);
       try {
-        const data = await api<{ children: LNode[]; canWrite?: boolean }>(`/api/files?path=${encodeURIComponent(path)}`);
+        const data = await api<{ children: LNode[]; canWrite?: boolean; canDelete?: boolean; canShare?: boolean }>(
+          `/api/files?path=${encodeURIComponent(path)}`
+        );
         if (my !== seq.current) return;
         setNodes(data.children);
         setCanWrite(data.canWrite !== false);
+        setCanDelete(data.canDelete !== false);
+        setCanShare(data.canShare !== false);
         setError(null);
       } catch (err) {
         if (my !== seq.current) return;
@@ -60,7 +66,7 @@ export function useFolder(path: string) {
     return () => clearInterval(t);
   }, [connected, processing, load]);
 
-  return { nodes, loading, error, canWrite, reload: () => load(true) };
+  return { nodes, loading, error, canWrite, canDelete, canShare, reload: () => load(true) };
 }
 
 /** Sizes of the sub-folders of `path` (one request for all tiles). */

@@ -31,6 +31,7 @@ function daysLeft(expires: string) {
 export default function TrashPage() {
   const { setBreadcrumbs } = useNav();
   const [items, setItems] = useState<TrashEntry[]>([]);
+  const [caps, setCaps] = useState<{ canWrite: boolean; canDelete: boolean }>({ canWrite: true, canDelete: true });
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -39,8 +40,11 @@ export default function TrashPage() {
 
   const load = useCallback(async () => {
     try {
-      const d = await api<{ trashItems: TrashEntry[] }>("/api/fs/trash");
+      const d = await api<{ trashItems: TrashEntry[]; capabilities?: { canWrite?: boolean; canDelete?: boolean } }>("/api/fs/trash");
       setItems(d.trashItems);
+      if (d.capabilities) {
+        setCaps({ canWrite: d.capabilities.canWrite !== false, canDelete: d.capabilities.canDelete !== false });
+      }
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -120,7 +124,7 @@ export default function TrashPage() {
             className="pl-8 pr-3 py-1.5 text-sm rounded-lg bg-[hsl(var(--accent))] border border-transparent focus:border-[hsl(var(--primary)/0.4)] focus:outline-none w-44"
           />
         </div>
-        {items.length > 0 && (
+        {items.length > 0 && caps.canDelete && (
           <button onClick={emptyTrash} className="px-3 py-1.5 rounded-lg text-sm font-medium text-red-600 border border-red-500/30 hover:bg-red-500/10">
             Empty Trash
           </button>
@@ -163,7 +167,7 @@ export default function TrashPage() {
                   <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
                     {item.kind === "VERSION" ? "Saved from" : "From"} {parentOf(item.originalPath) || "Home"}
                     {item.fileNode.size != null && ` · ${formatBytes(Number(item.fileNode.size))}`}
-                    {item.user && ` · by ${item.user.name}`} · {new Date(item.deletedAt).toLocaleDateString()}
+                    {item.user && ` · deleted by ${item.user.name}`} · {new Date(item.deletedAt).toLocaleString()}
                   </p>
                 </div>
                 <span className={cn("hidden sm:flex items-center gap-1 text-xs shrink-0", left <= 2 ? "text-red-500" : "text-[hsl(var(--muted-foreground))]")}>
@@ -175,23 +179,29 @@ export default function TrashPage() {
                     <Loader2 size={16} className="animate-spin text-[hsl(var(--muted-foreground))] mx-2" />
                   ) : (
                     <>
-                      <button onClick={() => restore(item)} className="p-2 rounded-md hover:bg-[hsl(var(--accent))]" title={item.kind === "VERSION" ? "Restore (asks before replacing the current file)" : "Restore"} aria-label="Restore">
-                        <RotateCcw size={16} />
-                      </button>
-                      <button
-                        onClick={async () => {
-                          const dest = await pickFolder({ title: `Restore "${item.fileNode.name}" to…`, confirmLabel: "Restore", start: parentOf(item.originalPath) });
-                          if (dest !== null) restore(item, dest);
-                        }}
-                        className="p-2 rounded-md hover:bg-[hsl(var(--accent))]"
-                        title="Restore to a different folder"
-                        aria-label="Restore to"
-                      >
-                        <FolderInput size={16} />
-                      </button>
-                      <button onClick={() => deleteForever(item)} className="p-2 rounded-md hover:bg-red-500/10 text-red-500" title="Delete forever" aria-label="Delete forever">
-                        <X size={16} />
-                      </button>
+                      {caps.canWrite && (
+                        <>
+                          <button onClick={() => restore(item)} className="p-2 rounded-md hover:bg-[hsl(var(--accent))]" title={item.kind === "VERSION" ? "Restore (asks before replacing the current file)" : "Restore"} aria-label="Restore">
+                            <RotateCcw size={16} />
+                          </button>
+                          <button
+                            onClick={async () => {
+                              const dest = await pickFolder({ title: `Restore "${item.fileNode.name}" to…`, confirmLabel: "Restore", start: parentOf(item.originalPath) });
+                              if (dest !== null) restore(item, dest);
+                            }}
+                            className="p-2 rounded-md hover:bg-[hsl(var(--accent))]"
+                            title="Restore to a different folder"
+                            aria-label="Restore to"
+                          >
+                            <FolderInput size={16} />
+                          </button>
+                        </>
+                      )}
+                      {caps.canDelete && (
+                        <button onClick={() => deleteForever(item)} className="p-2 rounded-md hover:bg-red-500/10 text-red-500" title="Delete forever" aria-label="Delete forever">
+                          <X size={16} />
+                        </button>
+                      )}
                     </>
                   )}
                 </div>

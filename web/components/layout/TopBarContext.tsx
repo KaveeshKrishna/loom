@@ -59,9 +59,28 @@ interface NavState {
   updatePinsForMove: (oldPath: string, newPath: string | null) => void;
 }
 
+export interface UserCapabilities {
+  isOwner: boolean;
+  scoped: boolean;
+  canWrite: boolean;
+  canDelete: boolean;
+  canShare: boolean;
+  scopeVersion: number;
+}
+
+const DEFAULT_USER_CAPS: UserCapabilities = {
+  isOwner: false,
+  scoped: false,
+  canWrite: true,
+  canDelete: true,
+  canShare: true,
+  scopeVersion: 1,
+};
+
 const ViewPrefsContext = createContext<ViewPrefs | null>(null);
 const SearchContext = createContext<SearchState | null>(null);
 const NavContext = createContext<NavState | null>(null);
+const UserCapsContext = createContext<UserCapabilities>(DEFAULT_USER_CAPS);
 
 function read<T>(key: string, fallback: T, valid?: (v: unknown) => boolean): T {
   try {
@@ -82,8 +101,17 @@ function write(key: string, value: unknown) {
   }
 }
 
-export function TopBarProvider({ children, userEmail }: { children: ReactNode; userEmail: string }) {
+export function TopBarProvider({
+  children,
+  userEmail,
+  capabilities = DEFAULT_USER_CAPS,
+}: {
+  children: ReactNode;
+  userEmail: string;
+  capabilities?: UserCapabilities;
+}) {
   const k = (name: string) => `loom-${name}-${userEmail}`;
+  const pinsKey = `loom-pins-${userEmail}-v${capabilities.scopeVersion}`;
 
   // ── view prefs ──
   const [viewMode, setViewModeState] = useState<ViewMode>("grid");
@@ -113,9 +141,9 @@ export function TopBarProvider({ children, userEmail }: { children: ReactNode; u
     setSortKey(sort.key);
     setSortDir(sort.dir);
     setDetailsOpenState(read(k("details"), false));
-    setPins(read<Pin[]>(`loom-pins-${userEmail}`, [], Array.isArray));
+    setPins(read<Pin[]>(pinsKey, [], Array.isArray));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userEmail]);
+  }, [userEmail, pinsKey]);
 
   const setViewMode = useCallback((m: ViewMode) => {
     setViewModeState(m);
@@ -151,10 +179,10 @@ export function TopBarProvider({ children, userEmail }: { children: ReactNode; u
   const togglePin = useCallback((pin: Pin) => {
     setPins((prev) => {
       const next = prev.some((p) => p.id === pin.id) ? prev.filter((p) => p.id !== pin.id) : [...prev, pin];
-      write(`loom-pins-${userEmail}`, next);
+      write(pinsKey, next);
       return next;
     });
-  }, [userEmail]);
+  }, [pinsKey]);
 
   const updatePinsForMove = useCallback((oldPath: string, newPath: string | null) => {
     setPins((prev) => {
@@ -175,10 +203,10 @@ export function TopBarProvider({ children, userEmail }: { children: ReactNode; u
         } else next.push(p);
       }
       if (!changed) return prev;
-      write(`loom-pins-${userEmail}`, next);
+      write(pinsKey, next);
       return next;
     });
-  }, [userEmail]);
+  }, [pinsKey]);
 
   // ── search ──
   const [searchQuery, setSearchQuery] = useState("");
@@ -203,11 +231,13 @@ export function TopBarProvider({ children, userEmail }: { children: ReactNode; u
   );
 
   return (
-    <ViewPrefsContext.Provider value={viewPrefs}>
-      <NavContext.Provider value={nav}>
-        <SearchContext.Provider value={search}>{children}</SearchContext.Provider>
-      </NavContext.Provider>
-    </ViewPrefsContext.Provider>
+    <UserCapsContext.Provider value={capabilities}>
+      <ViewPrefsContext.Provider value={viewPrefs}>
+        <NavContext.Provider value={nav}>
+          <SearchContext.Provider value={search}>{children}</SearchContext.Provider>
+        </NavContext.Provider>
+      </ViewPrefsContext.Provider>
+    </UserCapsContext.Provider>
   );
 }
 
@@ -216,6 +246,7 @@ function need<T>(v: T | null, name: string): T {
   return v;
 }
 
+export const useUserCaps = () => useContext(UserCapsContext);
 export const useViewPrefs = () => need(useContext(ViewPrefsContext), "useViewPrefs");
 export const useSearch = () => need(useContext(SearchContext), "useSearch");
 export const useNav = () => need(useContext(NavContext), "useNav");

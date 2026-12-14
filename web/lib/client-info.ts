@@ -78,8 +78,9 @@ export async function lanInfo(): Promise<LanInfo | null> {
 }
 
 export async function clientInfo(user: SessionUser | null) {
+  const activeUser = user && !user.disabled ? user : null;
   const configuredLanUrl = lanUrl();
-  const lan = user ? await lanInfo() : null;
+  const lan = activeUser ? await lanInfo() : null;
   return {
     product: "loom",
     version: pkg.version,
@@ -98,12 +99,26 @@ export async function clientInfo(user: SessionUser | null) {
       "mkdir.ifExists.v1",
       "network.speedtest.v1",
       "lan.v1",
+      "scope.v1",
     ],
     upload: UPLOAD_LIMITS,
-    // Only for signed-in callers: who they are, and the LAN address (a
-    // private detail of the network) with its certificate authority.
-    user: user ? { id: user.id, name: user.name, email: user.email, role: user.role } : null,
-    deviceId: user?.deviceId ?? null,
+    // Only for signed-in active callers: who they are, their capability flags,
+    // and the LAN address (never the raw server homeRootPath).
+    user: activeUser
+      ? {
+          id: activeUser.id,
+          name: activeUser.name,
+          email: activeUser.email,
+          role: activeUser.role,
+          scoped: activeUser.role !== "OWNER" && Boolean(activeUser.homeRootPath),
+          canWrite: activeUser.role === "OWNER" || activeUser.canWrite,
+          canDelete: activeUser.role === "OWNER" || activeUser.canDelete,
+          canShare: activeUser.role === "OWNER" || activeUser.canShare,
+          storageQuotaBytes: activeUser.storageQuotaBytes?.toString() ?? null,
+          scopeVersion: activeUser.scopeVersion,
+        }
+      : null,
+    deviceId: activeUser?.deviceId ?? null,
     lanConfigured: Boolean(configuredLanUrl && lan),
     lan,
   };

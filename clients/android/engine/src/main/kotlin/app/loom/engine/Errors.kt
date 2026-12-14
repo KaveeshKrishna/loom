@@ -11,6 +11,9 @@ sealed class LoomException(message: String, cause: Throwable? = null) : Exceptio
     /** The server's drive is full. */
     class DiskFull : LoomException("Loom's drive is full")
 
+    /** The signed-in user's storage quota is full. */
+    class QuotaExceeded(message: String) : LoomException(message)
+
     /** The upload session expired or was cancelled on the server: start the file again. */
     class SessionGone : LoomException("The upload expired on the server")
 

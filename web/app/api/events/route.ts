@@ -10,14 +10,14 @@
  * see docs/REVERSE-PROXY.md).
  */
 import { route, requireUser } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
-import { subscribe, type LoomEvent } from "@/lib/events";
+import { getUserScope } from "@/lib/scope";
+import { subscribe, filterEventForScope, type LoomEvent } from "@/lib/events";
 
 export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
-  const acl = await getAcl(user);
+  const scope = await getUserScope(user);
   const encoder = new TextEncoder();
   let cleanup = () => {};
 
@@ -31,14 +31,9 @@ export const GET = route(async (req) => {
         }
       };
       const onEvent = (ev: LoomEvent) => {
-        if (ev.type === "job") {
-          if (ev.job?.userId && ev.job.userId !== user.id && !acl.isOwner) return;
-        } else if (!acl.isOwner && ev.dirs?.length) {
-          const dirs = ev.dirs.filter((d) => acl.canTraverse(d));
-          if (dirs.length === 0) return;
-          ev = { ...ev, dirs };
-        }
-        send(`data: ${JSON.stringify(ev)}\n\n`);
+        const filtered = filterEventForScope(ev, scope);
+        if (!filtered) return;
+        send(`data: ${JSON.stringify(filtered)}\n\n`);
       };
       const unsubscribe = await subscribe(onEvent);
       const ping = setInterval(() => send(`: ping\n\n`), 25_000);

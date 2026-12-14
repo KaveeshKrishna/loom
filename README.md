@@ -13,7 +13,7 @@ It is built around one rule: **your files stay exactly where they are, organized
 **Browsing**
 - Grid and list views that stay fast with tens of thousands of files in one folder.
 - Sort by name, date, size or type, and filter by kind (photos, videos, audio, documents, folders).
-- Library-wide views for Photos, Videos, Audio, Documents, Starred and Recent.
+- Library-wide views for Photos, Videos, Audio, Documents, Starred (personal by default, with an Owner-only view across all accounts) and Recent.
 - Search the current folder or the whole library.
 - A details panel with EXIF data (camera, lens, date taken, GPS location), video resolution and codecs, file health, and recent activity.
 - Live updates: folders refresh on their own when an upload finishes, a thumbnail is ready, or someone else changes something.
@@ -45,13 +45,15 @@ It is built around one rule: **your files stay exactly where they are, organized
 - Download any selection of files and folders as one ZIP, streamed with no size limit.
 
 **Sharing and users**
-- Share links to a file or folder for people without an account, with optional password, expiry and view-only mode. Revocable at any time. Off until the Owner turns it on.
-- Multiple users with two roles, Owner and Family. Family users can be restricted to specific folders. Nobody can sign up on their own.
-- An audit log of every change.
+- Share links to a file or folder for people without an account, with optional password, expiry and view-only mode. Revocable at any time. Off until the Owner turns it on, and controlled per account (`canShare`).
+- Multi-user accounts with **Owner**, **Family**, and **Scoped Workspace** setups:
+  - Lock external collaborators or partners to a dedicated **Home folder (Virtual Root)** such as `Projects/PartnerA` so they treat that folder as `/`, with zero visibility into parent or sibling folders and no host disk size leakage.
+  - Configure optional per-user storage quotas (enforced atomically across uploads, copies, and Trash restores), independent **Write**, **Delete**, and **Share** permissions, folder-level Allow/Deny ACL rules, and instant account suspension (terminating active sessions, paired apps, and public share links immediately).
+- Public sign-up is disabled; all operations are recorded in the audit log.
 
 **Safety**
-- Deleted files go to Trash for 15 days. Restore to the original location or somewhere else, with conflicts handled rather than overwritten.
-- Crash safety: copies, edits and uploads are written to hidden temp files and only put in place when complete. A journal lets Loom finish or undo interrupted operations on the next start.
+- Deleted files go to Trash for 15 days (scope-shared so every user with access to a folder sees items deleted inside it, who deleted them, and when). Restore to the original location or somewhere else, with conflicts and permissions checked rather than overwritten.
+- Crash and security hardening: copies, edits and uploads are written to hidden temp files and swapped into place atomically; archives (such as `.zip` files) are stored inertly and never auto-extracted; path traversal, symlinks outside the library, and network FFmpeg protocols are blocked; and a journal lets Loom finish or undo interrupted operations on the next start.
 - File health: corrupt and unsupported files are flagged on their own page, so you don't confuse them with missing ones.
 - Content deduplication: identical files share one thumbnail, preview and video cache.
 - Idle by default: no filesystem watcher, no scan on startup, no hashing during a rescan, and dynamic hardware auto-optimization (`Auto`, `Eco`, `Balanced`, `Fast` profiles) so lower-power servers stay responsive. Drives can spin down and stay down.

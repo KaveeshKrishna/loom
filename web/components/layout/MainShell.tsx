@@ -4,7 +4,7 @@ import { useState, useLayoutEffect, useEffect, useCallback, type ReactNode } fro
 import { useRouter } from "next/navigation";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
-import { TopBarProvider, useSearch, useNav } from "./TopBarContext";
+import { TopBarProvider, useSearch, useNav, type UserCapabilities } from "./TopBarContext";
 import { ClipboardProvider } from "./ClipboardContext";
 import { UploadProvider } from "./UploadContext";
 import { LiveProvider } from "@/lib/client/live";
@@ -28,6 +28,7 @@ interface MainShellProps {
   userName: string;
   userEmail: string;
   isOwner: boolean;
+  capabilities?: UserCapabilities;
 }
 
 function MainShellInner({ children, userName, userEmail, isOwner }: MainShellProps) {
@@ -150,7 +151,7 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
 export function MainShell(props: MainShellProps) {
   return (
     <LiveProvider>
-      <TopBarProvider userEmail={props.userEmail}>
+      <TopBarProvider userEmail={props.userEmail} capabilities={props.capabilities}>
         <ClipboardProvider>
           <UploadProvider>
             <MainShellInner {...props} />

@@ -30,7 +30,7 @@ import type { Device, Session } from "@prisma/client";
 import { verifyPassword } from "better-auth/crypto";
 import { prisma } from "./prisma";
 import { auth } from "./auth";
-import { HttpError, badRequest, notFound } from "./http-errors";
+import { HttpError, badRequest, forbidden, notFound } from "./http-errors";
 import { publish } from "./events";
 import type { SessionUser } from "./http";
 
@@ -187,9 +187,35 @@ export function deviceJson(d: Device, currentDeviceId?: string | null) {
 }
 
 async function userJson(userId: string) {
-  const u = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true, email: true, role: true } });
-  if (!u) throw notFound("User not found");
-  return u;
+  const u = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      homeRootPath: true,
+      storageQuotaBytes: true,
+      canWrite: true,
+      canDelete: true,
+      canShare: true,
+      disabled: true,
+      scopeVersion: true,
+    },
+  });
+  if (!u || u.disabled) throw forbidden("This account has been disabled by the Owner");
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    scoped: u.role !== "OWNER" && Boolean(u.homeRootPath),
+    canWrite: u.role === "OWNER" || u.canWrite,
+    canDelete: u.role === "OWNER" || u.canDelete,
+    canShare: u.role === "OWNER" || u.canShare,
+    storageQuotaBytes: u.storageQuotaBytes?.toString() ?? null,
+    scopeVersion: u.scopeVersion,
+  };
 }
 
 /** What the app gets once paired. `token` only when the server made it. */
@@ -258,6 +284,7 @@ export async function getPendingPairing(id: string) {
 }
 
 export async function decidePairing(user: SessionUser, id: string, allow: boolean) {
+  if (user.disabled) throw forbidden("This account has been disabled by the Owner");
   rateLimit(`pair-decide|${user.id}`, 30, 10 * 60_000);
   // One atomic transition from pending, so a request can't be decided twice.
   const res = await prisma.devicePairing.updateMany({
@@ -401,6 +428,9 @@ export async function loginDevice(input: Record<string, unknown>, ip: string) {
   if (!user || !storedHash) {
     throw new HttpError(401, "Invalid email or password");
   }
+  if (user.disabled) {
+    throw forbidden("This account has been disabled by the Owner");
+  }
   const ok = await verifyPassword({ hash: storedHash, password }).catch(() => false);
   if (!ok) {
     throw new HttpError(401, "Invalid email or password");
@@ -412,6 +442,7 @@ export async function loginDevice(input: Record<string, unknown>, ip: string) {
 
 /** Register a paired device directly for an already authenticated browser/WebView user. */
 export async function linkDeviceForUser(user: SessionUser, input: Record<string, unknown>, ip: string) {
+  if (user.disabled) throw forbidden("This account has been disabled by the Owner");
   rateLimit(`device-link|${user.id}`, 20, 10 * 60_000);
   const name = cleanDeviceName(input.name);
   const platform = cleanPlatform(input.platform);
@@ -532,6 +563,8 @@ export async function consumeWebLogin(t: string, userAgent: string | null, ip: s
   if (!entry || entry.exp < Date.now()) return false;
   const device = await prisma.device.findUnique({ where: { id: entry.deviceId } });
   if (!device) return false;
+  const owner = await prisma.user.findUnique({ where: { id: device.userId }, select: { disabled: true } });
+  if (!owner || owner.disabled) return false;
 
   const ctx = await auth.$context;
   const expiresIn = ctx.sessionConfig.expiresIn; // seconds

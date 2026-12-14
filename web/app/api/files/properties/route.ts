@@ -6,32 +6,36 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, forbidden, notFound, toJson } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
-import { normalizeRelPath } from "@/lib/fs-guard";
+import { getUserScope } from "@/lib/scope";
 import { folderStats } from "@/lib/file-ops";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
-  const path = normalizeRelPath(req.nextUrl.searchParams.get("path"));
-  const acl = await getAcl(user);
-  if (!acl.canTraverse(path)) throw forbidden();
+  const scope = await getUserScope(user);
+  const realPath = scope.toReal(req.nextUrl.searchParams.get("path"));
+  if (!scope.canBrowse(realPath)) throw forbidden();
 
   const node = await prisma.fileNode.findFirst({
-    where: { relativePath: path, inTrash: false },
+    where: { relativePath: realPath, inTrash: false },
     include: { contentIdentity: { include: { videoCaches: true, thumbnail: true, preview: true } } },
   });
   if (!node) throw notFound();
 
-  let size = node.size ?? BigInt(0);
+  const canReadNode = scope.canRead(node.relativePath);
+  let size = canReadNode ? (node.size ?? BigInt(0)) : BigInt(0);
   let childCount: number | undefined;
   let fileCount: number | undefined;
   let dirCount: number | undefined;
+  let restricted = !canReadNode;
   if (node.type === "DIRECTORY") {
-    const stats = await folderStats(node.relativePath);
-    size = stats.size;
-    fileCount = stats.files;
-    dirCount = stats.dirs;
-    childCount = stats.files + stats.dirs;
+    const stats = await folderStats(node.relativePath, scope.acl);
+    restricted = stats.restricted;
+    if (!stats.restricted) {
+      size = stats.size;
+      fileCount = stats.files;
+      dirCount = stats.dirs;
+      childCount = stats.files + stats.dirs;
+    }
   }
 
   const favorite = await prisma.favorite.findUnique({
@@ -39,36 +43,39 @@ export const GET = route(async (req) => {
     select: { id: true },
   });
 
-  // Recent activity for this exact path (audit details are JSON)
-  const activity = await prisma.$queryRaw<{ action: string; timestamp: Date; userName: string | null }[]>`
-    SELECT a.action, a.timestamp, u.name AS "userName"
-    FROM "audit_logs" a LEFT JOIN "users" u ON u.id = a."userId"
-    WHERE a.details->>'path' = ${node.relativePath}
-       OR a.details->>'dest' = ${node.relativePath}
-       OR a.details->>'finalPath' = ${node.relativePath}
-    ORDER BY a.timestamp DESC LIMIT 10`;
+  // Only show activity when the user actually has read access to this node (never on traversed-only ancestors).
+  const activity = canReadNode
+    ? await prisma.$queryRaw<{ action: string; timestamp: Date; userName: string | null }[]>`
+        SELECT a.action, a.timestamp, u.name AS "userName"
+        FROM "audit_logs" a LEFT JOIN "users" u ON u.id = a."userId"
+        WHERE a.details->>'path' = ${node.relativePath}
+           OR a.details->>'dest' = ${node.relativePath}
+           OR a.details->>'finalPath' = ${node.relativePath}
+        ORDER BY a.timestamp DESC LIMIT 10`
+    : [];
 
-  const video = node.contentIdentity?.videoCaches?.[0];
+  const video = canReadNode ? node.contentIdentity?.videoCaches?.[0] : undefined;
   return NextResponse.json(
     toJson({
       id: node.id,
       name: node.name,
       type: node.type,
       mimeType: node.mimeType,
-      relativePath: node.relativePath,
+      relativePath: scope.toVirtual(node.relativePath) ?? "",
       size: size.toString(),
       childCount,
       fileCount,
       dirCount,
+      restricted,
       modifiedAt: node.modifiedAt,
       indexedAt: node.indexedAt,
-      healthStatus: node.healthStatus,
-      healthError: node.healthError,
-      fastHash: node.contentIdentity?.fastHash,
-      mediaInfo: node.contentIdentity?.mediaInfo ?? null,
-      browserCompatible: node.browserCompatible,
+      healthStatus: canReadNode ? node.healthStatus : "HEALTHY",
+      healthError: canReadNode ? node.healthError : null,
+      fastHash: canReadNode ? node.contentIdentity?.fastHash : undefined,
+      mediaInfo: canReadNode ? (node.contentIdentity?.mediaInfo ?? null) : null,
+      browserCompatible: canReadNode ? node.browserCompatible : null,
       favorite: !!favorite,
-      canWrite: acl.canAccess(node.relativePath),
+      canWrite: scope.canWrite && canReadNode,
       videoDetails: video ? { duration: video.durationSeconds ?? 0 } : null,
       activity,
     })

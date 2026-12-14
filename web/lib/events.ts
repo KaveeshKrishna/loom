@@ -14,6 +14,7 @@
 
 import { Client } from "pg";
 import { prisma } from "./prisma";
+import type { UserScope } from "./scope";
 
 export interface LoomEvent {
   type: "changed" | "job";
@@ -130,5 +131,62 @@ export async function subscribe(listener: Listener): Promise<() => void> {
   await ensureListening().catch((err) => console.warn("[events] LISTEN failed:", err?.message));
   return () => {
     hub.listeners.delete(listener);
+  };
+}
+
+/**
+ * Filter and rewrite an SSE event for a connected user's scope:
+ *  - Owner receives all events untouched.
+ *  - Job events are delivered only to their owner (or Owner).
+ *  - Folder change events strip directories outside ACL/homeRootPath,
+ *    rewrite paths via `scope.toVirtual`, and withhold `nodeIds` or
+ *    `.LoomTrash` pings when no user-visible folder was affected.
+ */
+export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent | null {
+  if (scope.disabled) return null;
+  if (scope.isOwner) return ev;
+
+  if (ev.type === "job") {
+    return ev.job?.userId === scope.userId ? ev : null;
+  }
+
+  if (!ev.dirs || ev.dirs.length === 0) return null;
+
+  const special = new Set<string>();
+  const nonSpecial: string[] = [];
+  let hasTrash = false;
+
+  for (const d of ev.dirs) {
+    if (d === "__devices__" || d === "*") special.add(d);
+    else if (d === ".LoomTrash") hasTrash = true;
+    else nonSpecial.push(d);
+  }
+
+  const visibleDirs: string[] = [];
+  for (const d of nonSpecial) {
+    if (!scope.acl.canTraverse(d)) continue;
+    const v = scope.toVirtual(d);
+    if (v !== null) visibleDirs.push(v);
+  }
+
+  if (visibleDirs.length === 0 && special.size === 0) {
+    // Only refresh Trash when the event itself was solely about Trash
+    // (e.g., Trash purge/expiry) — never leak non-Trash deletions in other folders.
+    if (hasTrash && nonSpecial.length === 0) {
+      return { type: "changed", dirs: [".LoomTrash"], ...(ev.reason ? { reason: ev.reason } : {}) };
+    }
+    return null;
+  }
+
+  const outDirs = [...special, ...visibleDirs];
+  if (hasTrash && (visibleDirs.length > 0 || special.has("*"))) {
+    outDirs.push(".LoomTrash");
+  }
+
+  return {
+    type: "changed",
+    dirs: [...new Set(outDirs)],
+    ...(ev.nodeIds?.length && (visibleDirs.length > 0 || special.has("*")) ? { nodeIds: ev.nodeIds } : {}),
+    ...(ev.reason ? { reason: ev.reason } : {}),
   };
 }

@@ -55,6 +55,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.loom.android.BuildConfig
+import app.loom.android.Format
 import app.loom.android.LoomApp
 import app.loom.android.Notifications
 import app.loom.android.UpdateMode
@@ -103,7 +104,17 @@ fun SettingsScreen(app: LoomApp, onBack: () -> Unit, onSignOut: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(app.config.userName ?: "Signed in", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                listOfNotNull(app.config.userEmail, app.config.serverUrl?.removePrefix("https://")).joinToString(" · "),
+                                listOfNotNull(
+                                    app.config.userEmail,
+                                    if (app.config.scoped) "Scoped workspace" else null,
+                                    when {
+                                        !app.config.canWrite -> "Read-only"
+                                        !app.config.canDelete -> "Upload-only (no delete)"
+                                        else -> null
+                                    },
+                                    app.config.storageQuotaBytes?.let { "Quota ${Format.bytes(it)}" },
+                                    app.config.serverUrl?.removePrefix("https://"),
+                                ).joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

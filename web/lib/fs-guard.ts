@@ -17,7 +17,7 @@
  */
 
 import path from "path";
-import { badRequest } from "./http";
+import { badRequest } from "./http-errors";
 import { resolveAndValidate, assertNotInternalPath } from "./path-security";
 import { isLoomTempName } from "./fs-journal";
 
@@ -30,7 +30,7 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 export function normalizeRelPath(input: unknown): string {
   if (input == null || input === "" || input === "/") return "";
   if (typeof input !== "string") throw badRequest("Path must be a string");
-  if (CONTROL_CHARS.test(input)) throw badRequest("Path contains invalid characters");
+  if (CONTROL_CHARS.test(input) || input.includes("\\")) throw badRequest("Path contains invalid characters");
   const segments = input.split("/").filter((s) => s && s !== ".");
   for (const seg of segments) {
     if (seg === "..") throw badRequest("Invalid path");
@@ -47,7 +47,7 @@ export function validateName(input: unknown): string {
   const name = input;
   if (!name.trim()) throw badRequest("Name can't be empty");
   if (name === "." || name === "..") throw badRequest("That name isn't allowed");
-  if (name.includes("/")) throw badRequest("Names can't contain /");
+  if (name.includes("/") || name.includes("\\")) throw badRequest("Names can't contain / or \\");
   if (CONTROL_CHARS.test(name)) throw badRequest("Name contains invalid characters");
   if (Buffer.byteLength(name, "utf8") > 255) throw badRequest("Name is too long");
   if (INTERNAL_NAMES.has(name) || isLoomTempName(name)) throw badRequest("That name is reserved for Loom");

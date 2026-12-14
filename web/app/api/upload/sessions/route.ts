@@ -18,23 +18,27 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
+import { getUserScope } from "@/lib/scope";
 import { createUploadSession, sessionJson, cancelUpload, UNFINISHED } from "@/lib/uploads";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
   const body = await readJson(req);
+  const scope = await getUserScope(user);
   const session = await createUploadSession(user, body);
-  return NextResponse.json(sessionJson(session), { status: 201 });
+  return NextResponse.json(sessionJson(session, scope), { status: 201 });
 });
 
 export const GET = route(async () => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const sessions = await prisma.uploadSession.findMany({
     where: { userId: user.id, deviceId: user.deviceId ?? null, expiresAt: { gt: new Date() }, ...UNFINISHED },
     orderBy: { createdAt: "desc" },
     take: 500,
   });
-  return NextResponse.json({ sessions: sessions.map(sessionJson) });
+  const visible = sessions.filter((s) => scope.toVirtual(s.destDir) !== null);
+  return NextResponse.json({ sessions: visible.map((s) => sessionJson(s, scope)) });
 });
 
 export const DELETE = route(async (req) => {

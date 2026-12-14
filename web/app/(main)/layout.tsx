@@ -10,14 +10,35 @@ export default async function MainLayout({ children }: { children: React.ReactNo
 
   const user = await prisma.user.findUnique({
     where: { email: session.user.email! },
+    select: {
+      name: true,
+      email: true,
+      role: true,
+      homeRootPath: true,
+      canWrite: true,
+      canDelete: true,
+      canShare: true,
+      disabled: true,
+      scopeVersion: true,
+    },
   });
   if (!user) redirect("/login");
+  if (user.disabled) redirect("/login?disabled=1");
 
+  const isOwner = user.role === "OWNER";
   return (
     <MainShell
       userName={user.name}
       userEmail={user.email}
-      isOwner={user.role === "OWNER"}
+      isOwner={isOwner}
+      capabilities={{
+        isOwner,
+        scoped: !isOwner && Boolean(user.homeRootPath),
+        canWrite: isOwner || user.canWrite,
+        canDelete: isOwner || user.canDelete,
+        canShare: isOwner || user.canShare,
+        scopeVersion: user.scopeVersion,
+      }}
     >
       {children}
     </MainShell>

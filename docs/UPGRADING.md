@@ -70,6 +70,10 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 2.4.0
+
+No manual steps: `./scripts/update.sh`. An additive migration (`20261214000000_scoped_roots_and_privileges`) adds optional user workspace confinement (`homeRootPath`), storage quota limits (`storageQuotaBytes`), granular capability flags (`canWrite`, `canDelete`, `canShare`, `disabled`, `scopeVersion`), and an index on `trash_items(originalPath)`. Rollback to 2.3.x remains safe. Existing accounts keep full defaults (`homeRootPath = null`, `canWrite = canDelete = canShare = true`, unlimited quota) until edited in **Settings → Users**.
+
 ### 2.3.0
 
 No manual steps: `./scripts/update.sh`. An additive migration adds `upload_sessions.batchId` and the `upload_batch_artifacts` table for pause-first Keep-vs-Wipe cancel cleanup (rollback to 2.2.3 still works). Both fresh installs and upgraded servers automatically tune scanner concurrency and HLS transcoding to CPU/RAM (`Auto` default; configurable in **Settings → Scanner**) and defer heavy thumbnail generation while uploads are active.

@@ -51,6 +51,9 @@ export const GET = route<{ params: Promise<{ fileNodeId: string; segments: strin
   }
 
   const index = parseInt(filename.slice(8, -4), 10);
+  const duration = await getOrProbeDuration(ci, abs);
+  const maxIndex = duration ? Math.max(0, Math.ceil(duration / 6)) : 0;
+  if (!duration || index < 0 || index > maxIndex) throw badRequest("Invalid segment index");
   const segPath = getSegmentPath(ci, index);
   recordActivity(ci, index);
   if (!(await stat(segPath).catch(() => null))) {

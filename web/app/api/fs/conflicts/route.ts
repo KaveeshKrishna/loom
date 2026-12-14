@@ -14,14 +14,14 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { previewTransfer, previewUpload } from "@/lib/transfer";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
   const body = await readJson<{ op?: string; sourcePaths?: unknown; destDir?: unknown; files?: unknown }>(req);
-  const acl = await getAcl(user);
-  if (body.op === "upload") return NextResponse.json(await previewUpload(acl, body.destDir, body.files));
-  if (body.op === "copy" || body.op === "move") return NextResponse.json(await previewTransfer(acl, body.op, body.sourcePaths, body.destDir));
+  const scope = await getUserScope(user);
+  if (body.op === "upload") return NextResponse.json(await previewUpload(scope, body.destDir, body.files));
+  if (body.op === "copy" || body.op === "move") return NextResponse.json(await previewTransfer(scope, body.op, body.sourcePaths, body.destDir));
   throw badRequest("op must be copy, move or upload");
 });

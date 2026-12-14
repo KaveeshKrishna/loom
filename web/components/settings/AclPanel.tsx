@@ -3,8 +3,8 @@
 import { useEffect, useState } from "react";
 import { Plus, Trash2, Loader2, ShieldCheck, ShieldX, X, Pencil } from "lucide-react";
 
-interface AclRule { id: string; path: string; allow: boolean; user: { id: string; name: string; email: string }; }
-interface User { id: string; name: string; email: string; role: string; }
+interface AclRule { id: string; path: string; allow: boolean; user: { id: string; name: string; email: string; homeRootPath?: string | null }; }
+interface User { id: string; name: string; email: string; role: string; homeRootPath?: string | null; }
 interface Entry { id?: string; path: string; allow: string; }
 
 const inputCls = "w-full px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border focus:outline-none focus:border-[hsl(var(--primary)/0.4)]";
@@ -110,6 +110,8 @@ export function AclPanel() {
     load();
   };
 
+  const selectedUserObj = users.find((u) => u.id === selectedUser);
+
   const grouped = rules.reduce((acc, rule) => {
     const key = rule.user.id;
     if (!acc[key]) acc[key] = { user: rule.user, rules: [] };
@@ -144,9 +146,16 @@ export function AclPanel() {
             <select id="acl-user" value={selectedUser} onChange={(e) => setSelectedUser(e.target.value)} required className={selectCls}>
               <option value="">Select user…</option>
               {users.map((u) => (
-                <option key={u.id} value={u.id}>{u.name} ({u.email})</option>
+                <option key={u.id} value={u.id}>
+                  {u.name} ({u.email}){u.homeRootPath ? ` — Home: ${u.homeRootPath}` : ""}
+                </option>
               ))}
             </select>
+            {selectedUserObj?.homeRootPath && (
+              <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1">
+                Scoped account: this user only sees inside <code className="font-mono">{selectedUserObj.homeRootPath}</code>. Any optional rule path must start under <code className="font-mono">{selectedUserObj.homeRootPath}/...</code>.
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -209,7 +218,14 @@ export function AclPanel() {
             <div key={user.id} className="border rounded-xl overflow-hidden">
               <div className="flex items-center justify-between px-4 py-2.5 bg-[hsl(var(--accent)/0.5)] border-b">
                 <div>
-                  <p className="text-sm font-medium">{user.name}</p>
+                  <p className="text-sm font-medium">
+                    {user.name}
+                    {user.homeRootPath && (
+                      <span className="ml-2 text-[11px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+                        Home: {user.homeRootPath}
+                      </span>
+                    )}
+                  </p>
                   <p className="text-xs text-[hsl(var(--muted-foreground))]">{user.email}</p>
                 </div>
                 <button

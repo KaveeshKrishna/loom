@@ -58,7 +58,22 @@ export function SettingsView() {
         <h1 className="font-[family-name:var(--font-display)] text-xl font-semibold">Settings</h1>
 
         <Card title="Account">
-          <Field label={app.user ? app.user.name : "Not signed in"} hint={app.user ? `${app.user.email} · ${app.serverUrl ?? ""}` : app.serverUrl ?? ""}>
+          <Field
+            label={app.user ? app.user.name : "Not signed in"}
+            hint={
+              app.user
+                ? [
+                    app.user.email,
+                    app.user.scoped ? "Scoped workspace" : null,
+                    app.user.canWrite === false ? "Read-only" : app.user.canDelete === false ? "Upload-only (no delete)" : null,
+                    app.user.storageQuotaBytes ? `Quota ${bytes(Number(app.user.storageQuotaBytes))}` : null,
+                    app.serverUrl,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : app.serverUrl ?? ""
+            }
+          >
             <Button size="sm" onClick={() => api.signOut()}>
               <LogOut size={14} /> Sign out
             </Button>

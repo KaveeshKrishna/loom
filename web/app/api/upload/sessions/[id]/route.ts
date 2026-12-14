@@ -14,20 +14,27 @@
  * DELETE /api/upload/sessions/:id              → cancel and discard
  */
 import { NextResponse } from "next/server";
-import { route, requireUser, badRequest } from "@/lib/http";
+import { route, requireUser, badRequest, forbidden } from "@/lib/http";
+import { getUserScope } from "@/lib/scope";
+import { joinRel } from "@/lib/fs-guard";
 import { getOwnSession, writeChunk, writeChunkAt, finalizeUpload, cancelUpload, sessionJson, parseUploadConflict } from "@/lib/uploads";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 export const GET = route<Ctx>(async (_req, { params }) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const session = await getOwnSession(user, (await params).id);
-  return NextResponse.json(sessionJson(session));
+  return NextResponse.json(sessionJson(session, scope));
 });
 
 export const PUT = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const session = await getOwnSession(user, (await params).id);
+  if (!scope.canWriteFileOrChild(joinRel(session.destDir, session.relativePath))) {
+    throw forbidden("Write permission was revoked for this upload");
+  }
   const sha = req.headers.get("x-chunk-sha256");
   if (sha && !/^[a-f0-9]{64}$/i.test(sha)) throw badRequest("Invalid X-Chunk-SHA256");
   const lenHeader = req.headers.get("content-length");

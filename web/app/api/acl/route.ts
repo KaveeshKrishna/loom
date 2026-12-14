@@ -9,13 +9,14 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, notFound } from "@/lib/http";
 import { normalizeAclPath } from "@/lib/acl";
+import { isSameOrDescendant } from "@/lib/fs-guard";
 
 export const GET = route(async (req) => {
   await requireOwner();
   const userId = req.nextUrl.searchParams.get("userId");
   const rules = await prisma.aclRule.findMany({
     where: userId ? { userId } : undefined,
-    include: { user: { select: { id: true, name: true, email: true } } },
+    include: { user: { select: { id: true, name: true, email: true, homeRootPath: true } } },
     orderBy: [{ userId: "asc" }, { path: "asc" }],
   });
   return NextResponse.json({ rules });
@@ -27,10 +28,17 @@ export const POST = route(async (req) => {
   if (typeof userId !== "string" || typeof path !== "string" || typeof allow !== "boolean") {
     throw badRequest("userId, path, and allow are required");
   }
-  if (path.split("/").includes("..")) throw badRequest("Invalid path");
-  const target = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+  if (path.includes("..") || path.includes("\\")) throw badRequest("Invalid path");
+  const target = await prisma.user.findUnique({ where: { id: userId }, select: { role: true, homeRootPath: true } });
   if (!target) throw notFound("User not found");
+  if (target.role === "OWNER") throw badRequest("Owner accounts ignore permission rules");
   const normalized = normalizeAclPath(path);
+  if (target.homeRootPath) {
+    const home = normalizeAclPath(target.homeRootPath);
+    if (!isSameOrDescendant(normalized, home)) {
+      throw badRequest(`Rule path must sit inside this user's scoped Home Root (${home})`);
+    }
+  }
 
   const rule = await prisma.$transaction(async (tx) => {
     if (typeof id === "string") {

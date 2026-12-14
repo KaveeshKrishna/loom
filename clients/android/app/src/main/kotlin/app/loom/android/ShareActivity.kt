@@ -63,7 +63,7 @@ class ShareActivity : ComponentActivity() {
                             }
                         }
                         else -> Box(Modifier.safeDrawingPadding()) {
-                            DestinationPicker(engine, app.config.lastFolder, Format.items(uris.size), onCancel = ::finish) { dest ->
+                            DestinationPicker(engine, app.config.lastFolder, Format.items(uris.size), accountCanWrite = app.config.canWrite, onCancel = ::finish) { dest ->
                                 upload(app, dest, uris)
                             }
                         }

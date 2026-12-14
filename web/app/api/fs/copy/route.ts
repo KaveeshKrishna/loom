@@ -11,20 +11,23 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { validateTransfer, parseFileAction, parseDecisions } from "@/lib/transfer";
 import { startCopyJob } from "@/lib/copy-jobs";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const body = await readJson<{ sourcePaths?: unknown; destDir?: unknown; decisions?: unknown; defaultAction?: unknown; action?: unknown }>(req);
-  const acl = await getAcl(user);
-  const { destDir, sources } = await validateTransfer(acl, body.sourcePaths, body.destDir);
-  const job = await startCopyJob(user, acl, {
+  const decisions = parseDecisions(body.decisions);
+  const defaultAction = parseFileAction(body.defaultAction ?? body.action);
+  const hasReplace = defaultAction === "replace" || Object.values(decisions).includes("replace");
+  const { destDir, sources } = await validateTransfer(scope, body.sourcePaths, body.destDir, hasReplace);
+  const job = await startCopyJob(user, scope, {
     sources,
     destDir,
-    decisions: parseDecisions(body.decisions),
-    defaultAction: parseFileAction(body.defaultAction ?? body.action),
+    decisions,
+    defaultAction,
   });
   return NextResponse.json(job, { status: 202 });
 });

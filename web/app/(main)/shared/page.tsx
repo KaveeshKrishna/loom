@@ -13,14 +13,16 @@ export default function SharedPage() {
   const { setBreadcrumbs } = useNav();
   const [links, setLinks] = useState<ShareLinkRow[] | null>(null);
   const [enabled, setEnabled] = useState(true);
+  const [canShare, setCanShare] = useState(true);
   const [canViewAll, setCanViewAll] = useState(false);
   const [viewAll, setViewAll] = useState(false);
   useEffect(() => setBreadcrumbs([{ label: "Shared links", href: "/shared" }]), [setBreadcrumbs]);
   const load = useCallback(async () => {
     try {
-      const d = await api<{ enabled: boolean; canViewAll?: boolean; links: ShareLinkRow[] }>(`/api/shares${viewAll ? "?all=1" : ""}`);
+      const d = await api<{ enabled: boolean; canShare?: boolean; canViewAll?: boolean; links: ShareLinkRow[] }>(`/api/shares${viewAll ? "?all=1" : ""}`);
       setLinks(d.links);
       setEnabled(d.enabled);
+      setCanShare(d.canShare !== false);
       setCanViewAll(Boolean(d.canViewAll));
     } catch (e) {
       toast.error((e as Error).message);
@@ -62,7 +64,8 @@ export default function SharedPage() {
           </div>
         )}
       </div>
-      {!enabled && <p className="text-sm text-amber-600">Sharing is currently turned off by the Owner, so none of these links work right now.</p>}
+      {!canShare && <p className="text-sm text-amber-600">Creating new share links is disabled for your account.</p>}
+      {canShare && !enabled && <p className="text-sm text-amber-600">Sharing is currently turned off by the Owner, so none of these links work right now.</p>}
       {!links ? (
         <div className="flex justify-center py-16"><Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>
       ) : (

@@ -99,6 +99,7 @@ class LoomApp : Application(), Configuration.Provider {
                 config.instanceId = updated.instanceId
                 config.lanConfig = updated.lan
             },
+            onUserUpdated = { u -> config.applyUserInfo(u) },
         )
         _engine.value = e
         observe(e)

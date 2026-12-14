@@ -102,12 +102,32 @@ pub struct LanInfo {
     pub ca_sha256: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_scope_version() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserInfo {
     pub id: String,
     pub name: String,
     pub email: String,
     pub role: String,
+    #[serde(default)]
+    pub scoped: bool,
+    #[serde(default = "default_true")]
+    pub can_write: bool,
+    #[serde(default = "default_true")]
+    pub can_delete: bool,
+    #[serde(default = "default_true")]
+    pub can_share: bool,
+    #[serde(default)]
+    pub storage_quota_bytes: Option<String>,
+    #[serde(default = "default_scope_version")]
+    pub scope_version: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -807,7 +827,15 @@ fn classify(status: StatusCode, body: &serde_json::Value) -> Error {
     let msg = body.get("error").and_then(|e| e.as_str()).map(String::from);
     match status.as_u16() {
         401 => Error::SignedOut,
-        507 => Error::DiskFull,
+        507 => {
+            let is_quota = body.get("quotaExceeded").and_then(|v| v.as_bool()) == Some(true)
+                || msg.as_deref().map(|m| m.to_ascii_lowercase().contains("quota")).unwrap_or(false);
+            if is_quota {
+                Error::QuotaExceeded(msg.unwrap_or_else(|| "Storage quota exceeded".into()))
+            } else {
+                Error::DiskFull
+            }
+        }
         408 | 425 | 429 => Error::Transient(msg.unwrap_or_else(|| "Loom is busy".into())),
         500..=599 => Error::Transient(msg.unwrap_or_else(|| format!("Loom isn't answering properly ({status})"))),
         _ => Error::Permanent(format!("{} {}", status.as_u16(), msg.unwrap_or_else(|| status.canonical_reason().unwrap_or("error").to_string()))),

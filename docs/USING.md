@@ -67,7 +67,7 @@ Click a file to open the viewer. The filmstrip at the bottom shows the other fil
 - **Search** covers the current folder and its sub-folders. The globe button searches your whole library. Exact and prefix matches come first.
 - **Sorting.** The sort button in the toolbar sorts by name, date, size or type. In list view you can also click the column headers.
 - **Filters.** The chips in the toolbar (Photos, Videos, Audio, Documents, Folders) filter what you see.
-- **Library-wide views.** Photos, Videos, Audio, Documents, Starred and Recent in the sidebar cover your whole library, regardless of folder.
+- **Library-wide views.** Photos, Videos, Audio, Documents, Starred and Recent in the sidebar cover your whole accessible library, regardless of folder. **Starred** is private to your own account by default; Owners have a switch (**My starred** / **All users' starred**) to inspect what other accounts have starred.
 
 ## Share links
 
@@ -76,7 +76,7 @@ Right-click a file or folder and choose **Share link…** to create a link anyon
 - **Options.** An expiry (1 day to never), an optional password, and whether visitors may download. The link is copied to your clipboard as soon as it's created.
 - **What visitors can do.** Browse a shared folder, preview photos, browser-playable videos, audio and PDFs, and download single files or everything as a ZIP (if downloads are allowed).
 - **Managing links.** **Shared links** in the sidebar lists the links you've made (and Owners can toggle between **My links** and **All users' links**). You can pause/re-enable or delete links there, or manage everything globally in **Settings → Sharing**. Links keep working when an item is renamed or moved, and pause while it's in Trash.
-- **Who can share.** Sharing is off by default. Once the Owner turns it on in **Settings → Sharing**, any signed-in user can share items they can fully access (a Family user can't share a folder with a denied sub-folder inside it). Turning sharing off disables every link at once.
+- **Who can share.** Sharing is off by default. Once the Owner turns it on in **Settings → Sharing**, accounts whose **Can create public share links** permission is enabled can share items they can fully access (an unscoped Family user can't share a folder with a denied sub-folder inside it; Scoped accounts default to share links off unless enabled by the Owner). Turning sharing off globally disables every link at once.
 
 ## Devices and apps
 
@@ -88,26 +88,26 @@ The Owner sees everyone's devices and sessions and can remove any of them.
 
 ## Trash
 
-Deleted items stay in Trash for 15 days, then they're deleted for good. From Trash you can:
+Deleted items stay in Trash for 15 days, then they're deleted for good. Each Trash row shows who deleted the item and the deletion date and time. From Trash you can:
 
-- **Restore** an item to where it was. If the original folder no longer exists, it's recreated.
-- **Restore to…** a different folder.
-- **Delete forever.**
+- **Restore** an item to where it was (requires write permission and available quota). If the original folder no longer exists, it's recreated.
+- **Restore to…** a different writable folder.
+- **Delete forever** or **Empty Trash** (requires delete permission; for non-Owners, Empty Trash permanently removes only items inside folders you can access).
 
-If something already exists at the original location, Loom asks what to do (Keep both or Replace) for every conflict, not just the first. Family users see and restore only what they deleted themselves; the Owner sees everything.
+If something already exists at the original location, Loom asks what to do (Keep both or Replace, if allowed to delete) for every conflict, not just the first. Trash visibility follows folder access: the Owner sees everything, while Family and Scoped accounts see all trashed items originating inside folders they have permission to view (including items deleted inside that workspace by the Owner or collaborators).
 
 ## Details and storage
 
 The sliders button in the toolbar (or Alt + Enter) opens the details panel: size, location, dates, the camera and date taken for photos, resolution and codecs for videos, the GPS location (linked to OpenStreetMap), file health, and recent activity.
 
-The storage meter at the bottom of the sidebar shows how full the drive is. The Owner gets a breakdown by type in **Settings → Storage**.
+The storage meter at the bottom of the sidebar adapts to your account: Owners and unscoped accounts see the server drive's usage (with a type breakdown in **Settings → Storage**), scoped accounts with a quota see `X of Y used`, and unlimited scoped accounts see only their workspace's `X used` (keeping host disk capacity private).
 
 ## For the Owner
 
 | Where | What it does |
 |---|---|
-| Settings → Users | Create accounts and change roles and passwords. Nobody can sign up on their own. The last Owner can't be demoted or deleted. |
-| Settings → Permissions | Restrict Family users to certain folders. For example, deny `/` and allow `Photos` to limit someone to one folder. |
+| Settings → Users | Create **Family**, **Scoped Partner**, **Scoped Viewer**, or **Owner** accounts; lock external accounts to a single **Home folder (Virtual Root)** so parent/sibling directories are hidden; set optional **Storage quotas**; toggle **Write/Edit**, **Delete/Trash**, and **Share** permissions independently; and suspend/re-enable accounts immediately. The last Owner can't be demoted, scoped, suspended, or deleted, and Loom prevents trashing a folder while an active account is anchored beneath it. |
+| Settings → Permissions | Add fine-grained folder Allow/Deny rules for non-Owner accounts (scoped accounts can only have rules inside their Home folder). |
 | Settings → Scanner | Scan Now picks up files added or changed outside Loom, choose the **Hardware Profile** (`Auto` / `Eco` / `Balanced` / `Fast`), see upload-deferred processing status or trigger **Process now**, and view cache sizes. |
 | Settings → Network | Check whether you are reaching Loom directly on your Home Network (LAN) vs. Internet and run a zero-disk latency & upload/download speed test. |
 | Settings → Sharing | Turn share links on or off for everyone, and see or delete every link. |

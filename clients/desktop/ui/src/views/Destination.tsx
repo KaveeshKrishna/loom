@@ -4,8 +4,8 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronRight, Folder, FolderPlus, Home, Loader2, Clock, FileText } from "lucide-react";
-import { api, listen, type FolderListing, type OnConflict, type PendingUpload } from "../lib/ipc";
+import { ChevronRight, Folder, FolderPlus, Home, Loader2, Clock, FileText, Lock } from "lucide-react";
+import { api, listen, type AppUser, type FolderListing, type OnConflict, type PendingUpload } from "../lib/ipc";
 import { Button, Select, cx } from "../components/ui";
 import { folderLabel } from "../lib/format";
 
@@ -26,11 +26,12 @@ export function Destination() {
   const [error, setError] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [appUser, setAppUser] = useState<AppUser | null>(null);
 
   const openSeq = useRef(0);
   const initialized = useRef(false);
 
-  const open = useCallback(async (p: string) => {
+  const open = useCallback(async (p: string, fallbackToRoot = false) => {
     const seq = ++openSeq.current;
     setLoading(true);
     setError(null);
@@ -41,6 +42,9 @@ export function Destination() {
       setPath(p);
     } catch (e) {
       if (openSeq.current !== seq) return;
+      if (fallbackToRoot && p) {
+        return open("", false);
+      }
       setError(String(e));
     } finally {
       if (openSeq.current === seq) setLoading(false);
@@ -53,10 +57,11 @@ export function Destination() {
         setPending(p);
         if (!initialized.current) {
           initialized.current = true;
-          open(p?.destDir ?? "");
+          open(p?.destDir ?? "", true);
         }
       });
     load();
+    api.appState().then((s) => setAppUser(s.user));
     api.recentDestinations().then(setRecent);
     const off = listen("pending-upload", load);
     return () => {
@@ -67,6 +72,8 @@ export function Destination() {
   const crumbs = path ? path.split("/") : [];
   const names = pending?.names ?? [];
   const title = pending ? (pending.count === 1 ? `Upload “${names[0]}”` : `Upload ${pending.count.toLocaleString()} items`) : "Upload to Loom";
+  const accountReadOnly = appUser?.canWrite === false;
+  const folderReadOnly = accountReadOnly || listing?.canWrite === false;
 
   const createFolder = async () => {
     const name = naming?.trim();
@@ -127,9 +134,11 @@ export function Destination() {
             </span>
           ))}
           <div className="flex-1" />
-          <button onClick={() => setNaming("")} className="flex h-7 shrink-0 items-center gap-1.5 rounded px-2 text-[13px] hover:bg-[hsl(var(--accent))]">
-            <FolderPlus size={14} /> New folder
-          </button>
+          {!folderReadOnly && (
+            <button onClick={() => setNaming("")} className="flex h-7 shrink-0 items-center gap-1.5 rounded px-2 text-[13px] hover:bg-[hsl(var(--accent))]">
+              <FolderPlus size={14} /> New folder
+            </button>
+          )}
         </nav>
         <div className="min-h-0 flex-1 overflow-y-auto py-1">
           {naming != null && (
@@ -179,12 +188,18 @@ export function Destination() {
         </span>
         <Select label="If a file with the same name is already there" value={policy} onChange={setPolicy} options={POLICIES} />
       </div>
+      {folderReadOnly && (
+        <p className="flex items-center gap-1.5 px-5 pt-2 text-xs text-[hsl(var(--muted-foreground))]">
+          <Lock size={12} className="shrink-0" />
+          {accountReadOnly ? "This account is read-only and cannot upload files." : "You can't add files here. Choose another folder you can change."}
+        </p>
+      )}
       <footer className="flex items-center justify-end gap-2 px-5 py-4">
         <Button onClick={() => api.cancelPendingUpload()}>Cancel</Button>
         <Button
           variant="primary"
-          disabled={busy || !pending || listing?.canWrite === false}
-          title={listing?.canWrite === false ? "You can't upload into this folder" : undefined}
+          disabled={busy || !pending || folderReadOnly}
+          title={folderReadOnly ? "You can't upload into this folder" : undefined}
           onClick={async () => {
             setBusy(true);
             setError(null);

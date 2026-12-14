@@ -147,11 +147,16 @@ export async function resolveShare(token: string): Promise<ResolvedShare> {
   if (!/^[A-Za-z0-9_-]{20,100}$/.test(token)) throw notFound("This link doesn't exist or has expired");
   const link = await prisma.shareLink.findUnique({
     where: { tokenHash: hashToken(token) },
-    include: { fileNode: true, createdBy: { select: { id: true, role: true } } },
+    include: {
+      fileNode: true,
+      createdBy: { select: { id: true, role: true, homeRootPath: true, canShare: true, disabled: true } },
+    },
   });
   const gone = notFound("This link doesn't exist or has expired");
   if (!link || link.revokedAt || (link.expiresAt && link.expiresAt < new Date())) throw gone;
   if (!link.fileNode || link.fileNode.inTrash) throw gone;
+  if (link.createdBy.disabled) throw gone;
+  if (link.createdBy.role !== "OWNER" && !link.createdBy.canShare) throw gone;
   if (!(await isSharingEnabled())) throw gone;
   const acl = await getAcl(link.createdBy);
   if (!acl.canAccessTree(link.fileNode.relativePath)) throw gone;

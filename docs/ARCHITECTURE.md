@@ -147,19 +147,21 @@ The output is 8-bit H.264, at most 1080p, with stereo AAC, which plays in every 
 Deletes aren't immediate. A deleted item is moved into `/media/.LoomTrash/` (which the scanner skips), and its `FileNode` gets `inTrash = true` while keeping everything needed to restore it. Items are purged 15 days after deletion by the hourly housekeeping.
 
 - Restoring to a path that something else now occupies stops with a conflict. The user then chooses **Keep both** (restored under a free name) or **Replace** (the current item goes to Trash first). Several items with conflicts are each asked about.
-- If the original folder no longer exists, it's recreated. Items can also be restored to a different folder.
-- Family users see and restore only what they deleted; the Owner sees everything.
-- Replacing a file and saving a text edit also put the old version in Trash, so nothing Loom does is irreversible for 15 days.
+- If the original folder no longer exists, it's recreated (within the caller's allowed workspace and quota). Items can also be restored to a different writable folder.
+- Trash visibility is **scope-shared**: the Owner sees everything across the server along with who deleted it (`deleted by Name`) and when (`deletedAt`), while non-Owners see all trashed items originating inside folders they have access to (even if deleted by another collaborator or the Owner). **Empty Trash** and **Delete forever** require delete permission (`canDelete`), and for non-Owners delete only items inside their accessible scope.
+- Replacing a file and saving a text edit also put the old version in Trash (requiring `canDelete` on replacements), so nothing Loom does is irreversible for 15 days.
 
 ## Changing files safely
 
 Every change Loom makes to your files goes through `web/lib/file-ops.ts`: rename, move, copy, trash, restore and new folder.
 
-- Names and paths are validated (`web/lib/fs-guard.ts`), and permission checks run on the normalized path, so tricks like `Allowed/../Private` or a name containing `/` are rejected.
-- Nothing is overwritten in place. "Replace" always moves the existing item to Trash first.
+- Names and paths are validated (`web/lib/fs-guard.ts` and `web/lib/path-security.ts`), resolving realpaths across parent ancestors even for newly created paths, refusing null bytes, backslashes, `..` traversal, and symlinks outside the library (`lstat`).
+- Archives such as `.zip` uploads are stored inertly as ordinary files and never extracted on the server; outbound streaming ZIP downloads (`web/lib/zip.ts`) enforce per-user and global concurrency slots, entry caps, total byte limits, deflate memory budgets, and immediate abort cleanup.
+- FFmpeg and FFprobe media commands run with `-nostdin` and `-protocol_whitelist file,pipe`, blocking any network or playlist SSRF vectors from untrusted media files.
+- Nothing is overwritten in place. "Replace" always moves the existing item to Trash first (and requires `canDelete`).
 - The filesystem change happens first. If updating the index then fails, the change is rolled back, so disk and database agree.
 - Paths are locked hierarchically for the duration of an operation.
-- A folder's descendants are updated with one SQL statement, so moving a folder with 50,000 files is instant.
+- A folder's descendants are updated with one SQL statement, so moving a folder with 50,000 files is instant. When the Owner renames or moves a folder containing active scoped user workspaces, all descendant `User.homeRootPath` bindings are rewritten in the same transaction and their `scopeVersion` is bumped; trashing or deleting an active workspace root ancestor is blocked cleanly until reassigned.
 - Permission rules and Trash restore locations follow a folder when it's renamed or moved. (Sidebar pins follow too; the browser keeps them up to date.)
 - Case-only renames (`photo.jpg` → `Photo.jpg`) work on case-insensitive drives like exFAT.
 
@@ -215,26 +217,30 @@ People without an account can open a file or folder through a link like `https:/
 - **Who can create links.** Any signed-in user, for items they can fully access (`canAccessTree`). The Owner can see and delete everyone's links.
 - **Logging.** Creating, changing and deleting links is audit-logged, and each link counts how often it was opened.
 
-## Permissions
+## Permissions, Scoped Home Roots, and Quotas
 
-There are two roles:
+There are two database roles (`OWNER` and `FAMILY`), combined with **Scoped Home Roots**, **per-user storage quotas**, and **granular capabilities** in `web/lib/scope.ts`, `web/lib/acl.ts`, and `web/lib/quota.ts`:
 
-| Role | Access |
+| Account setup | Access |
 |---|---|
-| Owner | Everything, always. Bypasses all permission rules. The last Owner can't be demoted or deleted. |
-| Family | Filtered by path rules. With no rules at all, a Family user can see everything; the Owner adds rules to restrict them. |
+| **Owner** (`role = OWNER`) | Everything, always. Bypasses all ACL rules, quotas, and capability restrictions; views all links, Trash, audit logs, and an optional **All users' starred** inspector. The last Owner can't be demoted, scoped, suspended, or deleted. |
+| **Family** (`role = FAMILY`, `homeRootPath = null`) | Sees the root `/` tree filtered by folder ACL rules, with configurable `canWrite`, `canDelete`, `canShare`, and optional storage quota. |
+| **Scoped Workspace** (`role = FAMILY`, `homeRootPath = "Projects/PartnerA"`) | Treated as if `homeRootPath` were the entire filesystem (`/`): all listing, search, activity, upload, move/copy, Trash, and SSE event paths are translated to virtual relative paths, failing closed on any out-of-scope path and never revealing parent folder names or sibling directories. Scoped accounts default `canShare = false`. |
 
-A rule is a path plus allow or deny, and **the deepest rule that matches a path wins**, so rules can be stacked. A rule on `/` is the root rule and covers everything, so "deny `/`, allow `Photos`" limits someone to one folder.
+Inside an account's workspace, a folder rule is a path plus allow or deny, and **the deepest rule that matches a path wins**. A rule on `/` is the root rule and covers everything. For scoped accounts, ACL rules are confined strictly beneath `homeRootPath`.
 
-The evaluator (`web/lib/acl.ts`) loads a user's rules once per request and answers three questions:
+The scope & ACL evaluators (`web/lib/scope.ts`, `web/lib/acl.ts`) evaluate every request:
 
 | Check | Meaning |
 |---|---|
 | `canAccess(p)` | May the user read or change `p` itself? |
-| `canTraverse(p)` | May the user see `p` in listings and open it to reach an allowed descendant? A denied folder containing an allowed sub-folder is traversable but not accessible. |
+| `canTraverse(p)` | May the user see `p` in listings to reach an allowed descendant? A traversed-only ancestor hides sibling statistics (`properties`, `folder-sizes`, `size`) and disables destructive actions. |
 | `canAccessTree(p)` | May the user act on `p` and everything under it? Required for move, rename, trash, copy, download and share of a folder, so a denied sub-folder can never be carried along by an operation on its parent. |
+| `canWrite` / `canDelete` / `canShare` | Independent capability flags enforced server-side across uploads, edits, overwrites (`conflict=replace`), Trash/permanent delete/wipe, and share links, plus UI menu/button hiding. |
+| `storageQuotaBytes` | Optional per-user quota (enforced atomically via per-user locks over live files + Trash inside scope + active upload sessions); exceeding it returns HTTP `507` (`quotaExceeded: true`). Unlimited scoped accounts omit host SSD capacity from `/api/storage`. |
+| `disabled` | Suspends an account immediately: revokes browser/device auth, blocks `/api/devices/login`, omits user identity in `/api/client/info`, and blocks all public share links owned by that account. |
 
-Nobody can sign up on their own: the first account comes from the setup page, and after that only the Owner adds users. Roles can only be changed by the Owner through Settings → Users; the auth library's own user-update endpoints can't set them. Every change anywhere in the app goes in the audit log, which is kept for 180 days (`LOOM_AUDIT_RETENTION_DAYS`).
+Nobody can sign up on their own: the first account comes from the setup page, and after that only the Owner adds users. Roles, quotas, home roots, and capability flags can only be changed by the Owner through Settings → Users; the auth library's own user-update endpoints can't set them. Every change anywhere in the app goes in the audit log, which is kept for 180 days (`LOOM_AUDIT_RETENTION_DAYS`).
 
 ## Serving files safely
 

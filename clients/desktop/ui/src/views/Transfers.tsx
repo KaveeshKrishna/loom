@@ -34,6 +34,7 @@ export function TransfersWindow() {
   const [cancelTarget, setCancelTarget] = useState<Batch | null>(null);
   const [wiping, setWiping] = useState(false);
   const [wipeNotice, setWipeNotice] = useState<string | null>(null);
+  const [canUpload, setCanUpload] = useState(true);
 
   const refresh = useCallback(async () => {
     setBatches(await api.batches(true));
@@ -42,6 +43,7 @@ export function TransfersWindow() {
   useEffect(() => {
     refresh();
     api.snapshot().then(setSnap);
+    api.appState().then((s) => setCanUpload(s.user?.canWrite !== false));
     // Name conflicts found for a new upload: ask right away.
     const review = () =>
       api.takeReview().then((id) => {
@@ -110,7 +112,7 @@ export function TransfersWindow() {
           <SettingsView />
         ) : (
           <>
-            <Header snap={snap} filter={filter} onClearFinished={async () => { await api.clearFinished(); refresh(); }} />
+            <Header snap={snap} filter={filter} canUpload={canUpload} onClearFinished={async () => { await api.clearFinished(); refresh(); }} />
             <UpdateBanner />
             <Banners snap={snap} />
             {wipeNotice && (
@@ -248,7 +250,7 @@ function RailItem({ icon, label, count, active, onClick, tone }: { icon: React.R
   );
 }
 
-function Header({ snap, filter, onClearFinished }: { snap: Snapshot; filter: Filter; onClearFinished: () => void }) {
+function Header({ snap, filter, canUpload, onClearFinished }: { snap: Snapshot; filter: Filter; canUpload: boolean; onClearFinished: () => void }) {
   const busy = snap.active + snap.queued + snap.waiting > 0;
   const remaining = snap.bytesTotal - snap.bytesDone;
   const [menu, setMenu] = useState(false);
@@ -276,7 +278,15 @@ function Header({ snap, filter, onClearFinished }: { snap: Snapshot; filter: Fil
           </Button>
         )}
         <div className="relative">
-          <Button size="sm" variant="primary" onClick={() => setMenu((m) => !m)} aria-haspopup="menu" aria-expanded={menu}>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!canUpload}
+            title={!canUpload ? "This account is read-only" : undefined}
+            onClick={() => setMenu((m) => !m)}
+            aria-haspopup="menu"
+            aria-expanded={menu}
+          >
             <Upload size={14} /> Upload
           </Button>
           {menu && (

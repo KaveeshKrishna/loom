@@ -2,14 +2,12 @@
  * POST /api/fs/restore  { fileNodeIds: string[], destDir?, action? }
  *
  * Restores items from Trash to where they were deleted from (or to destDir).
- * If something already exists there, the default ("ask") stops with a
- * conflict result; "keep_both" restores under a free name and "replace"
- * moves the current item to Trash first. Family users can only restore
- * items they deleted.
+ * Scope-shared: anyone with folder tree access and `canWrite` can restore items
+ * from folders they have permission to access.
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { restoreItem, parseConflictAction } from "@/lib/file-ops";
 
 export const POST = route(async (req) => {
@@ -18,11 +16,14 @@ export const POST = route(async (req) => {
   if (!Array.isArray(body.fileNodeIds) || body.fileNodeIds.length === 0) {
     throw badRequest("No fileNodeIds provided");
   }
-  const acl = await getAcl(user);
+  const scope = await getUserScope(user);
   const onConflict = parseConflictAction(body.action);
+  const destDirReal = body.destDir != null ? scope.toReal(body.destDir) : null;
   const results = [];
   for (const id of body.fileNodeIds.slice(0, 5000)) {
-    const r = await restoreItem(user, acl, { fileNodeId: String(id), destDirRel: body.destDir, onConflict });
+    const r = await restoreItem(user, scope.acl, { fileNodeId: String(id), destDirRel: destDirReal, onConflict });
+    r.path = scope.rewriteOpPath(r.path);
+    if (r.targetRel !== undefined) r.targetRel = scope.rewriteOpPath(r.targetRel);
     results.push(r.status === "conflict" ? { ...r, code: 409 } : r);
   }
   return NextResponse.json({ results });

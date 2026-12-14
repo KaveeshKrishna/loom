@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Star, FolderOpen, Image, Video, FileText, Settings, ChevronRight, X, Trash2, ShieldAlert, Clock, Music, PinOff, MoreVertical, Folder, Link2, MonitorSmartphone, ArrowDownUp, SlidersHorizontal } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useNav } from "./TopBarContext";
+import { useNav, useUserCaps } from "./TopBarContext";
 import { Menu } from "@/components/files/Menu";
 import { LOOM_DRAG_TYPE } from "@/lib/client/drop";
 import { moveItems, copyItems, trashItems } from "@/components/files/actions";
@@ -180,7 +180,9 @@ export function Sidebar({ isOwner, userName, userEmail, onClose, isMobile, colla
   const pathname = usePathname();
   const router = useRouter();
   const { pins, togglePin } = useNav();
+  const caps = useUserCaps();
   const [pinMenu, setPinMenu] = useState<{ x: number; y: number; pin: (typeof pins)[number] } | null>(null);
+  const visibleNavItems = navItems.filter((item) => item.href !== "/shared" || isOwner || caps.canShare);
 
   return (
     <aside
@@ -203,7 +205,7 @@ export function Sidebar({ isOwner, userName, userEmail, onClose, isMobile, colla
       </div>
 
       <nav className="flex-1 px-2 py-3 space-y-0.5 overflow-y-auto" aria-label="Main">
-        {navItems.map(({ href, label, icon }) => (
+        {visibleNavItems.map(({ href, label, icon }) => (
           <NavLink
             key={href}
             href={href}
@@ -213,9 +215,9 @@ export function Sidebar({ isOwner, userName, userEmail, onClose, isMobile, colla
             onClick={onClose}
             active={href === "/files" ? pathname === "/files" || pathname.startsWith("/files/") : pathname === href}
             dropTo={
-              href === "/files"
+              href === "/files" && (isOwner || caps.canWrite)
                 ? (paths, copy) => (copy ? copyItems(paths, "") : moveItems(paths, ""))
-                : href === "/trash"
+                : href === "/trash" && (isOwner || caps.canDelete)
                   ? (paths) => trashItems(paths.map((p) => ({ id: "", relativePath: p, name: p.split("/").pop()! })), { confirm: true })
                   : undefined
             }

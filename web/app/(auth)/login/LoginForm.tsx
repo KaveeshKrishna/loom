@@ -6,11 +6,11 @@ import { Loader2, Eye, EyeOff } from "lucide-react";
 import { signIn } from "@/lib/auth-client";
 import { LoomLogo } from "@/components/ui/LoomLogo";
 
-export function LoginForm({ next = "/files" }: { next?: string }) {
+export function LoginForm({ next = "/files", disabledError = false }: { next?: string; disabledError?: boolean }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState(disabledError ? "This account has been disabled by the Owner." : "");
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 

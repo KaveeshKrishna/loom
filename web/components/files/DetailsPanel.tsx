@@ -25,6 +25,7 @@ interface Details {
   size: string;
   fileCount?: number;
   dirCount?: number;
+  restricted?: boolean;
   modifiedAt: string | null;
   indexedAt: string;
   mimeType: string | null;
@@ -117,12 +118,18 @@ export function DetailsPanel({ node, selectionCount, onClose }: Props) {
             {d && (
               <div className="divide-y">
                 <Row icon={<HardDrive size={15} />} label={node.type === "DIRECTORY" ? "Contents" : "Size"}>
-                  {formatBytes(d.size)}
-                  {node.type === "DIRECTORY" && (
-                    <span className="text-[hsl(var(--muted-foreground))]">
-                      {" "}
-                      · {d.fileCount ?? 0} files, {d.dirCount ?? 0} folders
-                    </span>
+                  {d.restricted ? (
+                    <span className="text-[hsl(var(--muted-foreground))]">Restricted folder — open to view permitted folders inside</span>
+                  ) : (
+                    <>
+                      {formatBytes(d.size)}
+                      {node.type === "DIRECTORY" && (
+                        <span className="text-[hsl(var(--muted-foreground))]">
+                          {" "}
+                          · {d.fileCount ?? 0} files, {d.dirCount ?? 0} folders
+                        </span>
+                      )}
+                    </>
                   )}
                 </Row>
                 <Row icon={<FolderOpen size={15} />} label="Location">

@@ -105,6 +105,7 @@ function spawnFfmpeg(absoluteSource: string, dir: string, job: GenerationJob, ff
   const startTime = start * SEGMENT_DURATION;
   const initName = `init_r${start}.mp4`;
   const args = [
+    "-nostdin", "-protocol_whitelist", "file,pipe",
     "-hide_banner", "-loglevel", "error", "-y",
     "-threads", String(ffmpegThreads),
     "-ss", String(startTime),

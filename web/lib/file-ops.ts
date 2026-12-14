@@ -20,7 +20,9 @@ import type { FileNode, Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { MEDIA_ROOT, TRASH_DIR, resolveAndValidate, PathSecurityError } from "./path-security";
 import { acquireMultiPathLock } from "./fs-locks";
-import { AclEvaluator, rewriteAclPaths } from "./acl";
+import { AclEvaluator, normalizeAclPath, rewriteAclPaths } from "./acl";
+import { assertNoActiveHomeRootUnder, rewriteHomeRootPaths } from "./scope";
+import { assertQuotaAvailable, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
   validateName,
@@ -272,6 +274,9 @@ async function resolveTarget(
         abs = path.join(destDirAbs, name);
         break;
       case "replace": {
+        if (user.role !== "OWNER" && !user.canDelete) {
+          throw forbidden("Delete permission is required to replace existing items");
+        }
         const existingRel = joinRel(destDirRel, name);
         if (srcAbs && srcAbs.startsWith(abs + path.sep)) {
           throw badRequest("Can't replace a folder with something inside it");
@@ -334,7 +339,16 @@ export async function moveItem(
 ): Promise<OpResult> {
   const srcRel = normalizeRelPath(opts.srcRel);
   try {
+    if (user.disabled || (user.role !== "OWNER" && !user.canWrite)) {
+      throw forbidden("Write permission is disabled for your account");
+    }
+    if (opts.onConflict === "replace" && user.role !== "OWNER" && !user.canDelete) {
+      throw forbidden("Delete permission is required to replace existing items");
+    }
     if (!srcRel) throw badRequest("Can't move the root folder");
+    if (user.role !== "OWNER" && acl.homeRootPath && normalizeAclPath(srcRel) === acl.homeRootPath) {
+      throw forbidden("Can't move or rename your workspace root folder");
+    }
     const destDirRel = normalizeRelPath(opts.destDirRel);
     const newName = validateName(opts.newName ?? baseName(srcRel));
     const targetRelWanted = joinRel(destDirRel, newName);
@@ -376,6 +390,7 @@ export async function moveItem(
           if (isDir) {
             await rewriteDescendantPaths(tx, srcRel, t.rel, { fromTrash: false });
             await rewriteAclPaths(tx, srcRel, t.rel);
+            await rewriteHomeRootPaths(tx, srcRel, t.rel);
             await rewriteTrashOriginalPaths(tx, srcRel, t.rel);
           }
         });
@@ -447,6 +462,17 @@ async function indexCopiedTree(srcRel: string, targetRel: string) {
   }
 }
 
+async function measureTreeBytes(abs: string): Promise<number> {
+  let bytes = 0;
+  for (const e of await fs.readdir(abs, { withFileTypes: true }).catch(() => [])) {
+    if (INTERNAL_NAMES.has(e.name) || isLoomTempName(e.name) || e.isSymbolicLink()) continue;
+    const p = path.join(abs, e.name);
+    if (e.isDirectory()) bytes += await measureTreeBytes(p);
+    else if (e.isFile()) bytes += (await fs.lstat(p).catch(() => null))?.size ?? 0;
+  }
+  return bytes;
+}
+
 export async function copyItem(
   user: SessionUser,
   acl: AclEvaluator,
@@ -454,6 +480,12 @@ export async function copyItem(
 ): Promise<OpResult> {
   const srcRel = normalizeRelPath(opts.srcRel);
   try {
+    if (user.disabled || (user.role !== "OWNER" && !user.canWrite)) {
+      throw forbidden("Write permission is disabled for your account");
+    }
+    if (opts.onConflict === "replace" && user.role !== "OWNER" && !user.canDelete) {
+      throw forbidden("Delete permission is required to replace existing items");
+    }
     if (!srcRel) throw badRequest("Can't copy the root folder");
     const destDirRel = normalizeRelPath(opts.destDirRel);
     const name = baseName(srcRel);
@@ -469,13 +501,19 @@ export async function copyItem(
 
     const release = await acquireMultiPathLock([srcAbs, path.join(destDirAbs, name)]);
     try {
-      const srcStat = await fs.stat(srcAbs);
+      const srcStat = await fs.lstat(srcAbs);
+      if (srcStat.isSymbolicLink()) throw badRequest("Cannot copy symlink");
       const isDir = srcStat.isDirectory();
       // Copying onto itself (same folder) always keeps both.
       const policy = destDirRel === parentOf(srcRel) ? "keep_both" : opts.onConflict;
       const t = await resolveTarget(user, acl, null, destDirRel, destDirAbs, name, isDir, policy);
       if (!t) return { path: srcRel, status: "skipped", skipped: true };
       if (!isTarget(t)) return t;
+
+      if (user.role !== "OWNER" && user.storageQuotaBytes != null) {
+        const needed = isDir ? await measureTreeBytes(srcAbs) : srcStat.size;
+        await withQuotaLock(user.id, () => assertQuotaAvailable(user, needed));
+      }
 
       await copyIntoPlace(srcAbs, destDirAbs, t.name, isDir, opts.onProgress);
 
@@ -510,6 +548,9 @@ export async function copyItem(
 
 /** Move an item into .LoomTrash. Caller must hold the lock for `abs`. */
 async function trashLocked(user: SessionUser, rel: string, abs: string, kind = "DELETE") {
+  if (kind !== "VERSION") {
+    await assertNoActiveHomeRootUnder(rel);
+  }
   await initFs();
   const node = await findOrIndexNode(rel);
   const trashName = `${randomUUID()}_${baseName(rel)}`;
@@ -556,7 +597,13 @@ export async function trashForReplace(user: SessionUser, rel: string, abs: strin
 export async function trashItem(user: SessionUser, acl: AclEvaluator, relInput: string): Promise<OpResult> {
   const rel = normalizeRelPath(relInput);
   try {
+    if (user.disabled || (user.role !== "OWNER" && !user.canDelete)) {
+      throw forbidden("Delete permission is disabled for your account");
+    }
     if (!rel) throw badRequest("Can't delete the root folder");
+    if (user.role !== "OWNER" && acl.homeRootPath && normalizeAclPath(rel) === acl.homeRootPath) {
+      throw forbidden("Can't delete your workspace root folder");
+    }
     if (!acl.canAccessTree(rel)) throw forbidden();
     const abs = await resolveMediaPath(rel, true);
     const release = await acquireMultiPathLock([abs]);
@@ -625,10 +672,22 @@ export async function restoreItem(
 ): Promise<OpResult & { id: string }> {
   const id = opts.fileNodeId;
   try {
+    if (user.disabled || (user.role !== "OWNER" && !user.canWrite)) {
+      throw forbidden("Write permission is disabled for your account");
+    }
+    if (opts.onConflict === "replace" && user.role !== "OWNER" && !user.canDelete) {
+      throw forbidden("Delete permission is required to replace existing items");
+    }
     await initFs();
     const item = await prisma.trashItem.findUnique({ where: { fileNodeId: id }, include: { fileNode: true } });
     if (!item) throw notFound("Trash item not found");
-    if (!acl.isOwner && item.deletedByUserId !== user.id) throw forbidden("You can only restore items you deleted");
+    if (!acl.isOwner) {
+      const origNorm = normalizeAclPath(item.originalPath);
+      const inHome = !acl.homeRootPath || origNorm.startsWith(acl.homeRootPath + "/");
+      if (!inHome || !acl.canAccessTree(origNorm)) {
+        throw forbidden("You don't have permission to restore this item");
+      }
+    }
 
     const name = baseName(item.originalPath);
     const destDirRel =
@@ -705,20 +764,38 @@ async function purgeTrashItem(item: { id: string; fileNodeId: string; trashPath:
   }
 }
 
-export async function deleteTrashItemForever(user: SessionUser, trashItemId: string) {
+export async function deleteTrashItemForever(user: SessionUser, trashItemId: string, acl?: AclEvaluator) {
+  if (user.disabled || (user.role !== "OWNER" && !user.canDelete)) {
+    throw forbidden("Delete permission is disabled for your account");
+  }
   const item = await prisma.trashItem.findUnique({ where: { id: trashItemId } });
   if (!item) throw notFound("Trash item not found");
-  if (user.role !== "OWNER" && item.deletedByUserId !== user.id) throw forbidden();
+  const evalAcl = acl ?? (await (await import("./acl")).getAcl(user));
+  if (!evalAcl.isOwner) {
+    const origNorm = normalizeAclPath(item.originalPath);
+    const inHome = !evalAcl.homeRootPath || origNorm.startsWith(evalAcl.homeRootPath + "/");
+    if (!inHome || !evalAcl.canAccessTree(origNorm)) throw forbidden();
+  }
   await purgeTrashItem(item);
   await audit(user.id, "PERMANENT_DELETE", { originalPath: item.originalPath, trashPath: item.trashPath });
   await publishChange([TRASH_PREFIX]);
 }
 
-/** Owner empties everything; Family users empty only what they deleted. */
-export async function emptyTrash(user: SessionUser) {
-  const items = await prisma.trashItem.findMany({
-    where: user.role === "OWNER" ? undefined : { deletedByUserId: user.id },
+/** Owner empties everything; non-Owners empty all Trash items within their accessible folder scope. */
+export async function emptyTrash(user: SessionUser, acl?: AclEvaluator) {
+  if (user.disabled || (user.role !== "OWNER" && !user.canDelete)) {
+    throw forbidden("Delete permission is disabled for your account");
+  }
+  const evalAcl = acl ?? (await (await import("./acl")).getAcl(user));
+  const candidates = await prisma.trashItem.findMany({
+    where:
+      !evalAcl.isOwner && evalAcl.homeRootPath
+        ? { originalPath: { startsWith: evalAcl.homeRootPath + "/" } }
+        : undefined,
   });
+  const items = evalAcl.isOwner
+    ? candidates
+    : candidates.filter((it) => evalAcl.canAccessTree(normalizeAclPath(it.originalPath)));
   let deleted = 0;
   const errors: { id: string; error: string }[] = [];
   for (const item of items) {
@@ -751,6 +828,9 @@ export async function makeDirectory(
   nameInput: string,
   opts: MkdirOptions = {}
 ) {
+  if (user.disabled || (user.role !== "OWNER" && !user.canWrite)) {
+    throw forbidden("Write permission is disabled for your account");
+  }
   const parentRel = normalizeRelPath(parentInput);
   const wanted = validateName(nameInput);
   const ifExists: MkdirIfExists = opts.ifExists === "reuse" || opts.ifExists === "conflict" ? opts.ifExists : "rename";
@@ -760,9 +840,19 @@ export async function makeDirectory(
 
   if (ifExists === "reuse") {
     const targetRel = joinRel(parentRel, wanted);
-    const segments = targetRel.split("/");
+    const rootBase = !acl.isOwner && acl.homeRootPath ? acl.homeRootPath : "";
+    if (rootBase) {
+      // Ensure workspace root itself already exists cleanly before traversing below it.
+      await resolveMediaPath(rootBase, true);
+    }
+    const tailRel = rootBase
+      ? targetRel.startsWith(rootBase + "/")
+        ? targetRel.slice(rootBase.length + 1)
+        : ""
+      : targetRel;
+    const segments = tailRel ? tailRel.split("/") : [];
     const newlyCreatedDirs: string[] = [];
-    let currentRel = "";
+    let currentRel = rootBase;
     let created = false;
 
     for (const seg of segments) {
@@ -850,8 +940,32 @@ export async function makeDirectory(
 
 // ─── misc ────────────────────────────────────────────────────────────────────
 
-/** Sum of sizes of all live files under a folder (uses the pattern index). */
-export async function folderStats(rel: string) {
+/** Sum of sizes of all live files under a folder, strictly respecting `acl`. */
+export async function folderStats(rel: string, acl?: AclEvaluator) {
+  if (acl && !acl.isOwner) {
+    if (!acl.canAccess(rel)) {
+      return { size: BigInt(0), files: 0, dirs: 0, restricted: true };
+    }
+    if (!acl.canAccessTree(rel)) {
+      const prefix = rel ? likeEscape(rel) + "/%" : "%";
+      const rows = await prisma.$queryRaw<{ relativePath: string; type: string; size: bigint | null }[]>`
+        SELECT "relativePath", "type", "size"
+        FROM "file_nodes"
+        WHERE "inTrash" = false AND "isVisible" = true AND "relativePath" LIKE ${prefix} ESCAPE '\\'`;
+      let size = BigInt(0);
+      let files = 0;
+      let dirs = 0;
+      for (const r of rows) {
+        if (!acl.canAccess(r.relativePath)) continue;
+        if (r.type === "DIRECTORY") dirs++;
+        else {
+          files++;
+          if (r.size) size += r.size;
+        }
+      }
+      return { size, files, dirs, restricted: false };
+    }
+  }
   const prefix = rel ? likeEscape(rel) + "/%" : "%";
   const rows = await prisma.$queryRaw<{ size: bigint | null; files: bigint; dirs: bigint }[]>`
     SELECT COALESCE(SUM("size") FILTER (WHERE type = 'FILE'), 0)::bigint AS size,
@@ -860,5 +974,5 @@ export async function folderStats(rel: string) {
     FROM "file_nodes"
     WHERE "inTrash" = false AND "isVisible" = true AND "relativePath" LIKE ${prefix} ESCAPE '\\'`;
   const r = rows[0];
-  return { size: r?.size ?? BigInt(0), files: Number(r?.files ?? 0), dirs: Number(r?.dirs ?? 0) };
+  return { size: r?.size ?? BigInt(0), files: Number(r?.files ?? 0), dirs: Number(r?.dirs ?? 0), restricted: false };
 }

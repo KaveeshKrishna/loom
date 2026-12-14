@@ -11,47 +11,71 @@
  * job as interrupted and fs-journal.ts removes the unfinished temp file.
  */
 import { prisma } from "./prisma";
-import type { AclEvaluator } from "./acl";
 import { publish, publishTreeChange } from "./events";
 import { runTransfer, measureSources, type FileAction, type TransferSummary } from "./transfer";
-import type { SessionUser } from "./http";
+import { HttpError, forbidden, type SessionUser } from "./http";
+import type { UserScope } from "./scope";
+import { assertQuotaAvailable, withQuotaLock } from "./quota";
 
-const g = globalThis as unknown as { __loomCopyJobs?: Map<string, AbortController> };
+const MAX_COPY_JOBS_PER_USER = 2;
+const MAX_COPY_FILES_NON_OWNER = 100_000;
+
+const g = globalThis as unknown as { __loomCopyJobs?: Map<string, { userId: string; ctrl: AbortController }> };
 const running = (g.__loomCopyJobs ??= new Map());
 
 export async function startCopyJob(
   user: SessionUser,
-  acl: AclEvaluator,
+  scope: UserScope,
   opts: { sources: string[]; destDir: string; decisions: Record<string, FileAction>; defaultAction: FileAction }
 ) {
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  const hasReplace = opts.defaultAction === "replace" || Object.values(opts.decisions).includes("replace");
+  if (hasReplace && !scope.canDelete) throw forbidden("Delete permission is required to replace existing items");
+
+  let userRunning = 0;
+  for (const j of running.values()) if (j.userId === user.id) userRunning++;
+  if (userRunning >= MAX_COPY_JOBS_PER_USER) {
+    throw new HttpError(429, "Too many copy jobs running at once — wait for one to finish", { retryAfter: 5 });
+  }
+
   const totals = await measureSources(opts.sources);
+  if (!scope.isOwner && totals.files > MAX_COPY_FILES_NON_OWNER) {
+    throw forbidden(`Copy exceeds the per-operation file limit (${MAX_COPY_FILES_NON_OWNER.toLocaleString()} files)`);
+  }
+  await withQuotaLock(user.id, () => assertQuotaAvailable(user, totals.bytes));
+
+  const virtualSources = opts.sources.slice(0, 100).map((s) => scope.rewriteOpPath(s));
+  const virtualDestDir = scope.rewriteOpPath(opts.destDir);
+
   const job = await prisma.backgroundJob.create({
     data: {
       type: "COPY",
       status: "RUNNING",
       userId: user.id,
-      payload: { sources: opts.sources.slice(0, 100), destDir: opts.destDir, bytesTotal: totals.bytes, filesTotal: totals.files },
+      payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files },
     },
   });
   const ctrl = new AbortController();
-  running.set(job.id, ctrl);
-  void run(job.id, user, acl, opts, totals, ctrl.signal).finally(() => running.delete(job.id));
+  running.set(job.id, { userId: user.id, ctrl });
+  void run(job.id, user, scope, opts, totals, virtualSources, virtualDestDir, ctrl.signal).finally(() => running.delete(job.id));
   return { jobId: job.id, bytesTotal: totals.bytes, filesTotal: totals.files };
 }
 
 export function cancelCopyJob(id: string): boolean {
-  const ctrl = running.get(id);
-  if (!ctrl) return false;
-  ctrl.abort();
+  const entry = running.get(id);
+  if (!entry) return false;
+  entry.ctrl.abort();
   return true;
 }
 
 async function run(
   id: string,
   user: SessionUser,
-  acl: AclEvaluator,
+  scope: UserScope,
   opts: { sources: string[]; destDir: string; decisions: Record<string, FileAction>; defaultAction: FileAction },
   totals: { bytes: number; files: number },
+  virtualSources: string[],
+  virtualDestDir: string,
   signal: AbortSignal
 ) {
   let bytesDone = 0;
@@ -78,7 +102,7 @@ async function run(
     });
 
   try {
-    const { summary } = await runTransfer(user, acl, {
+    const { summary } = await runTransfer(user, scope, {
       op: "copy",
       sources: opts.sources,
       destDir: opts.destDir,
@@ -106,7 +130,7 @@ async function run(
         status,
         progress: status === "COMPLETED" ? 100 : progress(),
         error: status === "FAILED" ? summary.errors[0]?.error ?? "Copy failed" : null,
-        payload: { sources: opts.sources.slice(0, 100), destDir: opts.destDir, bytesTotal: totals.bytes, filesTotal: totals.files, summary: summary as object },
+        payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files, summary: summary as object },
       },
     });
     await event(status, { summary });

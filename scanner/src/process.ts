@@ -3,7 +3,7 @@
  * its content identity, then generate whatever derived media is missing.
  * Used by PROCESS_FILE jobs (after uploads/edits) and INDEX_FILE jobs.
  */
-import { stat } from "fs/promises";
+import { lstat } from "fs/promises";
 import { join, extname, basename } from "path";
 import mime from "mime-types";
 import {
@@ -39,11 +39,11 @@ export async function processNodeById(fileNodeId: string, force = false): Promis
   const abs = join(MEDIA_ROOT, node.relativePath);
   let st;
   try {
-    st = await stat(abs);
+    st = await lstat(abs);
   } catch {
     return false; // moved or deleted since the job was queued; nothing to do
   }
-  if (!st.isFile()) return false;
+  if (st.isSymbolicLink() || !st.isFile()) return false;
 
   const sv = sourceVersionOf(st.size, st.mtimeMs);
   let ci = node.contentIdentity;
@@ -72,8 +72,8 @@ export async function processNodeById(fileNodeId: string, force = false): Promis
 export async function indexAndProcessPath(rel: string): Promise<void> {
   if (isInternal(rel)) return;
   const abs = join(MEDIA_ROOT, rel);
-  const st = await stat(abs);
-  if (!st.isFile()) return;
+  const st = await lstat(abs);
+  if (st.isSymbolicLink() || !st.isFile()) return;
   const data = {
     name: basename(rel),
     parentPath: parentOf(rel),

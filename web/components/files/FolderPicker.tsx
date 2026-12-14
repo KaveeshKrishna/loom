@@ -10,6 +10,7 @@ import { ChevronRight, Folder, FolderPlus, Home, Loader2 } from "lucide-react";
 import { Dialog, Button, dialogs, validateFileName } from "@/components/ui/Dialog";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
+import { useUserCaps } from "@/components/layout/TopBarContext";
 import { cn } from "@/lib/utils";
 
 interface Req {
@@ -38,6 +39,7 @@ interface Dir {
 }
 
 export function FolderPickerHost() {
+  const { canWrite } = useUserCaps();
   const [req, setReq] = useState<Req | null>(null);
   const [path, setPath] = useState("");
   const [dirs, setDirs] = useState<Dir[]>([]);
@@ -89,22 +91,24 @@ export function FolderPickerHost() {
       title={req.title}
       footer={
         <>
-          <Button
-            variant="ghost"
-            className="mr-auto flex items-center gap-1.5"
-            onClick={async () => {
-              const name = await dialogs.prompt({ title: "New folder", defaultValue: "Untitled folder", confirmLabel: "Create", validate: validateFileName });
-              if (!name) return;
-              try {
-                const r = await api<{ path: string }>("/api/fs/mkdir", { method: "POST", json: { parentPath: path, name } });
-                setPath(r.path);
-              } catch (err) {
-                toast.error((err as Error).message);
-              }
-            }}
-          >
-            <FolderPlus size={15} /> New folder
-          </Button>
+          {canWrite && (
+            <Button
+              variant="ghost"
+              className="mr-auto flex items-center gap-1.5"
+              onClick={async () => {
+                const name = await dialogs.prompt({ title: "New folder", defaultValue: "Untitled folder", confirmLabel: "Create", validate: validateFileName });
+                if (!name) return;
+                try {
+                  const r = await api<{ path: string }>("/api/fs/mkdir", { method: "POST", json: { parentPath: path, name } });
+                  setPath(r.path);
+                } catch (err) {
+                  toast.error((err as Error).message);
+                }
+              }}
+            >
+              <FolderPlus size={15} /> New folder
+            </Button>
+          )}
           <Button onClick={() => close(null)}>Cancel</Button>
           <Button variant="primary" disabled={excluded(path)} onClick={() => close(path)}>
             {req.confirmLabel} here

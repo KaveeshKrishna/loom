@@ -158,10 +158,7 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
                     {
                         let mut c = a2.config.lock().unwrap();
                         c.device_id = body["device"]["id"].as_str().map(String::from);
-                        c.user = Some(UserInfo {
-                            name: body["user"]["name"].as_str().unwrap_or_default().into(),
-                            email: body["user"]["email"].as_str().unwrap_or_default().into(),
-                        });
+                        c.apply_user_json(&body["user"]);
                         c.save(&a2.config_path);
                     }
                     if !secret::set(&url, &token) {
@@ -232,10 +229,7 @@ async fn login_with_password(a: State<'_, AppRef>, url: String, email: String, p
         c.server_url = Some(url.clone());
         c.device_name = name;
         c.device_id = body["device"]["id"].as_str().map(String::from);
-        c.user = Some(UserInfo {
-            name: body["user"]["name"].as_str().unwrap_or_default().into(),
-            email: body["user"]["email"].as_str().unwrap_or_default().into(),
-        });
+        c.apply_user_json(&body["user"]);
         c.save(&a.config_path);
     }
     if !secret::set(&url, &token) {
@@ -277,8 +271,11 @@ pub async fn sign_out_app(a: &AppRef) {
         let mut c = a.config.lock().unwrap();
         c.device_id = None;
         c.user = None;
+        c.recent_destinations.clear();
         c.save(&a.config_path);
     }
+    *a.last_folder.lock().unwrap() = None;
+    *a.location.lock().unwrap() = None;
     for label in ["main", "transfers", "destination"] {
         if let Some(w) = a.handle.get_webview_window(label) {
             let _ = w.destroy();

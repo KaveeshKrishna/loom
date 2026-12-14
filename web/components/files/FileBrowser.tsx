@@ -31,7 +31,7 @@ import type { LNode } from "@/lib/client/types";
 import { LOOM_DRAG_TYPE } from "@/lib/client/drop";
 import { pickForUpload, hasNative, useNativeLocation } from "@/lib/client/native";
 import { useFavoriteIds, useFolderSizes, setFavoriteLocal } from "@/lib/client/hooks";
-import { useViewPrefs, useNav, type SortKey, type TypeFilter } from "@/components/layout/TopBarContext";
+import { useViewPrefs, useNav, useUserCaps, type SortKey, type TypeFilter } from "@/components/layout/TopBarContext";
 import { useClipboard } from "@/components/layout/ClipboardContext";
 import { useUploadActions } from "@/components/layout/UploadContext";
 import { FileTile, FileRow, type TileHandlers } from "./FileTile";
@@ -94,6 +94,8 @@ export function FileBrowser({
   const router = useRouter();
   const { viewMode, gridSize, sortKey, sortDir, setSort, typeFilter, setTypeFilter, detailsOpen, setDetailsOpen } = useViewPrefs();
   const { pins, togglePin } = useNav();
+  const caps = useUserCaps();
+  const effectiveCanWrite = canWrite && caps.canWrite;
   const { clipboard, copyToClipboard, cutToClipboard, clearClipboard } = useClipboard();
   const { enqueueFiles, uploadDropped } = useUploadActions();
   const favoriteIds = useFavoriteIds();
@@ -164,7 +166,12 @@ export function FileBrowser({
   const chooseUploadFolder = useCallback(() => {
     pickForUpload(folderPath ?? "", "folder", () => folderInput.current?.click());
   }, [folderPath]);
-  useNativeLocation(folderPath, folderPath != null && canWrite);
+  useNativeLocation(folderPath, folderPath != null && effectiveCanWrite);
+
+  const canEditNode = useCallback((n: LNode) => (n.permissions?.canEdit ?? true) && caps.canWrite, [caps.canWrite]);
+  const canDeleteNode = useCallback((n: LNode) => (n.permissions?.canDelete ?? true) && caps.canDelete, [caps.canDelete]);
+  const canShareNode = useCallback((n: LNode) => (n.permissions?.canShare ?? true) && caps.canShare, [caps.canShare]);
+  const canDownloadNode = useCallback((n: LNode) => n.permissions?.canDownload ?? true, []);
 
   const open = useCallback(
     (node: LNode) => {
@@ -232,11 +239,11 @@ export function FileBrowser({
         // Empty-space menu (folder views only)
         if (!isFolder) return [];
         return [
-          { label: "Upload files", icon: <UploadCloud size={15} />, onClick: chooseUploadFiles, disabled: !canWrite },
-          { label: "Upload folder", icon: <FolderUp size={15} />, onClick: chooseUploadFolder, disabled: !canWrite },
-          { label: "New folder", icon: <FolderPlus size={15} />, onClick: () => createFolder(folderPath!), disabled: !canWrite, separatorBefore: true },
-          { label: "New text file", icon: <FilePlus size={15} />, onClick: () => createTextFile(folderPath!).then((p) => p && router.push(`${filesHref(folderPath!)}?edit=${encodeURIComponent(p)}`)), disabled: !canWrite },
-          ...(clipboard.action
+          { label: "Upload files", icon: <UploadCloud size={15} />, onClick: chooseUploadFiles, disabled: !effectiveCanWrite },
+          { label: "Upload folder", icon: <FolderUp size={15} />, onClick: chooseUploadFolder, disabled: !effectiveCanWrite },
+          { label: "New folder", icon: <FolderPlus size={15} />, onClick: () => createFolder(folderPath!), disabled: !effectiveCanWrite, separatorBefore: true },
+          { label: "New text file", icon: <FilePlus size={15} />, onClick: () => createTextFile(folderPath!).then((p) => p && router.push(`${filesHref(folderPath!)}?edit=${encodeURIComponent(p)}`)), disabled: !effectiveCanWrite },
+          ...(effectiveCanWrite && clipboard.action
             ? [{ label: `Paste ${clipboard.paths.length} item${clipboard.paths.length === 1 ? "" : "s"}`, icon: <ClipboardPaste size={15} />, onClick: () => paste(folderPath!), separatorBefore: true, shortcut: "Ctrl+V" }]
             : []),
           { label: "Select all", icon: <CheckSquare size={15} />, onClick: () => setSelected(new Set(display.map((n) => n.id))), separatorBefore: true, shortcut: "Ctrl+A" },
@@ -247,29 +254,42 @@ export function FileBrowser({
       const isDir = node.type === "DIRECTORY";
       const allFav = targets.every((t) => favoriteIds.has(t.id));
       const pinned = pins.some((p) => p.id === node.id);
+      const allowDownload = targets.every(canDownloadNode);
+      const allowEdit = targets.every(canEditNode);
+      const allowDelete = targets.every(canDeleteNode);
+      const allowShare = !multi && canShareNode(node);
+
       const items: MenuItem[] = [];
       if (!multi) items.push({ label: isDir ? "Open" : "Open preview", icon: <FolderOpen size={15} />, onClick: () => open(node) });
       if (!multi && showPath) items.push({ label: "Show in folder", icon: <ExternalLink size={15} />, onClick: () => router.push(filesHref(parentOf(node.relativePath))) });
-      if (hasNative("downloads")) {
-        // Inside an app: its download manager (resumable, folders stay folders), or one ZIP.
-        items.push({ label: "Download", icon: <Download size={15} />, onClick: () => downloadItems(targets) });
-        if (multi || isDir) items.push({ label: "Download as ZIP", icon: <FileArchive size={15} />, onClick: () => downloadItems(targets, { zip: true }) });
-      } else {
-        items.push({
-          label: multi || isDir ? "Download as ZIP" : "Download",
-          icon: <Download size={15} />,
-          onClick: () => downloadItems(targets),
-        });
+      if (allowDownload) {
+        if (hasNative("downloads")) {
+          // Inside an app: its download manager (resumable, folders stay folders), or one ZIP.
+          items.push({ label: "Download", icon: <Download size={15} />, onClick: () => downloadItems(targets) });
+          if (multi || isDir) items.push({ label: "Download as ZIP", icon: <FileArchive size={15} />, onClick: () => downloadItems(targets, { zip: true }) });
+        } else {
+          items.push({
+            label: multi || isDir ? "Download as ZIP" : "Download",
+            icon: <Download size={15} />,
+            onClick: () => downloadItems(targets),
+          });
+        }
       }
-      if (!multi) items.push({ label: "Share link…", icon: <Share2 size={15} />, onClick: () => openShareDialog(node) });
-      if (!multi) items.push({ label: "Rename", icon: <Edit2 size={15} />, onClick: () => setRenamingId(node.id), shortcut: "F2", separatorBefore: true });
-      items.push(
-        { label: "Move to…", icon: <FolderInput size={15} />, onClick: () => doMoveTo(targets, false), separatorBefore: multi },
-        { label: "Copy to…", icon: <Copy size={15} />, onClick: () => doMoveTo(targets, true) },
-        { label: "Cut", icon: <Scissors size={15} />, onClick: () => cutToClipboard(targets.map((t) => t.relativePath)), shortcut: "Ctrl+X", separatorBefore: true },
-        { label: "Copy", icon: <Copy size={15} />, onClick: () => copyToClipboard(targets.map((t) => t.relativePath)), shortcut: "Ctrl+C" }
-      );
-      if (!multi && isDir && clipboard.action) {
+      if (allowShare) items.push({ label: "Share link…", icon: <Share2 size={15} />, onClick: () => openShareDialog(node) });
+      if (!multi && allowEdit) items.push({ label: "Rename", icon: <Edit2 size={15} />, onClick: () => setRenamingId(node.id), shortcut: "F2", separatorBefore: true });
+      if (allowEdit) {
+        items.push({ label: "Move to…", icon: <FolderInput size={15} />, onClick: () => doMoveTo(targets, false), separatorBefore: multi });
+      }
+      if (caps.canWrite && allowDownload) {
+        items.push({ label: "Copy to…", icon: <Copy size={15} />, onClick: () => doMoveTo(targets, true) });
+      }
+      if (allowEdit) {
+        items.push({ label: "Cut", icon: <Scissors size={15} />, onClick: () => cutToClipboard(targets.map((t) => t.relativePath)), shortcut: "Ctrl+X", separatorBefore: true });
+      }
+      if (allowDownload && caps.canWrite) {
+        items.push({ label: "Copy", icon: <Copy size={15} />, onClick: () => copyToClipboard(targets.map((t) => t.relativePath)), shortcut: "Ctrl+C" });
+      }
+      if (!multi && isDir && clipboard.action && allowEdit) {
         items.push({ label: "Paste into folder", icon: <ClipboardPaste size={15} />, onClick: () => paste(node.relativePath) });
       }
       items.push({
@@ -286,10 +306,12 @@ export function FileBrowser({
         });
       }
       if (!multi) items.push({ label: "Details", icon: <Info size={15} />, onClick: () => showDetailsFor(node), shortcut: "Alt+Enter" });
-      items.push({ label: "Move to Trash", icon: <Trash2 size={15} />, danger: true, onClick: () => trashItems(targets, { confirm: true }), shortcut: "Del", separatorBefore: true });
+      if (allowDelete) {
+        items.push({ label: "Move to Trash", icon: <Trash2 size={15} />, danger: true, onClick: () => trashItems(targets, { confirm: true }), shortcut: "Del", separatorBefore: true });
+      }
       return items;
     },
-    [isFolder, canWrite, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder]
+    [isFolder, effectiveCanWrite, caps.canWrite, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder, canDownloadNode, canEditNode, canDeleteNode, canShareNode]
   );
 
   // ── drag & drop ──
@@ -402,15 +424,17 @@ export function FileBrowser({
           else if (clipboard.action) clearClipboard();
           break;
         case "Delete":
-        case "Backspace":
+        case "Backspace": {
           if (e.key === "Backspace" && !mod) return;
-          if (selectedNodes.length || cur) {
+          const tg = selectedNodes.length ? selectedNodes : cur ? [cur] : [];
+          if (tg.length && tg.every(canDeleteNode)) {
             e.preventDefault();
-            trashItems(selectedNodes.length ? selectedNodes : [cur], { confirm: true });
+            trashItems(tg, { confirm: true });
           }
           break;
+        }
         case "F2":
-          if (cur && selected.size <= 1) {
+          if (cur && selected.size <= 1 && canEditNode(cur)) {
             e.preventDefault();
             setRenamingId(cur.id);
           }
@@ -423,9 +447,11 @@ export function FileBrowser({
           } else if (e.key === "c" || e.key === "x") {
             const tg = selectedNodes.length ? selectedNodes : cur ? [cur] : [];
             if (!tg.length) return;
+            if (e.key === "x" && !tg.every(canEditNode)) return;
+            if (e.key === "c" && (!caps.canWrite || !tg.every(canDownloadNode))) return;
             e.preventDefault();
             (e.key === "c" ? copyToClipboard : cutToClipboard)(tg.map((x) => x.relativePath));
-          } else if (e.key === "v" && isFolder && clipboard.action) {
+          } else if (e.key === "v" && isFolder && effectiveCanWrite && clipboard.action) {
             e.preventDefault();
             paste(folderPath!);
           }
@@ -433,7 +459,7 @@ export function FileBrowser({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [display, focusIdx, viewMode, selected, selectedNodes, clipboard, isFolder, folderPath, viewerId, handlers, open, paste, copyToClipboard, cutToClipboard, clearClipboard, showDetailsFor]);
+  }, [display, focusIdx, viewMode, selected, selectedNodes, clipboard, isFolder, effectiveCanWrite, caps.canWrite, folderPath, viewerId, handlers, open, paste, copyToClipboard, cutToClipboard, clearClipboard, showDetailsFor, canDeleteNode, canEditNode, canDownloadNode]);
 
   // Keep keyboard focus on the focused tile.
   useEffect(() => {
@@ -491,7 +517,7 @@ export function FileBrowser({
   const containerDrop = isFolder
     ? {
         onDragEnter: (e: React.DragEvent) => {
-          if (!e.dataTransfer.types.includes("Files")) return;
+          if (!effectiveCanWrite || !e.dataTransfer.types.includes("Files")) return;
           e.preventDefault();
           dragDepth.current++;
           setDropActive(true);
@@ -501,7 +527,7 @@ export function FileBrowser({
           if (dragDepth.current === 0) setDropActive(false);
         },
         onDragOver: (e: React.DragEvent) => {
-          if (e.dataTransfer.types.includes("Files")) {
+          if (effectiveCanWrite && e.dataTransfer.types.includes("Files")) {
             e.preventDefault();
             e.dataTransfer.dropEffect = "copy";
           }
@@ -511,7 +537,7 @@ export function FileBrowser({
           e.preventDefault();
           dragDepth.current = 0;
           setDropActive(false);
-          if (!canWrite) return;
+          if (!effectiveCanWrite) return;
           uploadDropped(e.dataTransfer, folderPath!);
         },
       }
@@ -574,7 +600,7 @@ export function FileBrowser({
           <div className="flex flex-col items-center justify-center py-24 text-[hsl(var(--muted-foreground))] text-center px-6">
             <Folder size={48} strokeWidth={1} className="mb-3 opacity-40" />
             <p className="text-sm font-medium text-[hsl(var(--foreground))]">This folder is empty</p>
-            {isFolder && canWrite && (
+            {isFolder && effectiveCanWrite && (
               <>
                 <p className="text-sm mt-1">Drop files here, or</p>
                 <div className="flex gap-2 mt-3">
@@ -703,25 +729,32 @@ export function FileBrowser({
               </button>
               <span className="text-sm font-medium mr-2">{selected.size} selected</span>
               <div className="flex items-center gap-0.5 ml-auto overflow-x-auto no-scrollbar">
-                <BarBtn icon={<Download size={16} />} label="Download" onClick={() => downloadItems(selectedNodes)} />
-                <BarBtn icon={<FolderInput size={16} />} label="Move to" onClick={() => doMoveTo(selectedNodes, false)} />
-                <BarBtn icon={<Copy size={16} />} label="Copy to" onClick={() => doMoveTo(selectedNodes, true)} />
+                {selectedNodes.every(canDownloadNode) && (
+                  <BarBtn icon={<Download size={16} />} label="Download" onClick={() => downloadItems(selectedNodes)} />
+                )}
+                {selectedNodes.every(canEditNode) && (
+                  <BarBtn icon={<FolderInput size={16} />} label="Move to" onClick={() => doMoveTo(selectedNodes, false)} />
+                )}
+                {caps.canWrite && selectedNodes.every(canDownloadNode) && (
+                  <BarBtn icon={<Copy size={16} />} label="Copy to" onClick={() => doMoveTo(selectedNodes, true)} />
+                )}
                 <BarBtn icon={<Star size={16} />} label="Star" onClick={() => toggleFav(selectedNodes)} />
                 <BarBtn icon={<Info size={16} />} label="Details" onClick={() => setDetailsOpen(!detailsOpen)} />
                 <BarBtn icon={<CheckSquare size={16} />} label="Select all" onClick={() => setSelected(new Set(display.map((n) => n.id)))} />
-                <BarBtn icon={<Trash2 size={16} />} label="Trash" danger onClick={() => trashItems(selectedNodes, { confirm: true })} />
+                {selectedNodes.every(canDeleteNode) && (
+                  <BarBtn icon={<Trash2 size={16} />} label="Trash" danger onClick={() => trashItems(selectedNodes, { confirm: true })} />
+                )}
               </div>
             </div>
           ) : (
             <div className="flex items-center gap-2 px-3 h-12">
-              {isFolder && (
+              {isFolder && effectiveCanWrite && (
                 <button
-                  disabled={!canWrite}
                   onClick={(e) => {
                     const r = e.currentTarget.getBoundingClientRect();
                     setNewMenu({ x: r.left, y: r.bottom + 4 });
                   }}
-                  className="flex items-center gap-1.5 pl-2.5 pr-3.5 py-1.5 rounded-full bg-[hsl(var(--primary))] text-white text-sm font-medium shadow-sm hover:bg-[hsl(var(--primary)/0.9)] disabled:opacity-50 shrink-0"
+                  className="flex items-center gap-1.5 pl-2.5 pr-3.5 py-1.5 rounded-full bg-[hsl(var(--primary))] text-white text-sm font-medium shadow-sm hover:bg-[hsl(var(--primary)/0.9)] shrink-0"
                 >
                   <Plus size={16} /> New
                 </button>

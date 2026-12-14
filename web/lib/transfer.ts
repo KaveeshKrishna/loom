@@ -18,8 +18,8 @@ import fs from "fs/promises";
 import path from "path";
 import { prisma } from "./prisma";
 import type { AclEvaluator } from "./acl";
+import type { UserScope } from "./scope";
 import {
-  normalizeRelPath,
   resolveMediaPath,
   parentOf,
   baseName,
@@ -82,13 +82,16 @@ function looksSame(a: ItemInfo, b: ItemInfo): boolean {
 
 const skipEntry = (name: string) => INTERNAL_NAMES.has(name) || isLoomTempName(name);
 
-async function checkSources(acl: AclEvaluator, sourcePaths: unknown, destDirInput: unknown) {
+async function checkSources(scope: UserScope, sourcePaths: unknown, destDirInput: unknown) {
   if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) throw badRequest("sourcePaths is required");
-  const destDir = normalizeRelPath(destDirInput);
-  if (!acl.canTraverse(destDir)) throw forbidden("Access denied to destination");
+  const destDir = scope.toReal(destDirInput);
+  if (!scope.acl.canTraverse(destDir)) throw forbidden("Access denied to destination");
   const destDirAbs = await resolveMediaPath(destDir, true);
   if (!(await fs.stat(destDirAbs)).isDirectory()) throw badRequest("Destination is not a folder");
-  const sources = sourcePaths.slice(0, 5000).map((p) => normalizeRelPath(p)).filter(Boolean);
+  const sources = sourcePaths
+    .slice(0, 5000)
+    .map((p) => scope.toRealNonRoot(p, "transfer"))
+    .filter(Boolean);
   for (const src of sources) {
     if (isSameOrDescendant(destDir, src)) throw badRequest("Can't put a folder inside itself");
   }
@@ -99,12 +102,14 @@ async function checkSources(acl: AclEvaluator, sourcePaths: unknown, destDirInpu
 
 /** Dry run of a copy/move: the files that would collide. Nothing is changed. */
 export async function previewTransfer(
-  acl: AclEvaluator,
+  scope: UserScope,
   op: TransferOp,
   sourcePaths: unknown,
   destDirInput: unknown
 ): Promise<{ conflicts: ConflictInfo[]; truncated: boolean }> {
-  const { destDir, destDirAbs, sources } = await checkSources(acl, sourcePaths, destDirInput);
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  const { destDir, destDirAbs, sources } = await checkSources(scope, sourcePaths, destDirInput);
+  const acl = scope.acl;
   const conflicts: ConflictInfo[] = [];
 
   const compare = async (srcAbs: string, dstAbs: string, key: string): Promise<void> => {
@@ -145,13 +150,14 @@ export async function previewTransfer(
  * identical ones (e.g. re-uploading a folder after an interrupted upload).
  */
 export async function previewUpload(
-  acl: AclEvaluator,
+  scope: UserScope,
   destDirInput: unknown,
   files: unknown
 ): Promise<{ conflicts: ConflictInfo[]; truncated: boolean }> {
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
   if (!Array.isArray(files)) throw badRequest("files is required");
-  const destDir = normalizeRelPath(destDirInput);
-  if (!acl.canTraverse(destDir)) throw forbidden("You can't upload here");
+  const destDir = scope.toReal(destDirInput);
+  if (!scope.acl.canTraverse(destDir)) throw forbidden("You can't upload here");
   const destDirAbs = await resolveMediaPath(destDir, true);
   const conflicts: ConflictInfo[] = [];
   for (const f of files.slice(0, MAX_CONFLICTS)) {
@@ -221,13 +227,20 @@ export async function measureSources(sources: string[]): Promise<{ bytes: number
 }
 
 /** Check a copy/move request up front (so a background job can fail fast). */
-export async function validateTransfer(acl: AclEvaluator, sourcePaths: unknown, destDirInput: unknown) {
-  const { destDir, sources } = await checkSources(acl, sourcePaths, destDirInput);
-  for (const src of sources) if (!acl.canAccessTree(src)) throw forbidden("Access denied to source");
+export async function validateTransfer(scope: UserScope, sourcePaths: unknown, destDirInput: unknown, hasReplace = false) {
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  if (hasReplace && !scope.canDelete) throw forbidden("Delete permission is required to replace existing items");
+  const { destDir, sources } = await checkSources(scope, sourcePaths, destDirInput);
+  for (const src of sources) if (!scope.acl.canAccessTree(src)) throw forbidden("Access denied to source");
   return { destDir, sources };
 }
 
-export async function runTransfer(user: SessionUser, acl: AclEvaluator, opts: TransferOptions): Promise<{ results: OpResult[]; summary: TransferSummary }> {
+export async function runTransfer(
+  user: SessionUser,
+  scope: UserScope,
+  opts: TransferOptions
+): Promise<{ results: OpResult[]; summary: TransferSummary }> {
+  const acl: AclEvaluator = scope.acl;
   const { op, destDir, decisions, defaultAction, signal } = opts;
   const cancelled = () => signal?.aborted === true;
   // Checking the signal on every chunk makes a cancel stop mid-file too; the
@@ -243,6 +256,8 @@ export async function runTransfer(user: SessionUser, acl: AclEvaluator, opts: Tr
   const summary: TransferSummary = { done: 0, skipped: 0, failed: 0, errors: [] };
 
   const record = (r: OpResult) => {
+    r.path = scope.rewriteOpPath(r.path);
+    if (r.targetRel !== undefined) r.targetRel = scope.rewriteOpPath(r.targetRel);
     if (r.status === "ok") summary.done++;
     else if (r.status === "skipped") summary.skipped++;
     else if (r.status === "error" || r.status === "conflict") {

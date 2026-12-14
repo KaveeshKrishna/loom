@@ -14,6 +14,9 @@ pub enum Error {
     /// The server's drive is full.
     #[error("Loom's drive is full")]
     DiskFull,
+    /// The signed-in user's storage quota is full (stops immediately without saying the physical drive is full).
+    #[error("{0}")]
+    QuotaExceeded(String),
     /// The upload session expired or was cancelled on the server: start the file again.
     #[error("The upload expired on the server")]
     SessionGone,

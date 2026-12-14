@@ -5,7 +5,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, intParam } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { categoryWhere } from "@/lib/categories";
 import { nodeInclude, serializeListed, type ListedNode } from "@/lib/listing";
 
@@ -16,7 +16,7 @@ export const GET = route(async (req) => {
   if (!where || searchParams.get("type") === "folder") return NextResponse.json({ nodes: [], nextCursor: null });
   const limit = intParam(searchParams.get("limit"), 100, 1, 500);
   let cursor = searchParams.get("cursor");
-  const acl = await getAcl(user);
+  const scope = await getUserScope(user);
 
   const out: ListedNode[] = [];
   let exhausted = false;
@@ -24,7 +24,7 @@ export const GET = route(async (req) => {
   // permission filtering never ends infinite scroll early.
   for (let rounds = 0; out.length < limit && rounds < 20; rounds++) {
     const batch = await prisma.fileNode.findMany({
-      where: { ...where, isVisible: true, inTrash: false },
+      where: { ...where, ...scope.prismaChildWhere(), isVisible: true, inTrash: false },
       include: nodeInclude,
       orderBy: [{ modifiedAt: { sort: "desc", nulls: "last" } }, { id: "desc" }],
       take: limit,
@@ -33,7 +33,7 @@ export const GET = route(async (req) => {
     for (const n of batch) {
       if (out.length >= limit) break;
       cursor = n.id;
-      if (acl.canAccess(n.relativePath)) out.push(n);
+      if (scope.canRead(n.relativePath)) out.push(n);
     }
     if (batch.length < limit) {
       exhausted = true;
@@ -41,7 +41,7 @@ export const GET = route(async (req) => {
     }
   }
   return NextResponse.json(
-    { nodes: await serializeListed(out), nextCursor: exhausted ? null : cursor },
+    { nodes: await serializeListed(out, scope), nextCursor: exhausted ? null : cursor },
     { headers: { "Cache-Control": "no-store" } }
   );
 });

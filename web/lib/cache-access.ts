@@ -28,12 +28,17 @@ export async function resolveCachePath(rawSegments: string[], acl: AclEvaluator)
     const ciId = contentIdFromCachePath(rel);
     if (!ciId) throw forbidden();
     const nodes = await prisma.fileNode.findMany({
-      where: { contentIdentityId: ciId, inTrash: false },
-      select: { relativePath: true },
+      where: { contentIdentityId: ciId },
+      select: { relativePath: true, inTrash: true, trashItem: { select: { originalPath: true } } },
       take: 200,
     });
     if (nodes.length === 0) throw notFound();
-    if (!nodes.some((n) => acl.canAccess(n.relativePath))) throw forbidden();
+    const allowed = nodes.some((n) =>
+      n.inTrash
+        ? Boolean(n.trashItem?.originalPath && acl.canAccessTree(n.trashItem.originalPath))
+        : acl.canAccess(n.relativePath)
+    );
+    if (!allowed) throw forbidden();
   }
   return abs;
 }

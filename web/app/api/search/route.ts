@@ -7,9 +7,9 @@
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, intParam } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
-import { normalizeRelPath, likeEscape } from "@/lib/fs-guard";
+import { route, requireUser, intParam, forbidden } from "@/lib/http";
+import { getUserScope } from "@/lib/scope";
+import { likeEscape } from "@/lib/fs-guard";
 import { nodeInclude, serializeListed } from "@/lib/listing";
 
 const TYPE_SQL: Record<string, Prisma.Sql> = {
@@ -25,9 +25,10 @@ export const GET = route(async (req) => {
   const sp = req.nextUrl.searchParams;
   const q = (sp.get("q") ?? "").trim().slice(0, 200);
   if (!q) return NextResponse.json({ results: [] });
-  const folder = normalizeRelPath(sp.get("folder"));
+  const scope = await getUserScope(user);
+  const folder = scope.toReal(sp.get("folder"));
+  if (!scope.canBrowse(folder)) throw forbidden();
   const limit = intParam(sp.get("limit"), 50, 1, 200);
-  const acl = await getAcl(user);
 
   const pattern = "%" + likeEscape(q) + "%";
   const folderSql = folder ? Prisma.sql`AND "relativePath" LIKE ${likeEscape(folder) + "/%"} ESCAPE '\\'` : Prisma.empty;
@@ -46,7 +47,7 @@ export const GET = route(async (req) => {
       LIMIT 250 OFFSET ${offset}`;
     for (const r of rows) {
       if (ids.length >= limit) break;
-      if (acl.canAccess(r.relativePath)) ids.push(r.id);
+      if (scope.canRead(r.relativePath)) ids.push(r.id);
     }
     if (rows.length < 250) break;
   }
@@ -54,5 +55,5 @@ export const GET = route(async (req) => {
   const nodes = await prisma.fileNode.findMany({ where: { id: { in: ids } }, include: nodeInclude });
   const order = new Map(ids.map((id, i) => [id, i]));
   nodes.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
-  return NextResponse.json({ results: await serializeListed(nodes) }, { headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json({ results: await serializeListed(nodes, scope) }, { headers: { "Cache-Control": "no-store" } });
 });

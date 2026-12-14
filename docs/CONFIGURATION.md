@@ -37,9 +37,9 @@ Related behavior that isn't configurable:
 
 - **Public sign-up is always disabled.** The first account is created on the setup page; after that the Owner adds users in Settings → Users.
 - **Sign-in is rate-limited** to 10 attempts per minute per IP address (password changes to 5 per minute). Pass `X-Forwarded-For` from your proxy so this applies per visitor.
-- **Sessions** last 30 days and are refreshed once a day while in use. Changing a user's password signs them out everywhere, including their apps.
+- **Sessions** last 30 days and are refreshed once a day while in use. Changing a user's password or suspending an account in **Settings → Users** signs them out everywhere immediately, including their paired apps and active public share links.
 - **Apps** (see [APPS.md](APPS.md)) sign in with a device token instead of storing a user's password: paired by approving the request in Loom, redeeming a one-time pairing/QR code, or exchanging credentials once via email & password sign-in. Only a hash of each token is stored. Under **Devices**, every user sees their paired apps and **Signed-in Web Browsers** and can rename or remove them; removing a device signs it out at once. Device tokens can't do Owner administration, manage devices or create share links.
-- **Share links** are off until the Owner enables them in Settings → Sharing. Link tokens are stored encrypted with a key derived from `BETTER_AUTH_SECRET`; changing the secret doesn't break existing links, but they can no longer be copied again from the UI.
+- **Share links** are off until the Owner enables them in Settings → Sharing, and also honor per-user `canShare` capability flags (default off for Scoped accounts). Link tokens are stored encrypted with a key derived from `BETTER_AUTH_SECRET`; changing the secret doesn't break existing links, but they can no longer be copied again from the UI.
 
 ## Uploads and background work
 

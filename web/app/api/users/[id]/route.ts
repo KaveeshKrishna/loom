@@ -1,39 +1,110 @@
 /**
- * PATCH  /api/users/:id { name?, password?, role? } — Owner only
- * DELETE /api/users/:id                             — Owner only
+ * PATCH  /api/users/:id { name?, password?, role?, homeRootPath?, storageQuotaBytes?, canWrite?, canDelete?, canShare?, disabled? } — Owner only
+ * DELETE /api/users/:id — Owner only
  *
- * Guards: the last Owner can't be demoted or deleted, and changing a
- * password signs that user out everywhere (paired apps included).
+ * Guards: the last Owner can't be demoted, scoped, disabled, or deleted;
+ * disabling or changing a password signs that user out everywhere.
  */
 import { NextResponse } from "next/server";
 import { hashPassword } from "better-auth/crypto";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, badRequest, notFound } from "@/lib/http";
+import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { forgetDeviceCache } from "@/lib/devices";
+import { parseHomeRootPath, parseStorageQuotaBytes, USER_ADMIN_SELECT } from "@/lib/user-admin";
+import { normalizeAclPath } from "@/lib/acl";
+import { isSameOrDescendant } from "@/lib/fs-guard";
 
 type Ctx = { params: Promise<{ id: string }> };
 
 export const PATCH = route<Ctx>(async (req, { params }) => {
   const owner = await requireOwner();
   const { id } = await params;
-  const { name, password, role } = await readJson<{ name?: unknown; password?: unknown; role?: unknown }>(req);
+  const body = await readJson<Record<string, unknown>>(req);
+  const { name, password, role } = body;
 
   const target = await prisma.user.findUnique({ where: { id } });
   if (!target) throw notFound("User not found");
 
-  const data: { name?: string; role?: "OWNER" | "FAMILY"; password?: string } = {};
+  const data: {
+    name?: string;
+    role?: "OWNER" | "FAMILY";
+    password?: string;
+    homeRootPath?: string | null;
+    storageQuotaBytes?: bigint | null;
+    canWrite?: boolean;
+    canDelete?: boolean;
+    canShare?: boolean;
+    disabled?: boolean;
+    scopeVersion?: { increment: number };
+  } = {};
+
   if (name !== undefined) {
     if (typeof name !== "string" || !name.trim() || name.length > 100) throw badRequest("Invalid name");
     data.name = name.trim();
   }
+  const nextRole = role === undefined ? target.role : role === "OWNER" || role === "FAMILY" ? role : (() => { throw badRequest("Role must be OWNER or FAMILY"); })();
   if (role !== undefined) {
-    if (role !== "OWNER" && role !== "FAMILY") throw badRequest("Role must be OWNER or FAMILY");
-    if (target.role === "OWNER" && role === "FAMILY") {
+    if (target.role === "OWNER" && nextRole === "FAMILY") {
+      if (id === owner.id) throw badRequest("You can't demote your own Owner account");
       const owners = await prisma.user.count({ where: { role: "OWNER" } });
       if (owners <= 1) throw badRequest("There must always be at least one Owner");
     }
-    data.role = role;
+    data.role = nextRole;
   }
+
+  let scopeChanged = role !== undefined && role !== target.role;
+  if (body.homeRootPath !== undefined) {
+    const parsedRoot = await parseHomeRootPath(body.homeRootPath);
+    if (nextRole === "OWNER" && parsedRoot !== null) {
+      throw badRequest("Owner accounts cannot be locked to a scoped home folder");
+    }
+    if (parsedRoot !== target.homeRootPath) scopeChanged = true;
+    data.homeRootPath = nextRole === "OWNER" ? null : parsedRoot;
+  }
+  if (body.storageQuotaBytes !== undefined) {
+    const parsedQuota = parseStorageQuotaBytes(body.storageQuotaBytes);
+    if (nextRole === "OWNER" && parsedQuota !== null) {
+      throw badRequest("Owner accounts cannot have a storage quota");
+    }
+    if (parsedQuota !== target.storageQuotaBytes) scopeChanged = true;
+    data.storageQuotaBytes = nextRole === "OWNER" ? null : parsedQuota;
+  }
+  if (body.canWrite !== undefined) {
+    if (typeof body.canWrite !== "boolean") throw badRequest("canWrite must be boolean");
+    if (nextRole === "OWNER" && !body.canWrite) throw badRequest("Owner accounts always have write permission");
+    if (body.canWrite !== target.canWrite) scopeChanged = true;
+    data.canWrite = nextRole === "OWNER" ? true : body.canWrite;
+  }
+  if (body.canDelete !== undefined) {
+    if (typeof body.canDelete !== "boolean") throw badRequest("canDelete must be boolean");
+    if (nextRole === "OWNER" && !body.canDelete) throw badRequest("Owner accounts always have delete permission");
+    if (body.canDelete !== target.canDelete) scopeChanged = true;
+    data.canDelete = nextRole === "OWNER" ? true : body.canDelete;
+  }
+  if (body.canShare !== undefined) {
+    if (typeof body.canShare !== "boolean") throw badRequest("canShare must be boolean");
+    if (nextRole === "OWNER" && !body.canShare) throw badRequest("Owner accounts always have share permission");
+    if (body.canShare !== target.canShare) scopeChanged = true;
+    data.canShare = nextRole === "OWNER" ? true : body.canShare;
+  }
+  if (body.disabled !== undefined) {
+    if (typeof body.disabled !== "boolean") throw badRequest("disabled must be boolean");
+    if (nextRole === "OWNER" && body.disabled) throw badRequest("Owner accounts cannot be disabled");
+    if (id === owner.id && body.disabled) throw badRequest("You can't disable your own account");
+    if (body.disabled !== target.disabled) scopeChanged = true;
+    data.disabled = nextRole === "OWNER" ? false : body.disabled;
+  }
+
+  if (nextRole === "OWNER") {
+    data.homeRootPath = null;
+    data.storageQuotaBytes = null;
+    data.canWrite = true;
+    data.canDelete = true;
+    data.canShare = true;
+    data.disabled = false;
+  }
+  if (scopeChanged) data.scopeVersion = { increment: 1 };
+
   let newHash: string | undefined;
   if (password !== undefined && password !== "") {
     if (typeof password !== "string" || password.length < 8) throw badRequest("Password must be at least 8 characters");
@@ -42,28 +113,37 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   }
 
   const user = await prisma.$transaction(async (tx) => {
-    const u = await tx.user.update({ where: { id }, data, select: { id: true, name: true, email: true, role: true } });
-    if (newHash) {
+    const u = await tx.user.update({ where: { id }, data, select: USER_ADMIN_SELECT });
+    // Prune ACL rules outside a newly assigned homeRootPath so ACL tab stays tidy.
+    if (data.homeRootPath) {
+      const rules = await tx.aclRule.findMany({ where: { userId: id }, select: { id: true, path: true } });
+      const outside = rules.filter((r) => !isSameOrDescendant(normalizeAclPath(r.path), data.homeRootPath!)).map((r) => r.id);
+      if (outside.length > 0) await tx.aclRule.deleteMany({ where: { id: { in: outside } } });
+    }
+    if (newHash && id !== owner.id) {
       await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
-      // Sign the user out everywhere, apps included (except when the Owner
-      // changes their own password — they stay signed in, here and in their
-      // apps; Devices lists those to remove one by one).
-      if (id !== owner.id) {
-        await tx.session.deleteMany({ where: { userId: id } });
-        await tx.device.deleteMany({ where: { userId: id } });
-      }
+      await tx.session.deleteMany({ where: { userId: id } });
+      await tx.device.deleteMany({ where: { userId: id } });
+    } else if (newHash) {
+      await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
+    } else if (data.disabled === true && id !== owner.id) {
+      await tx.session.deleteMany({ where: { userId: id } });
     }
     await tx.auditLog.create({
       data: {
         userId: owner.id,
         action: "USER_UPDATED",
-        details: { targetId: id, targetEmail: target.email, changed: Object.keys(data) },
+        details: {
+          targetId: id,
+          targetEmail: target.email,
+          changed: Object.keys(data).filter((k) => k !== "scopeVersion"),
+        },
       },
     });
     return u;
   });
-  if (newHash) forgetDeviceCache();
-  return NextResponse.json({ user });
+  if (newHash || scopeChanged) forgetDeviceCache();
+  return NextResponse.json(toJson({ user }));
 });
 
 export const DELETE = route<Ctx>(async (_req, { params }) => {

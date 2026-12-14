@@ -44,7 +44,8 @@ import { Prisma, type UploadSession } from "@prisma/client";
 import { prisma } from "./prisma";
 import { UPLOAD_TEMP_DIR, MEDIA_ROOT } from "./path-security";
 import { initFs } from "./fs-operations";
-import { getAcl } from "./acl";
+import { getUserScope, type UserScope } from "./scope";
+import { assertQuotaAvailable, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
   validateRelativeFilePath,
@@ -148,10 +149,15 @@ function touchUploadActivity(): void {
     .catch(() => {});
 }
 
-export function sessionJson(s: UploadSession) {
+export function sessionJson(s: UploadSession, scope?: UserScope) {
+  const destDir = scope ? scope.rewriteOpPath(s.destDir) : s.destDir;
+  const rawResult = (s.result as FinalizeResult | null) ?? null;
+  const result = rawResult
+    ? { ...rawResult, path: scope ? scope.rewriteOpPath(rawResult.path) : rawResult.path }
+    : null;
   const base = {
     id: s.id,
-    destDir: s.destDir,
+    destDir,
     relativePath: s.relativePath,
     size: Number(s.size),
     received: Number(s.received),
@@ -166,8 +172,8 @@ export function sessionJson(s: UploadSession) {
     clientRef: s.clientRef,
     chunks: chunkCount(Number(s.size), chunkSizeOf(s)),
     missing: missingChunks(s),
-    windowEnd: s.result || chunkCount(Number(s.size), chunkSizeOf(s)) === 0 ? null : windowEnd(s),
-    result: (s.result as FinalizeResult | null) ?? null,
+    windowEnd: result || chunkCount(Number(s.size), chunkSizeOf(s)) === 0 ? null : windowEnd(s),
+    result,
   };
 }
 
@@ -206,7 +212,9 @@ export async function createUploadSession(
     chunkSize?: unknown;
   }
 ) {
-  const destDir = normalizeRelPath(input.destDir);
+  const scope = await getUserScope(user);
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  const destDir = scope.toReal(input.destDir);
   const relativePath = validateRelativeFilePath(input.relativePath);
   const size = Number(input.size);
   if (!Number.isSafeInteger(size) || size < 0) throw badRequest("Invalid file size");
@@ -243,8 +251,8 @@ export async function createUploadSession(
   }
 
   const target = joinRel(destDir, relativePath);
-  const acl = await getAcl(user);
-  if (!acl.canTraverse(destDir) || !acl.canAccess(target)) throw forbidden("You can't upload here");
+  await scope.ensureHomeRootExists();
+  if (!scope.acl.canTraverse(destDir) || !scope.canWriteFileOrChild(target)) throw forbidden("You can't upload here");
   const destAbs = await resolveMediaPath(destDir, true);
   if (!(await fs.stat(destAbs)).isDirectory()) throw badRequest("Destination is not a folder");
 
@@ -252,29 +260,32 @@ export async function createUploadSession(
   if (active >= MAX_ACTIVE_SESSIONS_PER_USER) throw new HttpError(429, "Too many uploads in progress");
 
   await initFs();
-  await assertSpace(size);
 
   const lastModified = Number(input.lastModified);
   const deviceId = user.deviceId ?? null;
   let session: UploadSession;
   try {
-    session = await prisma.uploadSession.create({
-      data: {
-        userId: user.id,
-        destDir,
-        relativePath,
-        size: BigInt(size),
-        lastModified: Number.isSafeInteger(lastModified) && lastModified > 0 ? BigInt(lastModified) : null,
-        mimeType: typeof input.mimeType === "string" ? input.mimeType.slice(0, 200) : null,
-        mode,
-        chunkSize: mode === "chunks" ? chunkSize : null,
-        // Must not be NULL: set_bit(NULL, …) is NULL and would lose every chunk.
-        chunkMap: mode === "chunks" ? new Uint8Array(Math.ceil(chunkCount(size, chunkSize) / 8)) : null,
-        clientRef,
-        batchId,
-        deviceId,
-        expiresAt: new Date(Date.now() + (deviceId ? DEVICE_SESSION_TTL_MS : SESSION_TTL_MS)),
-      },
+    session = await withQuotaLock(user.id, async () => {
+      await assertSpace(size);
+      await assertQuotaAvailable(user, size);
+      return prisma.uploadSession.create({
+        data: {
+          userId: user.id,
+          destDir,
+          relativePath,
+          size: BigInt(size),
+          lastModified: Number.isSafeInteger(lastModified) && lastModified > 0 ? BigInt(lastModified) : null,
+          mimeType: typeof input.mimeType === "string" ? input.mimeType.slice(0, 200) : null,
+          mode,
+          chunkSize: mode === "chunks" ? chunkSize : null,
+          // Must not be NULL: set_bit(NULL, …) is NULL and would lose every chunk.
+          chunkMap: mode === "chunks" ? new Uint8Array(Math.ceil(chunkCount(size, chunkSize) / 8)) : null,
+          clientRef,
+          batchId,
+          deviceId,
+          expiresAt: new Date(Date.now() + (deviceId ? DEVICE_SESSION_TTL_MS : SESSION_TTL_MS)),
+        },
+      });
     });
   } catch (err) {
     // Two creates with the same clientRef raced: return the winner.
@@ -519,8 +530,12 @@ export async function finalizeUpload(
   session: UploadSession,
   onConflict: UploadConflict = "keep_both"
 ): Promise<FinalizeResult> {
-  if (session.mode !== "chunks") return finalizeOnce(user, session, onConflict);
-  if (session.result) return session.result as unknown as FinalizeResult;
+  const scope = await getUserScope(user);
+  if (session.mode !== "chunks") return finalizeOnce(user, scope, session, onConflict);
+  if (session.result) {
+    const prev = session.result as unknown as FinalizeResult;
+    return { ...prev, path: scope.rewriteOpPath(prev.path) };
+  }
   const missing = missingChunks(session);
   if (missing.length) throw conflict("Upload is not complete yet", { received: Number(session.received), missing });
   if ((inFlight.get(session.id) ?? 0) > 0) throw conflict("Chunks are still being written — try again in a moment", { retry: true });
@@ -530,7 +545,7 @@ export async function finalizeUpload(
   if (busy.has(key)) throw conflict("This upload is being finished — try again in a moment", { retry: true });
   busy.add(key);
   try {
-    return await finalizeOnce(user, session, onConflict);
+    return await finalizeOnce(user, scope, session, onConflict);
   } finally {
     busy.delete(key);
   }
@@ -549,18 +564,29 @@ async function missingDiskDirs(relDir: string): Promise<string[]> {
   return missing;
 }
 
-async function finalizeOnce(user: SessionUser, session: UploadSession, onConflict: UploadConflict): Promise<FinalizeResult> {
+async function finalizeOnce(
+  user: SessionUser,
+  scope: UserScope,
+  session: UploadSession,
+  onConflict: UploadConflict
+): Promise<FinalizeResult> {
+  if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  if (onConflict === "replace" && !scope.canDelete) {
+    throw forbidden("Delete permission is required to replace existing files");
+  }
   const file = partialPath(session.id);
-  const st = await fs.stat(file).catch(() => null);
-  if (!st) throw notFound("Upload data is missing — please start the upload again");
+  const st = await fs.lstat(file).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isFile()) throw notFound("Upload data is missing — please start the upload again");
   if (BigInt(st.size) !== session.size || session.received !== session.size) {
     throw conflict("Upload is not complete yet", { received: Number(session.received) });
   }
 
-  // Permissions may have changed while the upload was running.
+  // Permissions & home root may have changed while the upload was running.
   const target = joinRel(session.destDir, session.relativePath);
-  const acl = await getAcl(user);
-  if (!acl.canAccess(target)) throw forbidden("You can no longer upload here");
+  await scope.ensureHomeRootExists();
+  if (!scope.acl.canAccess(target)) throw forbidden("You can no longer upload here");
+
+  await withQuotaLock(user.id, () => assertQuotaAvailable(user, session.size, session.id));
 
   const dirRel = parentOf(target);
   const wanted = baseName(target);
@@ -577,7 +603,8 @@ async function finalizeOnce(user: SessionUser, session: UploadSession, onConflic
     // it can be restored. Its name is then free for the new upload.
     if (onConflict === "replace") {
       const existing = await fs.lstat(path.join(dirAbs, wanted)).catch(() => null);
-      if (existing?.isFile() && acl.canAccess(target)) {
+      if (existing?.isSymbolicLink()) throw badRequest("Cannot replace symlink");
+      if (existing?.isFile() && scope.acl.canAccess(target)) {
         await trashForReplace(user, target, path.join(dirAbs, wanted));
         replaced = true;
       }
@@ -685,7 +712,15 @@ async function finalizeOnce(user: SessionUser, session: UploadSession, onConflic
   if (processing) await notifyScanner();
   await publishTreeChange([dirRel, ...newDirs.map(parentOf)], nodeId ? [nodeId] : undefined);
 
-  return { success: true, path: finalRel, name: finalName, renamed: finalName !== wanted, replaced, nodeId, processing };
+  return {
+    success: true,
+    path: scope.rewriteOpPath(finalRel),
+    name: finalName,
+    renamed: finalName !== wanted,
+    replaced,
+    nodeId,
+    processing,
+  };
 }
 
 /** A finished upload's row: deleted ("stream"), or kept a day with its result ("chunks"). */
@@ -727,7 +762,8 @@ export async function wipeUploadBatch(
     throw badRequest("batchId or sessionIds is required");
   }
 
-  const acl = await getAcl(user);
+  const scope = await getUserScope(user);
+  const acl = scope.acl;
   const changedDirs = new Set<string>();
   const fileTargets = new Map<string, string | null>(); // rel -> nodeId
   const dirTargets = new Set<string>();
@@ -751,7 +787,7 @@ export async function wipeUploadBatch(
     await cancelUpload(s);
   }
 
-  if (batchId) {
+  if (batchId && scope.canDelete) {
     const artifacts = await prisma.uploadBatchArtifact.findMany({
       where: { userId: user.id, batchId },
     });
@@ -765,6 +801,7 @@ export async function wipeUploadBatch(
 
   let deletedFiles = 0;
   for (const [rel, nodeId] of fileTargets) {
+    if (!scope.canDelete) break;
     try {
       if (!rel || !acl.canAccess(rel)) continue;
       const abs = await resolveMediaPath(rel, false);
@@ -808,8 +845,9 @@ export async function wipeUploadBatch(
   });
 
   for (const rel of sortedDirs) {
+    if (!scope.canDelete) break;
     try {
-      if (!rel || !acl.canAccess(rel)) continue;
+      if (!rel || (scope.homeRootPath && rel === scope.homeRootPath) || !acl.canAccess(rel)) continue;
       const abs = await resolveMediaPath(rel, false);
       const release = await acquireMultiPathLock([abs]);
       try {

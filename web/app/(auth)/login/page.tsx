@@ -17,5 +17,6 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
   const userCount = await prisma.user.count();
   if (userCount === 0) redirect("/setup");
 
-  return <LoginForm next={safeNext((await searchParams).next)} />;
+  const sp = await searchParams;
+  return <LoginForm next={safeNext(sp.next)} disabledError={sp.disabled === "1"} />;
 }

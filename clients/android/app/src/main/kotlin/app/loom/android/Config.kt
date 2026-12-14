@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import app.loom.engine.LanConfig
 import app.loom.engine.Settings
+import app.loom.engine.UserInfo
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -50,6 +51,48 @@ class Config(context: Context) {
     var userEmail: String?
         get() = prefs.getString("userEmail", null)
         set(v) = prefs.edit().putString("userEmail", v).apply()
+
+    var scoped: Boolean
+        get() = prefs.getBoolean("scoped", false)
+        set(v) = prefs.edit().putBoolean("scoped", v).apply()
+
+    var canWrite: Boolean
+        get() = prefs.getBoolean("canWrite", true)
+        set(v) = prefs.edit().putBoolean("canWrite", v).apply()
+
+    var canDelete: Boolean
+        get() = prefs.getBoolean("canDelete", true)
+        set(v) = prefs.edit().putBoolean("canDelete", v).apply()
+
+    var canShare: Boolean
+        get() = prefs.getBoolean("canShare", true)
+        set(v) = prefs.edit().putBoolean("canShare", v).apply()
+
+    var storageQuotaBytes: Long?
+        get() = if (prefs.contains("storageQuotaBytes")) prefs.getLong("storageQuotaBytes", 0L) else null
+        set(v) = prefs.edit().apply {
+            if (v == null) remove("storageQuotaBytes") else putLong("storageQuotaBytes", v)
+        }.apply()
+
+    var scopeVersion: Long
+        get() = prefs.getLong("scopeVersion", 1L)
+        set(v) = prefs.edit().putLong("scopeVersion", v).apply()
+
+    fun applyUserInfo(u: UserInfo) {
+        val clearLast = (userEmail != null && userEmail != u.email) || scopeVersion != u.scopeVersion
+        prefs.edit().apply {
+            putString("userName", u.name)
+            putString("userEmail", u.email)
+            putBoolean("scoped", u.scoped)
+            putBoolean("canWrite", u.canWrite)
+            putBoolean("canDelete", u.canDelete)
+            putBoolean("canShare", u.canShare)
+            putLong("scopeVersion", u.scopeVersion)
+            val q = u.storageQuotaBytes?.toLongOrNull()
+            if (q == null) remove("storageQuotaBytes") else putLong("storageQuotaBytes", q)
+            if (clearLast) remove("lastFolder")
+        }.apply()
+    }
 
     var instanceId: String?
         get() = prefs.getString("instanceId", null)
@@ -117,6 +160,12 @@ class Config(context: Context) {
             .remove("token")
             .remove("userName")
             .remove("userEmail")
+            .remove("scoped")
+            .remove("canWrite")
+            .remove("canDelete")
+            .remove("canShare")
+            .remove("storageQuotaBytes")
+            .remove("scopeVersion")
             .remove("instanceId")
             .remove("lanUrl")
             .remove("lanCaPem")

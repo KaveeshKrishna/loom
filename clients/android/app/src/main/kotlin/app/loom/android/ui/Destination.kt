@@ -55,7 +55,7 @@ import app.loom.engine.Node
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DestinationPicker(engine: Engine, start: String, what: String, onCancel: () -> Unit, onPick: (String) -> Unit) {
+fun DestinationPicker(engine: Engine, start: String, what: String, accountCanWrite: Boolean = true, onCancel: () -> Unit, onPick: (String) -> Unit) {
     var path by rememberSaveable { mutableStateOf(start) }
     var folders by remember { mutableStateOf<List<Node>?>(null) }
     var canWrite by remember { mutableStateOf(false) }
@@ -119,14 +119,19 @@ fun DestinationPicker(engine: Engine, start: String, what: String, onCancel: () 
         }
         Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!canWrite && folders != null) {
+                val writable = accountCanWrite && canWrite
+                if (!writable && folders != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Lock, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(8.dp))
-                        Text("You can't add files here. Open a folder you can change.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            if (!accountCanWrite) "This account is read-only and cannot upload files." else "You can't add files here. Open a folder you can change.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
-                Button(onClick = { onPick(path) }, enabled = canWrite, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Button(onClick = { onPick(path) }, enabled = writable, modifier = Modifier.fillMaxWidth().height(48.dp)) {
                     Text("Upload to ${crumbs.last().second}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }

@@ -62,11 +62,15 @@ export async function resolveAndValidate(
   }
 
   // Reject obvious traversal patterns before any filesystem call
-  const normalized = path.normalize(relativePath);
+  if (typeof relativePath !== "string" || relativePath.includes("\0") || relativePath.includes("\\")) {
+    throw new PathSecurityError(`Path traversal attempt blocked: ${String(relativePath)}`);
+  }
+  const normalized = path.posix.normalize(relativePath);
   if (
     normalized.startsWith("..") ||
     normalized.includes("/../") ||
-    normalized === ".."
+    normalized === ".." ||
+    path.isAbsolute(normalized)
   ) {
     throw new PathSecurityError(
       `Path traversal attempt blocked: ${relativePath}`
@@ -86,21 +90,45 @@ export async function resolveAndValidate(
       allowedRoot = MEDIA_ROOT;
   }
 
-  // Build the candidate absolute path
-  const candidate = path.join(allowedRoot, normalized);
+  const allowedRootReal = await realpath(allowedRoot).catch(() => path.resolve(allowedRoot));
+  const candidate = path.resolve(allowedRoot, normalized);
+  if (!candidate.startsWith(allowedRoot + path.sep) && candidate !== allowedRoot) {
+    throw new PathSecurityError(`Candidate path escapes root: ${relativePath}`);
+  }
 
-  // If the item exists, resolve symlinks and confirm it is still under the root.
-  // If it does not exist, use path.resolve to get the logical absolute path and
-  // check the parent chain. This prevents symlink-based escapes.
+  // Resolve symlinks: if candidate doesn't exist yet, resolve the deepest
+  // existing ancestor directory so an ancestor symlink can never escape.
   let resolved: string;
   try {
     resolved = await realpath(candidate);
   } catch {
-    // Path doesn't exist yet — use logical resolution
-    resolved = candidate;
+    if (mustExist) {
+      throw new PathSecurityError(`Path does not exist: ${relativePath}`);
+    }
+    const trailing: string[] = [];
+    let cur = candidate;
+    while (cur !== allowedRoot && cur !== path.dirname(cur)) {
+      trailing.unshift(path.basename(cur));
+      cur = path.dirname(cur);
+      try {
+        const realParent = await realpath(cur);
+        if (!realParent.startsWith(allowedRootReal + path.sep) && realParent !== allowedRootReal) {
+          throw new PathSecurityError(`Ancestor escapes allowed root: ${relativePath}`);
+        }
+        resolved = path.join(allowedRoot, path.relative(allowedRootReal, realParent), ...trailing);
+        break;
+      } catch (err) {
+        if (err instanceof PathSecurityError) throw err;
+      }
+    }
+    // If cur walked up to allowedRoot itself, check allowedRoot and keep candidate
+    resolved ??= candidate;
   }
 
-  if (!resolved.startsWith(allowedRoot + path.sep) && resolved !== allowedRoot) {
+  if (
+    (!resolved.startsWith(allowedRootReal + path.sep) && resolved !== allowedRootReal) &&
+    (!resolved.startsWith(allowedRoot + path.sep) && resolved !== allowedRoot)
+  ) {
     throw new PathSecurityError(
       `Resolved path escapes allowed root. Candidate: ${candidate}, Resolved: ${resolved}, Root: ${allowedRoot}`
     );

@@ -5,19 +5,21 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, forbidden, notFound } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
-import { normalizeRelPath } from "@/lib/fs-guard";
+import { getUserScope } from "@/lib/scope";
 import { nodeInclude, serializeListed } from "@/lib/listing";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
-  const path = normalizeRelPath(req.nextUrl.searchParams.get("path"));
-  const acl = await getAcl(user);
-  if (!acl.canTraverse(path)) throw forbidden();
+  const scope = await getUserScope(user);
+  await scope.ensureHomeRootExists();
 
-  if (path) {
+  const virtualPath = req.nextUrl.searchParams.get("path");
+  const realPath = scope.toReal(virtualPath);
+  if (!scope.canBrowse(realPath)) throw forbidden();
+
+  if (realPath) {
     const dir = await prisma.fileNode.findFirst({
-      where: { relativePath: path, inTrash: false },
+      where: { relativePath: realPath, inTrash: false },
       select: { type: true },
     });
     if (!dir) throw notFound("Folder not found");
@@ -25,13 +27,19 @@ export const GET = route(async (req) => {
   }
 
   const children = await prisma.fileNode.findMany({
-    where: { parentPath: path, inTrash: false, isVisible: true },
+    where: { parentPath: realPath, inTrash: false, isVisible: true },
     include: nodeInclude,
     take: 50_000,
   });
-  const visible = acl.isOwner ? children : children.filter((n) => acl.canTraverse(n.relativePath));
+  const visible = scope.isOwner ? children : children.filter((n) => scope.canBrowse(n.relativePath));
   return NextResponse.json(
-    { path, children: await serializeListed(visible), canWrite: acl.canAccess(path) },
+    {
+      path: scope.toVirtual(realPath) ?? "",
+      children: await serializeListed(visible, scope),
+      canWrite: scope.canWriteDir(realPath),
+      canDelete: scope.canDelete && scope.canBrowse(realPath),
+      canShare: scope.canShare,
+    },
     { headers: { "Cache-Control": "no-store" } }
   );
 });

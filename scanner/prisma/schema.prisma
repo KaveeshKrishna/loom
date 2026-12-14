@@ -17,10 +17,17 @@ model User {
   name          String
   emailVerified Boolean   @default(false)
   image         String?
-  password      String?
-  role          Role      @default(FAMILY)
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  password          String?
+  role              Role      @default(FAMILY)
+  homeRootPath      String?
+  storageQuotaBytes BigInt?
+  canWrite          Boolean   @default(true)
+  canDelete         Boolean   @default(true)
+  canShare          Boolean   @default(true)
+  disabled          Boolean   @default(false)
+  scopeVersion      Int       @default(1)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   sessions       Session[]
   accounts       Account[]
@@ -425,6 +432,7 @@ model TrashItem {
 
   @@index([expiresAt])
   @@index([deletedByUserId])
+  @@index([originalPath])
   @@map("trash_items")
 }
 

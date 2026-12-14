@@ -86,7 +86,7 @@ Open Loom in your browser. A fresh install with no users shows a **setup page** 
 
 The setup page and its API only work while there are no users at all. Once an account exists the page redirects to login, and the API refuses with a 403, so it can never be used to create a second Owner, even if two setup requests arrive at the same moment.
 
-Nobody can sign up on their own. The Owner creates further accounts in **Settings → Users**; new accounts get the **Family** role by default. A Family user can be restricted to certain folders in **Settings → Permissions**.
+Nobody can sign up on their own. The Owner creates further accounts in **Settings → Users** (choosing **Family**, **Scoped Partner** locked to a single folder as their Home, **Scoped Viewer**, or **Owner**, with optional quotas and granular permissions). Family users can also be restricted with folder rules in **Settings → Permissions**.
 
 ## After installing
 

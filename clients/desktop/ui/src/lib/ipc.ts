@@ -75,11 +75,23 @@ export interface Conflict {
   same: boolean;
 }
 
+export interface AppUser {
+  name: string;
+  email: string;
+  role?: string;
+  scoped?: boolean;
+  canWrite?: boolean;
+  canDelete?: boolean;
+  canShare?: boolean;
+  storageQuotaBytes?: string | null;
+  scopeVersion?: number;
+}
+
 export interface AppState {
   configured: boolean;
   serverUrl: string | null;
   serverVersion: string | null;
-  user: { name: string; email: string } | null;
+  user: AppUser | null;
   deviceName: string;
   version: string;
 }

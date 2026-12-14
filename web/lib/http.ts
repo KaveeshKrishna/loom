@@ -29,9 +29,30 @@ export interface SessionUser {
   email: string;
   name: string;
   role: Role;
+  homeRootPath: string | null;
+  storageQuotaBytes: bigint | null;
+  canWrite: boolean;
+  canDelete: boolean;
+  canShare: boolean;
+  disabled: boolean;
+  scopeVersion: number;
   /** Set when the caller is a paired app using its device token (lib/devices.ts). */
   deviceId?: string;
 }
+
+const SESSION_USER_SELECT = {
+  id: true,
+  email: true,
+  name: true,
+  role: true,
+  homeRootPath: true,
+  storageQuotaBytes: true,
+  canWrite: true,
+  canDelete: true,
+  canShare: true,
+  disabled: true,
+  scopeVersion: true,
+} as const;
 
 export { HttpError, badRequest, forbidden, notFound, conflict } from "@/lib/http-errors";
 
@@ -53,7 +74,7 @@ export async function getSessionUser(): Promise<SessionUser | null> {
     if (!device) return null;
     const user = await prisma.user.findUnique({
       where: { id: device.userId },
-      select: { id: true, email: true, name: true, role: true },
+      select: SESSION_USER_SELECT,
     });
     return user ? { ...user, deviceId: device.id } : null;
   }
@@ -61,7 +82,7 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   if (!session?.user?.id) return null;
   const user = await prisma.user.findUnique({
     where: { id: session.user.id },
-    select: { id: true, email: true, name: true, role: true },
+    select: SESSION_USER_SELECT,
   });
   return user;
 }
@@ -69,6 +90,7 @@ export async function getSessionUser(): Promise<SessionUser | null> {
 export async function requireUser(): Promise<SessionUser> {
   const user = await getSessionUser();
   if (!user) throw new HttpError(401, "Unauthorized");
+  if (user.disabled) throw forbidden("This account has been disabled by the Owner");
   return user;
 }
 

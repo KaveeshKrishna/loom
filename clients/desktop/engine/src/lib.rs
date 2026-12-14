@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch, Notify};
 
-pub use api::{Api, ClientInfo, LanConfig, NetworkTestReport, ServerConfig, Via, WipeOutcome};
+pub use api::{Api, ClientInfo, LanConfig, NetworkTestReport, ServerConfig, UserInfo, Via, WipeOutcome};
 pub use error::{Error, Result};
 pub use model::*;
 
@@ -706,6 +706,9 @@ impl Engine {
                 if !self.s.disk_full.swap(true, Ordering::SeqCst) {
                     let _ = self.s.events.send(Event::DiskFull);
                 }
+            }
+            Err(Error::QuotaExceeded(msg)) => {
+                let _ = store.set_state(item.id, ItemState::Failed, Some(&msg));
             }
             Err(e) if e.is_transient() || matches!(e, Error::SessionGone | Error::SourceChanged) => {
                 let _ = store.set_waiting(item.id, &e.to_string(), now_ms() + backoff_ms(item.attempts));

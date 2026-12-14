@@ -6,7 +6,8 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, requireBrowserUser, readJson, badRequest, forbidden, notFound, HttpError } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope, type UserScope } from "@/lib/scope";
+import { baseName } from "@/lib/fs-guard";
 import { isSharingEnabled, newToken, hashToken, encryptToken, decryptToken, hashSharePassword, shareUrl } from "@/lib/shares";
 
 type LinkRow = Awaited<ReturnType<typeof listQuery>>[number];
@@ -23,13 +24,14 @@ function listQuery(where: object) {
   });
 }
 
-function serializeLink(l: LinkRow) {
+function serializeLink(l: LinkRow, scope: UserScope) {
   const token = decryptToken(l.tokenEnc);
   const now = new Date();
+  const rel = scope.isOwner ? l.fileNode.relativePath : (scope.toVirtualChild(l.fileNode.relativePath) ?? baseName(l.fileNode.relativePath));
   return {
     id: l.id,
     url: token ? shareUrl(token) : null,
-    fileNode: l.fileNode,
+    fileNode: { ...l.fileNode, relativePath: rel },
     createdBy: l.createdBy,
     hasPassword: !!l.passwordHash,
     allowDownload: l.allowDownload,
@@ -38,12 +40,17 @@ function serializeLink(l: LinkRow) {
     createdAt: l.createdAt,
     lastAccessedAt: l.lastAccessedAt,
     accessCount: l.accessCount,
-    active: !l.revokedAt && (!l.expiresAt || l.expiresAt > now) && !l.fileNode.inTrash,
+    active:
+      !l.revokedAt &&
+      (!l.expiresAt || l.expiresAt > now) &&
+      !l.fileNode.inTrash &&
+      (scope.isOwner || scope.canShare),
   };
 }
 
 export const GET = route(async (req) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const sp = req.nextUrl.searchParams;
   const fileNodeId = sp.get("fileNodeId");
   const everyone = user.role === "OWNER" && (sp.get("all") === "1" || !!fileNodeId);
@@ -52,8 +59,16 @@ export const GET = route(async (req) => {
     ...(everyone ? {} : { createdById: user.id }),
   };
   const links = await listQuery(where);
+  const visible = scope.isOwner
+    ? links
+    : links.filter((l) => scope.toVirtualChild(l.fileNode.relativePath) !== null && scope.canReadTree(l.fileNode.relativePath));
   return NextResponse.json(
-    { enabled: await isSharingEnabled(), canViewAll: user.role === "OWNER", links: links.map(serializeLink) },
+    {
+      enabled: await isSharingEnabled(),
+      canViewAll: user.role === "OWNER",
+      canShare: scope.canShare,
+      links: visible.map((l) => serializeLink(l, scope)),
+    },
     { headers: { "Cache-Control": "no-store" } }
   );
 });
@@ -61,13 +76,16 @@ export const GET = route(async (req) => {
 export const POST = route(async (req) => {
   // Public links are created from a browser session, not with an app's token.
   const user = await requireBrowserUser();
+  const scope = await getUserScope(user);
+  if (!scope.canShare) throw forbidden("Creating share links is disabled for your account");
   if (!(await isSharingEnabled())) throw new HttpError(403, "Share links are turned off. The Owner can enable them in Settings → Sharing.");
   const body = await readJson<{ fileNodeId?: string; expiresInDays?: unknown; password?: unknown; allowDownload?: unknown }>(req);
   if (typeof body.fileNodeId !== "string") throw badRequest("fileNodeId is required");
   const node = await prisma.fileNode.findUnique({ where: { id: body.fileNodeId } });
   if (!node || node.inTrash) throw notFound();
-  const acl = await getAcl(user);
-  if (!acl.canAccessTree(node.relativePath)) throw forbidden("You can only share items you (and everything inside them) can access");
+  if (!scope.canShareTree(node.relativePath)) {
+    throw forbidden("You can only share items you (and everything inside them) can access");
+  }
 
   let expiresAt: Date | null = null;
   if (body.expiresInDays != null && body.expiresInDays !== "") {
@@ -97,5 +115,5 @@ export const POST = route(async (req) => {
     data: { userId: user.id, action: "SHARE_CREATED", details: { path: node.relativePath, linkId: link.id, expiresAt, password: !!passwordHash } },
   });
   const [row] = await listQuery({ id: link.id });
-  return NextResponse.json({ link: { ...serializeLink(row), url: shareUrl(token) } }, { status: 201 });
+  return NextResponse.json({ link: { ...serializeLink(row, scope), url: shareUrl(token) } }, { status: 201 });
 });

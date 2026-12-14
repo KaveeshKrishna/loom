@@ -44,6 +44,7 @@ const EMPTY: VideoProbeResult = {
 export async function probeVideo(absolutePath: string, timeoutMs = 20_000): Promise<VideoProbeResult> {
   return new Promise((resolve) => {
     const args = [
+      "-protocol_whitelist", "file,pipe",
       "-v", "error",
       "-show_entries", "format=duration:stream=codec_type,codec_name,pix_fmt,width,height",
       "-of", "json",

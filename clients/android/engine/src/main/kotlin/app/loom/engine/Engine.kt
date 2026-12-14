@@ -50,6 +50,7 @@ class Engine private constructor(
     /** True while the phone is on a metered network (mobile data). */
     private val metered: () -> Boolean,
     private val onServerUpdated: ((ServerConfig) -> Unit)? = null,
+    private val onUserUpdated: ((UserInfo) -> Unit)? = null,
 ) {
     companion object {
         /** Open the queue at [db] and start working. */
@@ -61,7 +62,8 @@ class Engine private constructor(
             files: LocalFiles = JvmFiles(),
             metered: () -> Boolean = { false },
             onServerUpdated: ((ServerConfig) -> Unit)? = null,
-        ) = Engine(Store.open(db), server, settings, userAgent, files, metered, onServerUpdated).also { it.launch() }
+            onUserUpdated: ((UserInfo) -> Unit)? = null,
+        ) = Engine(Store.open(db), server, settings, userAgent, files, metered, onServerUpdated, onUserUpdated).also { it.launch() }
 
         private fun backoffMs(attempts: Long): Long {
             // 1 s, 2 s, 4 s … up to a minute, with jitter so retries don't line up.
@@ -142,7 +144,9 @@ class Engine private constructor(
     suspend fun refreshServer() {
         try {
             val info = api.clientInfo()
-            if (!info.hasUser) throw LoomException.SignedOut()
+            val user = info.user ?: if (info.hasUser) null else throw LoomException.SignedOut()
+            if (user == null && !info.hasUser) throw LoomException.SignedOut()
+            user?.let { onUserUpdated?.invoke(it) }
             offline.set(false)
             limits = info.upload
             canMkdirReuse = "mkdir.ifExists.v1" in info.capabilities || "mkdir.reuse" in info.capabilities
@@ -594,6 +598,7 @@ class Engine private constructor(
                 store.setWaiting(item.id, "Loom's drive is full", nowMs() + 60_000)
                 if (!diskFull.getAndSet(true)) emit(EngineEvent.DiskFull)
             }
+            e is LoomException.QuotaExceeded -> store.setState(item.id, ItemState.Failed, e.message)
             e is LoomException.Transient || e is LoomException.SessionGone || e is LoomException.SourceChanged -> {
                 store.setWaiting(item.id, e.message ?: "Network error", nowMs() + backoffMs(item.attempts))
                 if (e is LoomException.Transient) {

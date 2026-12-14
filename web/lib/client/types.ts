@@ -1,4 +1,12 @@
 /** Shape of a file/folder as returned by the listing APIs (BigInts arrive as strings). */
+export interface NodePermissions {
+  canEdit: boolean;
+  canDelete: boolean;
+  canShare: boolean;
+  canDownload: boolean;
+  canInspect: boolean;
+}
+
 export interface LNode {
   id: string;
   relativePath: string;
@@ -23,6 +31,7 @@ export interface LNode {
   } | null;
   /** Thumbnail/preview is being generated in the background */
   processing?: boolean;
+  permissions?: NodePermissions;
 }
 
 export function thumbUrl(n: LNode): string | null {

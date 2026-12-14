@@ -271,6 +271,9 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         }
 
     private fun signedInAs(server: String, r: Pairing.Result.Approved) {
+        if (app.config.userEmail != r.userEmail) {
+            app.config.lastFolder = ""
+        }
         app.config.serverUrl = server
         app.config.token = r.token
         app.config.userName = r.userName
@@ -359,7 +362,7 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
                 when (val s = screen) {
                     Screen.Transfers -> TransfersScreen(e, wide, onBack = { screen = Screen.Loom; w.triggerRefresh() }, onShowInLoom = { screen = Screen.Loom; w.openFolder(it) })
                     Screen.Settings -> SettingsScreen(app, onBack = { screen = Screen.Loom }, onSignOut = ::signOut)
-                    is Screen.Destination -> DestinationPicker(e, app.config.lastFolder, Format.items(s.uris.size), onCancel = { screen = Screen.Loom }) { dest ->
+                    is Screen.Destination -> DestinationPicker(e, app.config.lastFolder, Format.items(s.uris.size), accountCanWrite = app.config.canWrite, onCancel = { screen = Screen.Loom }) { dest ->
                         screen = Screen.Loom
                         upload(dest, s.uris.map { UploadSource(it.toString()) }, s.uris.size)
                     }
@@ -368,18 +371,27 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
             }
         }
         dropped?.let { uris ->
-            val (folder, _) = location ?: ("" to false)
+            val (folder, folderCanWrite) = location ?: ("" to app.config.canWrite)
+            val writable = app.config.canWrite && folderCanWrite
             AlertDialog(
                 onDismissRequest = { dropped = null },
-                title = { Text("Upload to ${folder.substringAfterLast('/').ifEmpty { "Loom" }}?") },
-                text = { Text(Format.items(uris.size)) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        dropped = null
-                        uploadCopies(folder, uris)
-                    }) { Text("Upload") }
+                title = { Text(if (writable) "Upload to ${folder.substringAfterLast('/').ifEmpty { "Loom" }}?" else "Folder is read-only") },
+                text = {
+                    Text(
+                        if (writable) Format.items(uris.size)
+                        else if (!app.config.canWrite) "This account is read-only and cannot upload files."
+                        else "You can't add files here. Open a folder you can change.",
+                    )
                 },
-                dismissButton = { TextButton(onClick = { dropped = null }) { Text("Cancel") } },
+                confirmButton = {
+                    if (writable) {
+                        TextButton(onClick = {
+                            dropped = null
+                            uploadCopies(folder, uris)
+                        }) { Text("Upload") }
+                    }
+                },
+                dismissButton = { TextButton(onClick = { dropped = null }) { Text(if (writable) "Cancel" else "OK") } },
             )
         }
     }

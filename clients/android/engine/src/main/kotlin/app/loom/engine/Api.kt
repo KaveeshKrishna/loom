@@ -73,6 +73,19 @@ data class UploadLimits(
 
 data class LanInfo(val url: String, val caPem: String)
 
+data class UserInfo(
+    val id: String,
+    val name: String,
+    val email: String,
+    val role: String,
+    val scoped: Boolean = false,
+    val canWrite: Boolean = true,
+    val canDelete: Boolean = true,
+    val canShare: Boolean = true,
+    val storageQuotaBytes: String? = null,
+    val scopeVersion: Long = 1L,
+)
+
 data class ClientInfo(
     val product: String,
     val version: String,
@@ -80,6 +93,7 @@ data class ClientInfo(
     val upload: UploadLimits,
     val lan: LanInfo?,
     val raw: JsonObject,
+    val user: UserInfo? = null,
     val hasUser: Boolean = true,
     val capabilities: Set<String> = emptySet(),
     val lanConfigured: Boolean = false,
@@ -604,6 +618,21 @@ class Api(config: ServerConfig, private val userAgent: String) {
         fun parseClientInfo(o: JsonObject): ClientInfo {
             val up = o["upload"].obj()
             val lan = o["lan"].obj()
+            val userObj = o["user"]?.takeIf { it !is JsonNull }?.obj()
+            val user = userObj?.let { u ->
+                UserInfo(
+                    id = u["id"].str() ?: "",
+                    name = u["name"].str() ?: "",
+                    email = u["email"].str() ?: "",
+                    role = u["role"].str() ?: "FAMILY",
+                    scoped = u["scoped"].bool() ?: false,
+                    canWrite = u["canWrite"].bool() ?: true,
+                    canDelete = u["canDelete"].bool() ?: true,
+                    canShare = u["canShare"].bool() ?: true,
+                    storageQuotaBytes = u["storageQuotaBytes"].str(),
+                    scopeVersion = u["scopeVersion"].long() ?: 1L,
+                )
+            }
             return ClientInfo(
                 product = o["product"].str() ?: "",
                 version = o["version"].str() ?: "",
@@ -617,7 +646,8 @@ class Api(config: ServerConfig, private val userAgent: String) {
                 ),
                 lan = lan?.let { l -> l["url"].str()?.let { u -> l["caPem"].str()?.let { LanInfo(u, it) } } },
                 raw = o,
-                hasUser = o["user"]?.let { it !is JsonNull } == true,
+                user = user,
+                hasUser = userObj != null,
                 capabilities = (o["capabilities"] as? JsonArray)?.mapNotNull { it.str() }?.toSet() ?: emptySet(),
                 lanConfigured = o["lanConfigured"].bool() ?: (lan != null),
             )
@@ -637,10 +667,16 @@ class Api(config: ServerConfig, private val userAgent: String) {
 
         /** Turn a non-success answer into an error the engine knows how to handle. */
         fun classify(status: Int, body: JsonElement?): LoomException {
-            val msg = body.obj()?.get("error").str()
+            val obj = body.obj()
+            val msg = obj?.get("error").str()
             return when (status) {
                 401 -> LoomException.SignedOut()
-                507 -> LoomException.DiskFull()
+                507 -> {
+                    val isQuota = obj?.get("quotaExceeded").bool() == true ||
+                        (msg?.contains("quota", ignoreCase = true) == true)
+                    if (isQuota) LoomException.QuotaExceeded(msg ?: "Storage quota exceeded")
+                    else LoomException.DiskFull()
+                }
                 408, 425, 429 -> LoomException.Transient(msg ?: "Loom is busy")
                 in 500..599 -> LoomException.Transient(msg ?: "Loom isn't answering properly ($status)")
                 else -> LoomException.Permanent("$status ${msg ?: "error"}")

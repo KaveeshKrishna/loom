@@ -131,7 +131,17 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
           configured: scenario !== "onboarding",
           serverUrl: "https://loom.example.com",
           serverVersion: "2.2.0",
-          user: { name: "Alex", email: "owner@example.com" },
+          user: {
+            name: "Alex",
+            email: "owner@example.com",
+            role: "OWNER",
+            scoped: false,
+            canWrite: true,
+            canDelete: true,
+            canShare: true,
+            storageQuotaBytes: null,
+            scopeVersion: 1,
+          },
           deviceName: "STUDY-PC",
           version: "1.0.0",
         };

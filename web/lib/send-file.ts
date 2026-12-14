@@ -75,8 +75,8 @@ function parseRange(header: string, size: number): { start: number; end: number 
 }
 
 export async function sendFile(req: Request, absPath: string, opts: SendOptions): Promise<Response> {
-  const stat = await fs.stat(absPath);
-  if (!stat.isFile()) return Response.json({ error: "Not a file" }, { status: 400 });
+  const stat = await fs.lstat(absPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) return Response.json({ error: "Not a file" }, { status: 400 });
 
   const size = stat.size;
   const etag = `"${size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;

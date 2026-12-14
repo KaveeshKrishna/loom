@@ -7,18 +7,23 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
-import { getAcl } from "@/lib/acl";
+import { getUserScope } from "@/lib/scope";
 import { makeDirectory, type MkdirIfExists } from "@/lib/file-ops";
 
 export const POST = route(async (req) => {
   const user = await requireUser();
+  const scope = await getUserScope(user);
   const { parentPath, name, ifExists, batchId } = await readJson<{
     parentPath?: string;
     name?: string;
     ifExists?: MkdirIfExists;
     batchId?: string;
   }>(req);
-  const acl = await getAcl(user);
-  const result = await makeDirectory(user, acl, parentPath ?? "", name ?? "", { ifExists, batchId });
-  return NextResponse.json({ success: true, ...result });
+  const realParent = scope.toReal(parentPath ?? "");
+  const result = await makeDirectory(user, scope.acl, realParent, name ?? "", { ifExists, batchId });
+  return NextResponse.json({
+    success: true,
+    ...result,
+    path: scope.toVirtual(result.path) ?? result.path,
+  });
 });

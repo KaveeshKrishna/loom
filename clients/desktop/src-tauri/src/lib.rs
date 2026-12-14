@@ -317,9 +317,15 @@ pub async fn start_engine(a: &AppRef) -> bool {
         let _ = engine.api().update_device(VERSION, None).await;
         if let Ok(info) = engine.api().client_info().await {
             let mut c = a2.config.lock().unwrap();
+            let prev_scope = c.user.as_ref().map(|u| (u.email.clone(), u.scope_version));
             c.server_version = Some(info.version);
             if let Some(u) = info.user {
-                c.user = Some(config::UserInfo { name: u.name, email: u.email });
+                let changed = matches!(prev_scope, Some((ref e, v)) if e != &u.email || v != u.scope_version);
+                if changed {
+                    *a2.last_folder.lock().unwrap() = None;
+                    *a2.location.lock().unwrap() = None;
+                }
+                c.apply_user_info(&u);
             }
             let api_cfg = engine.api().config();
             c.instance_id = api_cfg.instance_id;
