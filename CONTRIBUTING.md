@@ -92,9 +92,36 @@ A few load-bearing patterns that aren't obvious from reading any single file. Pl
 
 ## Releases
 
-1. Bump `VERSION`, and the `version` in `web/package.json` and `scanner/package.json` (plus `clients/desktop/CHANGELOG.md` / `clients/android/CHANGELOG.md` and client version files when releasing apps).
-2. Add a section to [CHANGELOG.md](CHANGELOG.md), including anything people must do by hand. `update.sh` shows the version and change list before updating.
+Loom ships three independently versioned targets: the **server** (`loom-web` / `loom-scanner`), **Loom for Windows**, and **Loom for Android**. Only push release tags for the target(s) that actually received changes:
+
+### Which version(s) to bump
+
+- **Server only changes** (`web/`, `scanner/`, `compose.yml`, `scripts/`): bump only the **server** version.
+- **Windows app only changes** (`clients/desktop/`): bump and tag only **Loom for Windows** (`desktop-vX.Y.Z`).
+- **Android app only changes** (`clients/android/`): bump and tag only **Loom for Android** (`android-vX.Y.Z`).
+- **Cross-platform or shared client changes** (for example new server API capabilities, permissions, transfers, or UI behavior updated in both `clients/desktop/` and `clients/android/`): bump and tag **both** apps independently alongside the server release.
+
+Use Semantic Versioning (`MINOR` for new features, server compatibility/protocol updates, or major UX/security changes; `PATCH` for bug fixes). Because both desktop and Android apps check GitHub's rolling `updates` release manifests (`windows.json` / `android.json`) and skip any build whose version isn't strictly newer (`version` on Windows; integer `versionCode` on Android), **always bump the affected app version(s) and push their release tag(s)** whenever meaningful app changes are shipped.
+
+### Release checklists
+
+**Server (`loom-web` / `loom-scanner`):**
+
+1. Bump [VERSION](VERSION), and `version` in `web/package.json` and `scanner/package.json`.
+2. Add a `## X.Y.Z` section to [CHANGELOG.md](CHANGELOG.md), including anything people must do by hand (`./scripts/update.sh` displays the version and change list before updating).
 3. If there are manual steps, add a version note to [docs/UPGRADING.md](docs/UPGRADING.md).
+
+**Loom for Windows (`clients/desktop/`):**
+
+1. Bump `version` in `clients/desktop/src-tauri/tauri.conf.json`, `clients/desktop/Cargo.toml`, `clients/desktop/Cargo.lock` (both `loom-desktop` and `loom-engine`), `clients/desktop/package.json`, and `clients/desktop/package-lock.json`.
+2. Add an exact `## X.Y.Z` heading to `clients/desktop/CHANGELOG.md` (`.github/workflows/desktop.yml` extracts notes by matching `## <version>`).
+3. Commit and push the branch changes (`dev` / `main`), then push tag `desktop-vX.Y.Z` so GitHub Actions builds, tests, signs, publishes the release, and updates `updates/windows.json`.
+
+**Loom for Android (`clients/android/`):**
+
+1. Increment integer `versionCode` by `1` (strictly monotonic; Android's updater ignores builds with `versionCode <= installed`) and bump `versionName` in `clients/android/app/version.properties`.
+2. Add an exact `## X.Y.Z` heading to `clients/android/CHANGELOG.md` (`.github/workflows/android.yml` extracts notes by matching `## <version>`).
+3. Commit and push the branch changes (`dev` / `main`), then push tag `android-vX.Y.Z` so GitHub Actions runs engine/emulator tests, signs the APK, publishes the release, and updates `updates/android.json`.
 
 ## Pull requests
 

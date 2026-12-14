@@ -84,11 +84,13 @@ Uninstall Loom like any app. To also sign it out of Loom, remove it under **Devi
 
 ## Building the apps yourself
 
-The apps are built by GitHub Actions (`.github/workflows/desktop.yml`); a tag `desktop-v<version>` publishes a release. To build and publish your own (for example from a fork):
+Only release-bump the app(s) whose code changed (Windows only, Android only, or both when features/protocols span both clients); see [CONTRIBUTING.md → Releases](../CONTRIBUTING.md#releases) for the full versioning policy.
+
+The Windows app is built by GitHub Actions (`.github/workflows/desktop.yml`); a tag `desktop-v<version>` publishes a release. To build and publish your own (for example from a fork):
 
 1. Make an updater key pair: `cd clients/desktop && npx tauri signer generate -w loom-updater.key`. Put the public key in `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`), and point `plugins.updater.endpoints` at your own repository's `releases/download/updates/windows.json`.
 2. In your repository's **Settings › Secrets and variables › Actions**, add `TAURI_SIGNING_PRIVATE_KEY` (the private key file's contents) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-3. Set the version in `src-tauri/tauri.conf.json`, `Cargo.toml` and `package.json`, describe it in `clients/desktop/CHANGELOG.md`, and push a tag `desktop-v<version>`. The workflow builds and tests the installer, checks that an installed copy updates itself to it, publishes the release and updates the `updates` release that installed apps check.
+3. Set the version in `src-tauri/tauri.conf.json`, `Cargo.toml`, `Cargo.lock` (`loom-desktop` and `loom-engine`), `package.json`, and `package-lock.json`, add a matching `## <version>` section in `clients/desktop/CHANGELOG.md`, commit/push, and push a tag `desktop-v<version>`. The workflow builds and tests the installer, checks that an installed copy updates itself to it, publishes the release and updates the `updates` release that installed apps check.
 
 Without the signing key the workflow still builds and tests an installer, just without self-updates.
 
@@ -97,7 +99,7 @@ The Android app is built by `.github/workflows/android.yml` (the engine's tests 
 1. Make a signing key: `keytool -genkeypair -keystore loom-release.jks -alias loom -keyalg RSA -keysize 4096 -validity 10000 -dname CN=Loom`. Keep it safe: an app signed with another key can't update an installed one.
 2. Add the secrets `ANDROID_KEYSTORE_BASE64` (`base64 -w0 loom-release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 3. Point the app's update check at your repository: build with `-PloomUpdateUrl=https://github.com/<you>/loom/releases/download/updates/android.json` (or change the default in `clients/android/app/build.gradle.kts`).
-4. Set the version in `clients/android/app/version.properties` (raise `versionCode` every time), describe it in `clients/android/CHANGELOG.md`, and push a tag `android-v<version>`.
+4. Increment `versionCode` by `1` and set `versionName` in `clients/android/app/version.properties`, add a matching `## <version>` section in `clients/android/CHANGELOG.md`, commit/push, and push a tag `android-v<version>`.
 
 To build locally you need JDK 17, Gradle 8.11 and the Android SDK: `cd clients/android && gradle :app:assembleDebug`. The engine alone builds without the SDK: `gradle -PengineOnly :engine:test` (with `LOOM_TEST_URL` set to a test Loom to run its live tests).
 

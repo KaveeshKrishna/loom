@@ -4,6 +4,13 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.3.0
+
+- **Scoped Home Root & permission-aware UI** (needs Loom 2.4.0): shows scoped workspaces directly from **Home** without exposing parent paths, disables uploads and read-only folders when write access is off, hides **Wipe everything uploaded** when delete access is off, and blocks **Replace** on conflicts for upload-only accounts.
+- **Per-user storage quota reporting**: stops queued transfers clearly with the workspace quota error instead of reporting that the server's drive is full.
+- **Live account & scope sync without restarting**: refreshes permissions and `scopeVersion` in real time (`UserUpdated` + 60 s background checks) and clears cached recent destinations whenever account scope changes.
+- **Account sign-out isolation & transfer error clarity**: clears local `transfers.db` transfer history on sign-out and surfaces per-batch error details even when transfer rows are collapsed.
+
 ## 1.2.1
 
 - **Fixed File Explorer multi-folder "Upload to Loom" / "Send to" freeze**: coalesces simultaneous Explorer launches cleanly on an async worker instead of synchronously creating WebView2 windows inside Windows single-instance callbacks, preventing the blank white freeze when selecting multiple folders.

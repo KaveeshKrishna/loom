@@ -1,5 +1,11 @@
 # Loom for Android: changes
 
+## 1.2.0
+
+- **Scoped Home Root & permission-aware UI** (needs Loom 2.4.0): shows scoped accounts cleanly as **Home** with no parent paths exposed, displays workspace/permission status and quota in Settings, blocks uploads into read-only folders with detailed errors, and hides **Wipe everything uploaded** unless delete permission is enabled.
+- **Per-user storage quota errors**: surfaces user quota limits cleanly without confusing them with server disk exhaustion.
+- **Live permission & scope sync without restarting**: applies user capabilities immediately on sign-in, refreshes account scope every 60 s in the background, resets cached folders when user ID or `scopeVersion` changes, and improves transfer bridge delivery and binary size labels (`1024`-based units) in notifications.
+
 ## 1.1.0
 
 - **Direct email & password sign-in** alongside browser approval and QR/pairing code sign-in. Syncs app version on startup and signs out cleanly if the device is removed.
