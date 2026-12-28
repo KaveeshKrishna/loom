@@ -26,6 +26,8 @@ import { resolveMediaPath, joinRel, parentOf, baseName } from "../fs-guard";
 import { beginTemp } from "../fs-journal";
 import { upsertFileNodeFromDisk } from "../node-index";
 import { trashItem } from "../file-ops";
+import { assertMediaWriteAllowed } from "../storage-health";
+import { acquireMultiPathLock } from "../fs-locks";
 import { assertQuotaAvailable, quotaLockKey, releaseCopyQuota, reserveCopyQuota, withQuotaLock } from "../quota";
 import { gdriveUploadChunkBytes } from "./config";
 import {
@@ -144,10 +146,15 @@ async function listLocalRecursive(realPath: string, relBase: string): Promise<{ 
 async function listDriveRecursive(
   accountId: string,
   fileId: string,
-  prefix: string
+  prefix: string,
+  visited = new Set<string>(),
+  depth = 0
 ): Promise<{ file: DriveFile; rel: string; isDir: boolean }[]> {
+  if (depth > 32) return [];
   const raw = await getDriveFile(accountId, fileId);
   const file = await resolveShortcutIfNeeded(accountId, raw);
+  if (visited.has(file.id)) return [];
+  visited.add(file.id);
   const isDir = file.mimeType === DRIVE_FOLDER_MIME;
   const rel = prefix ? `${prefix}/${file.name}` : file.name;
   const out: { file: DriveFile; rel: string; isDir: boolean }[] = [{ file, rel, isDir }];
@@ -161,7 +168,7 @@ async function listDriveRecursive(
       pageToken,
     });
     for (const child of page.files) {
-      out.push(...(await listDriveRecursive(accountId, child.id, rel)));
+      out.push(...(await listDriveRecursive(accountId, child.id, rel, visited, depth + 1)));
     }
     pageToken = page.nextPageToken;
   } while (pageToken);
@@ -273,13 +280,22 @@ async function streamDriveFileToDrive(
       mimeType: contentType,
       size: buf.length,
     });
-    const r = await putResumableChunk(destAccountId, uri, { data: buf, start: 0, total: buf.length, mimeType: contentType, signal });
-    onBytes(buf.length);
-    if (!r.done) throw new Error("Exported doc upload did not finalize");
-    return r.file;
+    try {
+      const r = await putResumableChunk(destAccountId, uri, { data: buf, start: 0, total: buf.length, mimeType: contentType, signal });
+      onBytes(buf.length);
+      if (!r.done) throw new Error("Exported doc upload did not finalize");
+      return r.file;
+    } catch (err) {
+      await abortResumableUpload(destAccountId, uri);
+      throw err;
+    }
   }
 
-  const totalSize = Number(srcFile.size ?? upstream.headers.get("content-length") ?? "0");
+  const parsedSize = Number(srcFile.size ?? upstream.headers.get("content-length") ?? "");
+  if (!Number.isFinite(parsedSize) || parsedSize < 0) {
+    throw new Error(`Source file "${srcFile.name}" has unknown size; cannot initiate resumable Drive transfer`);
+  }
+  const totalSize = parsedSize;
   const sessionUri = await initiateResumableUpload(destAccountId, {
     parentId: destParentId,
     existingFileId,
@@ -290,9 +306,14 @@ async function streamDriveFileToDrive(
   });
 
   if (totalSize === 0) {
-    const r = await putResumableChunk(destAccountId, sessionUri, { data: Buffer.alloc(0), start: 0, total: 0, mimeType: contentType, signal });
-    if (!r.done) throw new Error("Empty file upload did not finalize");
-    return r.file;
+    try {
+      const r = await putResumableChunk(destAccountId, sessionUri, { data: Buffer.alloc(0), start: 0, total: 0, mimeType: contentType, signal });
+      if (!r.done) throw new Error("Empty file upload did not finalize");
+      return r.file;
+    } catch (err) {
+      await abortResumableUpload(destAccountId, sessionUri);
+      throw err;
+    }
   }
 
   const chunkSize = gdriveUploadChunkBytes(); // exact multiple of 256 KiB
@@ -301,35 +322,41 @@ async function streamDriveFileToDrive(
   let pendingLen = 0;
   let offset = 0;
 
-  while (true) {
-    if (signal.aborted) throw new Error("Cancelled");
-    const { done, value } = await reader.read();
-    if (value && value.byteLength > 0) {
-      pending.push(Buffer.from(value));
-      pendingLen += value.byteLength;
-    }
-    while (pendingLen >= chunkSize || (done && pendingLen > 0)) {
-      const merged = Buffer.concat(pending, pendingLen);
-      const take = done && pendingLen < chunkSize ? pendingLen : chunkSize;
-      const chunk = merged.subarray(0, take);
-      const rest = merged.subarray(take);
-      pending = rest.length > 0 ? [rest] : [];
-      pendingLen = rest.length;
+  try {
+    while (true) {
+      if (signal.aborted) throw new Error("Cancelled");
+      const { done, value } = await reader.read();
+      if (value && value.byteLength > 0) {
+        pending.push(Buffer.from(value));
+        pendingLen += value.byteLength;
+      }
+      while (pendingLen >= chunkSize || (done && pendingLen > 0)) {
+        const merged = Buffer.concat(pending, pendingLen);
+        const take = done && pendingLen < chunkSize ? pendingLen : chunkSize;
+        const chunk = merged.subarray(0, take);
+        const rest = merged.subarray(take);
+        pending = rest.length > 0 ? [rest] : [];
+        pendingLen = rest.length;
 
-      const r = await putResumableChunk(destAccountId, sessionUri, {
-        data: chunk,
-        start: offset,
-        total: totalSize,
-        mimeType: contentType,
-        signal,
-      });
-      offset += chunk.length;
-      onBytes(chunk.length);
-      if (r.done) return r.file;
+        const r = await putResumableChunk(destAccountId, sessionUri, {
+          data: chunk,
+          start: offset,
+          total: totalSize,
+          mimeType: contentType,
+          signal,
+        });
+        offset += chunk.length;
+        onBytes(chunk.length);
+        if (r.done) return r.file;
+      }
+      if (done) break;
     }
-    if (done) break;
+    throw new Error("Drive-to-Drive transfer ended unexpectedly");
+  } catch (err) {
+    void reader.cancel().catch(() => {});
+    await abortResumableUpload(destAccountId, sessionUri);
+    throw err;
   }
-  throw new Error("Drive-to-Drive transfer ended unexpectedly");
 }
 
 async function streamDriveFileToLocal(
@@ -361,6 +388,7 @@ async function streamDriveFileToLocal(
   const finalAbs = await resolveMediaPath(finalRel, false);
   const tmpName = `.loom-tmp-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const tmpAbs = path.join(absDir, tmpName);
+  const releaseLock = await acquireMultiPathLock([finalRel]);
   const journal = await beginTemp(tmpAbs);
 
   let written = 0;
@@ -369,34 +397,30 @@ async function streamDriveFileToLocal(
     if (!upstream.ok || !upstream.body) throw new Error(`Failed to download from Google Drive (${upstream.status})`);
 
     const ws = createWriteStream(tmpAbs, { flags: "wx" });
+    const wsError = new Promise<never>((_, reject) => ws.once("error", reject));
     const md5Hash = crypto.createHash("md5");
     const reader = upstream.body.getReader();
-    await new Promise<void>(async (resolve, reject) => {
-      ws.on("error", reject);
-      try {
-        while (true) {
-          if (signal.aborted) {
-            ws.destroy(new Error("Cancelled"));
-            return;
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            const b = Buffer.from(value);
-            written += b.byteLength;
-            md5Hash.update(b);
-            onBytes(b.byteLength);
-            if (!ws.write(b)) {
-              await new Promise<void>((r) => ws.once("drain", r));
-            }
+    try {
+      while (true) {
+        if (signal.aborted) throw new Error("Cancelled");
+        const { done, value } = await Promise.race([reader.read(), wsError]);
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const b = Buffer.from(value);
+          written += b.byteLength;
+          md5Hash.update(b);
+          onBytes(b.byteLength);
+          if (!ws.write(b)) {
+            await Promise.race([new Promise<void>((r) => ws.once("drain", r)), wsError]);
           }
         }
-        ws.end(() => resolve());
-      } catch (err) {
-        ws.destroy();
-        reject(err);
       }
-    });
+      await Promise.race([new Promise<void>((r) => ws.end(() => r())), wsError]);
+    } catch (err) {
+      void reader.cancel().catch(() => {});
+      ws.destroy();
+      throw err;
+    }
 
     const fh = await fs.open(tmpAbs, "r");
     await fh.datasync().catch(() => {});
@@ -411,6 +435,10 @@ async function streamDriveFileToLocal(
     }
 
     if (existingNames.has(targetName) && conflictAction === "replace") {
+      const existingStat = await fs.lstat(finalAbs).catch(() => null);
+      if (existingStat?.isDirectory()) {
+        throw new Error(`Cannot overwrite existing folder "${targetName}" with a file`);
+      }
       await trashItem(user, scope.acl, finalRel);
     }
     await fs.rename(tmpAbs, finalAbs);
@@ -429,6 +457,8 @@ async function streamDriveFileToLocal(
     await fs.rm(tmpAbs, { force: true }).catch(() => {});
     await journal.done();
     throw err;
+  } finally {
+    releaseLock();
   }
 }
 
@@ -450,6 +480,9 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
     await assertInsideDriveRoot(destAccess, destFolderId);
     accountIds.push(destAccess.account.id);
 
+    if (req.direction === "local_to_drive" && req.mode === "move") {
+      await assertMediaWriteAllowed();
+    }
     realLocalSources = req.localPaths.map((p) => scope.toRealNonRoot(p, "transfer"));
     for (const r of realLocalSources) {
       if (req.mode === "move" ? !scope.canDeleteTree(r) : !scope.canReadTree(r)) {
@@ -465,14 +498,18 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
     if (req.mode === "move") await requireDrivePerm(user, req.srcDriveAccountId, "delete");
     accountIds.push(srcAccess.account.id);
 
+    if (req.direction === "drive_to_local" || (req.direction === "local_to_drive" && req.mode === "move")) {
+      await assertMediaWriteAllowed();
+    }
     destLocalReal = scope.toReal(req.destLocalDir ?? "");
     if (!scope.canWriteDir(destLocalReal)) throw forbidden("Write permission is disabled for the destination folder");
     if (conflictAction === "replace" && !scope.canDelete) throw forbidden("Delete permission is required to replace existing local files");
 
     for (const fid of req.srcFileIds) {
       await assertInsideDriveRoot(srcAccess, fid);
-      const list = await listDriveRecursive(srcAccess.account.id, fid, "");
-      for (const it of list) if (!it.isDir && it.file.size) totalBytes += Number(it.file.size);
+      if (req.mode === "move" && srcAccess.rootFolderId && fid === srcAccess.rootFolderId) {
+        throw forbidden("Cannot move your assigned Google Drive root folder");
+      }
     }
   } else if (req.direction === "drive_to_drive") {
     if (!req.srcDriveAccountId || !req.srcFileIds?.length || !req.destDriveAccountId) {
@@ -489,8 +526,9 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
 
     for (const fid of req.srcFileIds) {
       await assertInsideDriveRoot(srcAccess, fid);
-      const list = await listDriveRecursive(srcAccess.account.id, fid, "");
-      for (const it of list) if (!it.isDir && it.file.size) totalBytes += Number(it.file.size);
+      if (req.mode === "move" && srcAccess.rootFolderId && fid === srcAccess.rootFolderId) {
+        throw forbidden("Cannot move your assigned Google Drive root folder");
+      }
     }
   } else {
     throw badRequest("Invalid transfer direction");
@@ -544,6 +582,8 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
       const now = Date.now();
       if (now - lastEmit > 700) {
         lastEmit = now;
+        const pct = stats.bytesTotal > 0 ? Math.min(99, Math.floor((stats.bytesDone / stats.bytesTotal) * 100)) : 0;
+        void prisma.backgroundJob.update({ where: { id: job.id }, data: { progress: pct } }).catch(() => {});
         emit("RUNNING");
       }
     };
@@ -585,7 +625,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
                 destAccess.account.id,
                 parentId,
                 fileName,
-                existing && conflictAction === "replace" ? existing.id : undefined,
+                existing && conflictAction === "replace" && existing.mimeType !== DRIVE_FOLDER_MIME ? existing.id : undefined,
                 new Date(it.mtimeMs),
                 ctrl.signal,
                 onBytes
@@ -607,9 +647,15 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
         }
         await publishTreeChange(realLocalSources.map((r) => parentOf(r)));
       } else if (req.direction === "drive_to_local" && srcAccess) {
+        const trees: { fid: string; items: { file: DriveFile; rel: string; isDir: boolean }[] }[] = [];
         for (const fid of req.srcFileIds ?? []) {
-          if (ctrl.signal.aborted) break;
           const items = await listDriveRecursive(srcAccess.account.id, fid, "");
+          trees.push({ fid, items });
+          for (const it of items) if (!it.isDir && it.file.size) stats.bytesTotal += Number(it.file.size);
+        }
+        if (stats.bytesTotal > 0) await assertQuotaAvailable(user, stats.bytesTotal);
+        for (const { fid, items } of trees) {
+          if (ctrl.signal.aborted) break;
           let allOk = true;
           for (const it of items) {
             if (ctrl.signal.aborted) break;
@@ -642,9 +688,14 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
         await publishTreeChange([destLocalReal]);
       } else if (req.direction === "drive_to_drive" && srcAccess && destAccess) {
         const rootParentId = req.destFolderId || destAccess.rootFolderId || "root";
+        const trees: { fid: string; items: { file: DriveFile; rel: string; isDir: boolean }[] }[] = [];
         for (const fid of req.srcFileIds ?? []) {
-          if (ctrl.signal.aborted) break;
           const items = await listDriveRecursive(srcAccess.account.id, fid, "");
+          trees.push({ fid, items });
+          for (const it of items) if (!it.isDir && it.file.size) stats.bytesTotal += Number(it.file.size);
+        }
+        for (const { fid, items } of trees) {
+          if (ctrl.signal.aborted) break;
           const folderCache = new Map<string, string>([["", rootParentId]]);
           let allOk = true;
           for (const it of items) {
@@ -671,7 +722,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
                 destAccess.account.id,
                 parentId,
                 it.file.name,
-                existing && conflictAction === "replace" ? existing.id : undefined,
+                existing && conflictAction === "replace" && existing.mimeType !== DRIVE_FOLDER_MIME ? existing.id : undefined,
                 ctrl.signal,
                 onBytes
               );

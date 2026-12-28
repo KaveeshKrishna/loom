@@ -196,7 +196,8 @@ export async function requireDrivePerm(
     throw forbidden("Google Drive integration is currently paused by the Owner");
   }
   const access = await getDriveAccess(user, accountId);
-  if (user.role !== "OWNER" && access.account.status === "DISABLED") {
+  // Allow creators to manage (unpause/rename/disconnect) their own paused Drive account.
+  if (user.role !== "OWNER" && access.account.status === "DISABLED" && !(perm === "manage" && access.isCreator)) {
     throw forbidden("This Google Drive account is currently paused");
   }
   const allowed =
@@ -349,7 +350,13 @@ export async function isInsideDriveRoot(
         const meta = await getDriveFile(accountId, cur.id, "id,parents,mimeType,shortcutDetails(targetId)");
         parents = meta.parents ?? [];
         shortcutTarget = meta.mimeType === DRIVE_SHORTCUT_MIME ? meta.shortcutDetails?.targetId : undefined;
-        if (parentCache.size > 10_000) parentCache.clear();
+        if (parentCache.size > 10_000) {
+          let evicted = 0;
+          for (const k of parentCache.keys()) {
+            parentCache.delete(k);
+            if (++evicted >= 2_000) break;
+          }
+        }
         parentCache.set(key, { parents, shortcutTarget, at: Date.now() });
       } catch {
         return false; // fail closed
@@ -357,8 +364,11 @@ export async function isInsideDriveRoot(
     }
 
     if (shortcutTarget && !visited.has(shortcutTarget)) {
-      // A shortcut pointing outside rootFolderId is rejected unless the shortcut node itself is inside.
-      if (cur.depth === 0) return false;
+      // Check whether the shortcut target itself also descends from rootFolderId.
+      if (cur.depth === 0) {
+        const targetOk = await isInsideDriveRoot(accountId, rootFolderId, shortcutTarget, Math.max(1, maxDepth - 1));
+        if (!targetOk) return false;
+      }
     }
     for (const p of parents) {
       if (p === rootFolderId) return true;

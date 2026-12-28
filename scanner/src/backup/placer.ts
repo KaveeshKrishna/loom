@@ -90,7 +90,9 @@ export function computeAccountHeadroom(c: PoolAccountCandidate, now = new Date()
 
 /**
  * Select `count` **distinct** eligible accounts each with at least `neededBytes`
- * headroom, following the configured placement strategy.
+ * headroom, following the configured placement strategy. Produces human-readable
+ * diagnostics explaining *why* accounts were excluded (sibling shards, reserve,
+ * paused/reauth state, or 24h cap).
  */
 export function selectDistinctAccounts(
   candidates: PoolAccountCandidate[],
@@ -100,24 +102,35 @@ export function selectDistinctAccounts(
   excludeIds = new Set<string>(),
   now = new Date()
 ): PoolAccountCandidate[] {
-  const scored = candidates
-    .filter((c) => !excludeIds.has(c.driveAccountId))
-    .map((c) => ({ c, hr: computeAccountHeadroom(c, now) }))
-    .filter((x) => x.hr.eligible && x.hr.availableBytes >= neededBytes);
+  const reports = candidates.map((c) => {
+    if (excludeIds.has(c.driveAccountId)) {
+      return { c, hr: { driveAccountId: c.driveAccountId, eligible: false, reason: "already holds another copy/shard of this stripe", availableBytes: BigInt(0), dailyRemainingBytes: BigInt(0) } };
+    }
+    return { c, hr: computeAccountHeadroom(c, now) };
+  });
+  const scored = reports.filter((x) => x.hr.eligible && x.hr.availableBytes >= neededBytes);
 
   if (scored.length < count) {
+    const reasons = reports
+      .filter((x) => !x.hr.eligible || x.hr.availableBytes < neededBytes)
+      .slice(0, 6)
+      .map((x) => `${x.c.label}: ${x.hr.reason ?? `only ${Number(x.hr.availableBytes / BigInt(1024 * 1024))} MiB free above reserve`}`)
+      .join("; ");
+    const totalNeededMb = (Number(neededBytes) / (1024 * 1024)).toFixed(1);
+    const suffix = reasons ? ` (${reasons})` : "";
     throw new Error(
-      `Not enough eligible Google Drive accounts with ${neededBytes.toString()} bytes free above reserve (need ${count}, found ${scored.length}).`
+      `Need ${count} distinct eligible Google Drive account(s) with at least ${totalNeededMb} MiB free above reserve, but found ${scored.length}.${suffix}`
     );
   }
 
+  const cmpBig = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
   if (strategy === "SEQUENTIAL") {
     scored.sort((a, b) => b.c.priority - a.c.priority || a.c.label.localeCompare(b.c.label));
   } else if (strategy === "BALANCED") {
-    scored.sort((a, b) => Number(a.c.usedByBackupBytes - b.c.usedByBackupBytes) || Number(b.hr.availableBytes - a.hr.availableBytes));
+    scored.sort((a, b) => cmpBig(a.c.usedByBackupBytes, b.c.usedByBackupBytes) || cmpBig(b.hr.availableBytes, a.hr.availableBytes));
   } else {
     // WEIGHTED_HEADROOM: pick accounts with most remaining budget above reserve first.
-    scored.sort((a, b) => Number(b.hr.availableBytes - a.hr.availableBytes) || b.c.priority - a.c.priority);
+    scored.sort((a, b) => cmpBig(b.hr.availableBytes, a.hr.availableBytes) || b.c.priority - a.c.priority);
   }
 
   return scored.slice(0, count).map((x) => x.c);

@@ -165,7 +165,7 @@ async function laneWorker(lane: Lane, n: number) {
       const gate = await processWaitReason(cfg.limits.uploadSettleMs).catch(() => null);
       if (gate) {
         if (n === 1) await setIdleGateStatus(gate);
-        const waitMs = gate === "paused" ? 5000 : Math.min(2000, Math.max(500, cfg.limits.uploadSettleMs));
+        const waitMs = gate === "paused" || gate === "maintenance" ? 5000 : Math.min(2000, Math.max(500, cfg.limits.uploadSettleMs));
         await sleepUntilWoken(waitMs);
         continue;
       }
@@ -283,6 +283,12 @@ async function main() {
   if (recovered.count) log("INFO", `Re-queued ${recovered.count} interrupted job(s)`);
   const recoveredBackups = await prisma.backupRun.updateMany({ where: { status: "RUNNING" }, data: { status: "PENDING" } });
   if (recoveredBackups.count) log("INFO", `Re-queued ${recoveredBackups.count} interrupted backup run(s)`);
+  // Any snapshot left BUILDING with no active run is marked FAILED so it never stays stuck forever.
+  const stuckSnaps = await prisma.backupSnapshot.updateMany({
+    where: { status: "BUILDING" },
+    data: { status: "FAILED", completedAt: new Date() },
+  });
+  if (stuckSnaps.count) log("INFO", `Marked ${stuckSnaps.count} orphaned BUILDING snapshot(s) as FAILED`);
   await setStatus("scanner_status", "idle");
 
   const beat = () => setStatus("scanner_heartbeat", new Date().toISOString());

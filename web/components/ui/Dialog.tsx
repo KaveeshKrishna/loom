@@ -9,10 +9,14 @@
  * <DialogHost/> (mounted once in MainShell) renders queued dialogs.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+const dialogStack: symbol[] = [];
+let openScrollLockCount = 0;
+let savedBodyOverflow = "";
 
 export function Dialog({
   open,
@@ -22,6 +26,9 @@ export function Dialog({
   footer,
   wide,
   labelledBy,
+  role = "dialog",
+  noBackdropClose = false,
+  onBeforeClose,
 }: {
   open: boolean;
   onClose: () => void;
@@ -30,18 +37,54 @@ export function Dialog({
   footer?: ReactNode;
   wide?: boolean;
   labelledBy?: string;
+  role?: "dialog" | "alertdialog";
+  noBackdropClose?: boolean;
+  onBeforeClose?: () => boolean | Promise<boolean>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const autoId = useId();
+  const titleId = labelledBy ?? (title !== undefined ? autoId : undefined);
+  const onCloseRef = useRef(onClose);
+  const onBeforeCloseRef = useRef(onBeforeClose);
+  onCloseRef.current = onClose;
+  onBeforeCloseRef.current = onBeforeClose;
+
+  const stackTokenRef = useRef<symbol | null>(null);
+  const [stackDepth, setStackDepth] = useState(0);
+
+  const requestClose = async () => {
+    if (onBeforeCloseRef.current) {
+      const ok = await onBeforeCloseRef.current();
+      if (!ok) return;
+    }
+    onCloseRef.current();
+  };
+
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("dialog");
+    stackTokenRef.current = token;
+    dialogStack.push(token);
+    setStackDepth(dialogStack.length - 1);
+
+    if (openScrollLockCount === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    openScrollLockCount++;
+
     const prev = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
+      // Only the topmost open dialog handles Escape and Tab trapping.
+      if (dialogStack[dialogStack.length - 1] !== token) return;
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        if (!noBackdropClose || role === "dialog") void requestClose();
       }
       if (e.key === "Tab" && ref.current) {
-        const f = ref.current.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        const f = ref.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])'
+        );
         if (f.length === 0) return;
         const first = f[0];
         const last = f[f.length - 1];
@@ -55,32 +98,42 @@ export function Dialog({
       }
     };
     document.addEventListener("keydown", onKey, true);
-    // Focus explicit [data-autofocus] or the first input, else the dialog itself.
-    setTimeout(() => {
-      const target = ref.current?.querySelector<HTMLElement>("[data-autofocus], input, textarea, select");
+    const focusTimer = setTimeout(() => {
+      const target = ref.current?.querySelector<HTMLElement>("[data-autofocus], input:not([disabled]), textarea:not([disabled]), select:not([disabled])");
       (target ?? ref.current)?.focus();
     }, 0);
     return () => {
+      clearTimeout(focusTimer);
       document.removeEventListener("keydown", onKey, true);
+      const idx = dialogStack.indexOf(token);
+      if (idx >= 0) dialogStack.splice(idx, 1);
+      openScrollLockCount = Math.max(0, openScrollLockCount - 1);
+      if (openScrollLockCount === 0) {
+        document.body.style.overflow = savedBodyOverflow;
+      }
       prev?.focus?.();
     };
-  }, [open, onClose]);
+    // Depend only on [open] so inline onClose arrows never steal focus mid-typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   if (!open || typeof document === "undefined") return null;
+  const zIndex = 150 + stackDepth * 10;
   return createPortal(
     <div
-      className="fixed inset-0 z-[150] flex items-center justify-center bg-black/50 p-4"
+      style={{ zIndex }}
+      className="fixed inset-0 flex items-center justify-center bg-black/50 p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!noBackdropClose && e.button === 0 && e.target === e.currentTarget) void requestClose();
       }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
     >
       <div
         ref={ref}
-        role="dialog"
+        role={role}
         aria-modal="true"
-        aria-labelledby={labelledBy}
+        aria-labelledby={titleId}
         tabIndex={-1}
         className={cn(
           "bg-[hsl(var(--card))] border border-[hsl(var(--border))] rounded-xl shadow-2xl w-full overflow-hidden animate-in-pop outline-none flex flex-col max-h-[90vh]",
@@ -88,17 +141,19 @@ export function Dialog({
         )}
       >
         {title !== undefined && (
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b">
-            <h2 id={labelledBy} className="text-base font-semibold truncate text-[hsl(var(--foreground))]">
+          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b shrink-0">
+            <h2 id={titleId} className="text-base font-semibold truncate text-[hsl(var(--foreground))]">
               {title}
             </h2>
-            <button onClick={onClose} className="p-1 rounded-md text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]" aria-label="Close">
-              <X size={16} />
-            </button>
+            {!noBackdropClose && (
+              <button type="button" onClick={() => void requestClose()} className="p-1 rounded-md text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]" aria-label="Close">
+                <X size={16} />
+              </button>
+            )}
           </div>
         )}
         <div className="px-5 py-4 overflow-y-auto">{children}</div>
-        {footer && <div className="px-5 py-3 border-t flex justify-end gap-2 bg-[hsl(var(--muted)/0.4)]">{footer}</div>}
+        {footer && <div className="px-5 py-3 border-t flex justify-end gap-2 bg-[hsl(var(--muted)/0.4)] shrink-0">{footer}</div>}
       </div>
     </div>,
     document.body

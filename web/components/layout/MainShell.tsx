@@ -7,6 +7,7 @@ import { TopBar } from "./TopBar";
 import { TopBarProvider, useSearch, useNav, type UserCapabilities } from "./TopBarContext";
 import { ClipboardProvider } from "./ClipboardContext";
 import { UploadProvider } from "./UploadContext";
+import { DriveActivityProvider } from "@/components/gdrive/DriveActivityContext";
 import { LiveProvider } from "@/lib/client/live";
 import { UploadWidget } from "./UploadWidget";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -104,7 +105,15 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
 
       {/* Mobile sidebar overlay */}
       {mobileSidebarOpen && (
-        <div className="md:hidden fixed inset-0 z-[60] flex">
+        <div
+          className="md:hidden fixed inset-0 z-[80] flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setMobileSidebarOpen(false);
+          }}
+        >
           <Sidebar
             isOwner={isOwner}
             userName={userName}
@@ -114,7 +123,9 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
           />
           <div
             className="flex-1 bg-black/50"
-            onClick={() => setMobileSidebarOpen(false)}
+            onMouseDown={(e) => {
+              if (e.button === 0) setMobileSidebarOpen(false);
+            }}
           />
         </div>
       )}
@@ -129,7 +140,8 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
         />
         <main
           className={cn(
-            "flex-1 overflow-y-auto relative pb-24 md:pb-0"
+            "flex-1 overflow-y-auto relative md:pb-0",
+            pathname?.startsWith("/settings") ? "pb-6" : "pb-24"
           )}
           id="main-content"
         >
@@ -161,7 +173,9 @@ export function MainShell(props: MainShellProps) {
       <TopBarProvider userEmail={props.userEmail} capabilities={props.capabilities}>
         <ClipboardProvider>
           <UploadProvider>
-            <MainShellInner {...props} />
+            <DriveActivityProvider>
+              <MainShellInner {...props} />
+            </DriveActivityProvider>
           </UploadProvider>
         </ClipboardProvider>
       </TopBarProvider>

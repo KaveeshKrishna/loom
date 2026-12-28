@@ -137,16 +137,26 @@ pub fn open_main_at(a: &AppRef, url: &str) {
     }
 }
 
-/// Closing the main window hides it: transfers continue in the tray,
-/// and any playing video or audio is paused immediately.
+/// Closing or minimizing the main window pauses any playing video or audio immediately;
+/// closing hides it so transfers continue in the tray.
 fn watch_main(_a: &AppRef, w: &WebviewWindow) {
     let w2 = w.clone();
-    w.on_window_event(move |e| {
-        if let WindowEvent::CloseRequested { api, .. } = e {
+    let was_minimized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_js = "document.querySelectorAll('video,audio').forEach((m)=>{try{m.pause()}catch{}});window.dispatchEvent(new Event('loom-app-hidden'));";
+    w.on_window_event(move |e| match e {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            let _ = w2.eval("document.querySelectorAll('video,audio').forEach((m)=>{try{m.pause()}catch{}});window.dispatchEvent(new Event('loom-app-hidden'));");
+            let _ = w2.eval(pause_js);
             let _ = w2.hide();
         }
+        WindowEvent::Resized(_) => {
+            let min = w2.is_minimized().unwrap_or(false);
+            let prev = was_minimized.swap(min, Ordering::SeqCst);
+            if min && !prev {
+                let _ = w2.eval(pause_js);
+            }
+        }
+        _ => {}
     });
 }
 

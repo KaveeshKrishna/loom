@@ -16,6 +16,9 @@ function masterKeyMaterial(): Buffer {
   if (authSecret && authSecret !== "generate_a_long_random_secret_here") {
     return Buffer.from(authSecret, "utf8");
   }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("LOOM_GDRIVE_ENCRYPTION_KEY or BETTER_AUTH_SECRET must be set in production");
+  }
   return Buffer.from("development-only-secret-do-not-use-in-production-000", "utf8");
 }
 

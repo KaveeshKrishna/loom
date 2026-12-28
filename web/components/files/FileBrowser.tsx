@@ -71,6 +71,8 @@ export interface FileBrowserProps {
   openId?: string | null;
   /** Open this file (relative path) in the text editor once it's listed. */
   editPath?: string | null;
+  /** Comma-separated item names to select & scroll into view (e.g. after backup restore). */
+  focusNames?: string | null;
 }
 
 function useMainScroller() {
@@ -91,6 +93,7 @@ export function FileBrowser({
   footer,
   openId,
   editPath,
+  focusNames,
 }: FileBrowserProps) {
   const router = useRouter();
   const { viewMode, gridSize, sortKey, sortDir, setSort, typeFilter, setTypeFilter, detailsOpen, setDetailsOpen } = useViewPrefs();
@@ -153,6 +156,22 @@ export function FileBrowser({
     setViewerEdit(true);
     setViewerId(n.id);
   }, [editPath, nodes]);
+
+  const handledFocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusNames || loading || display.length === 0 || handledFocus.current === focusNames) return;
+    const targets = new Set(focusNames.split(",").map((s) => s.trim()).filter(Boolean));
+    const matches = display.filter((n) => targets.has(n.name));
+    if (matches.length === 0) return;
+    handledFocus.current = focusNames;
+    setSelected(new Set(matches.map((m) => m.id)));
+    const firstIdx = display.findIndex((n) => n.id === matches[0].id);
+    if (firstIdx >= 0) setFocusIdx(firstIdx);
+    setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(`[data-node-id="${matches[0].id}"]`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  }, [focusNames, loading, display]);
 
   // ── menus ──
   const [menu, setMenu] = useState<{ x: number; y: number; node: LNode | null } | null>(null);
@@ -838,11 +857,13 @@ export function FileBrowser({
       {detailsOpen && (
         <>
           <div
-            className="lg:hidden fixed inset-0 z-30 bg-black/40"
-            onClick={() => setDetailsOpen(false)}
+            className="lg:hidden fixed inset-0 z-[65] bg-black/40"
+            onMouseDown={(e) => {
+              if (e.button === 0) setDetailsOpen(false);
+            }}
             aria-hidden="true"
           />
-          <div className="fixed inset-y-0 right-0 z-40 w-80 max-w-[90vw] bg-[hsl(var(--background))] shadow-2xl lg:static lg:z-auto lg:shadow-none shrink-0 lg:sticky lg:top-0 lg:h-[calc(100svh-3.5rem)]">
+          <div className="fixed inset-y-0 right-0 z-[70] w-80 max-w-[90vw] bg-[hsl(var(--background))] shadow-2xl lg:static lg:z-auto lg:shadow-none shrink-0 lg:sticky lg:top-0 lg:h-[calc(100svh-3.5rem)]">
             <DetailsPanel node={detailsNode} selectionCount={selected.size} onClose={() => setDetailsOpen(false)} />
           </div>
         </>

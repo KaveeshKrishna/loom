@@ -241,16 +241,23 @@ export function useNativeTransfers(): NativeTransfers | null {
   return state;
 }
 
-/** Tell the app which folder is on screen. */
-export function useNativeLocation(path: string | null, canWrite: boolean) {
+/** Tell the app which folder (or Google Drive folder) is on screen. */
+export function useNativeLocation(path: string | null, canWrite: boolean, drive?: { accountId: string; folderId: string }) {
   useEffect(() => {
     const app = nativeApp();
     if (!app?.setLocation) return;
-    call(() => app.setLocation!({ path, canWrite }));
+    call(() =>
+      app.setLocation!({
+        path,
+        canWrite,
+        driveAccountId: drive?.accountId ?? null,
+        folderId: drive?.folderId ?? null,
+      })
+    );
     return () => {
-      call(() => app.setLocation?.({ path: null, canWrite: false }));
+      call(() => app.setLocation?.({ path: null, canWrite: false, driveAccountId: null, folderId: null }));
     };
-  }, [path, canWrite]);
+  }, [path, canWrite, drive?.accountId, drive?.folderId]);
 }
 
 /**

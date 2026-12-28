@@ -8,11 +8,11 @@ You do **not** need separate `.env` entries for each Gmail account. Configure **
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or pick) a project.
 2. Go to **APIs & Services → Library** and enable **Google Drive API**.
-3. Go to **Google Auth Platform / OAuth consent screen**:
-   - Choose **External** (or **Internal** if all accounts belong to one Google Workspace organization).
+3. Go to **Google Auth Platform**:
+   - Under **Branding** & **Audience**, choose **External** (or **Internal** if all accounts belong to one Google Workspace organization).
    - Add your app name (e.g., *Loom*) and support email.
-   - **Important — prevent 7-day token expiry:** Under **Publishing status**, click **Publish App** to switch from **Testing** to **In Production**. In *Testing* mode, Google expires Drive refresh tokens after 7 days. For personal/self-hosted use (< 100 unique Google accounts), you do **not** need formal Google verification — when connecting an account, simply click **Advanced → Go to Loom (unsafe)** once.
-4. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   - **Important — prevent 7-day token expiry:** Under **Audience → Publishing status**, click **Publish app** to switch from **Testing** to **In production**. In *Testing* mode, Google expires Drive refresh tokens after 7 days. For personal/self-hosted use (< 100 unique Google accounts), you do **not** need formal Google verification — when connecting an account, simply click **Advanced → Go to Loom (unsafe)** once.
+4. Go to **Google Auth Platform → Clients → Create client**:
    - Application type: **Web application**.
    - **Authorized redirect URIs**: Copy the exact URI shown at the top of **Settings → Google Drive** (normally `https://<your-loom-domain>/api/gdrive/oauth/callback`).
 5. Paste the **Client ID** and **Client Secret** into **Settings → Google Drive → OAuth Client Profiles → Add Client**. Loom encrypts the secret with **AES-256-GCM** before storing it in PostgreSQL.
@@ -51,7 +51,12 @@ You do **not** need separate `.env` entries for each Gmail account. Configure **
 - **Multiple OAuth client profiles** exist strictly for legitimate organizational separation (e.g., personal vs. a company Google Workspace Internal app) — never to bypass Google's user caps or API limits.
 - **6-month inactivity expiry:** Google revokes refresh tokens that go unused for 6 months. Loom's watchdog notifies Owners after 150 days of inactivity.
 - **Polite API usage:** Loom uses `fields=` masks, metadata caching, per-account concurrency limits (`LOOM_GDRIVE_MAX_CONCURRENT`, default 3), token-refresh mutexes, and jittered exponential backoff honoring `Retry-After` on `429`/`5xx`.
-- **Resumable Uploads, Hygiene & Optional E2E Encryption (Loom 3.1+):**
-  - Browser & native (`Desktop 1.5.0`, `Android 1.4.0`) uploads support Pause/Resume, exponential-backoff retry from Google's exact `308` offset, `offline`/`online` auto-pause & resume, `ifExists: "reuse"` folder uploads, conflict choices (`Keep both` / `Skip` / `Replace`), Pause-first cancel (`Keep` vs `Wipe batch`), MD5+size integrity verification, and strict source-file drift checks (`size + mtimeMs`).
+- **Resumable Uploads, Hygiene & Optional E2E Encryption (Loom 3.1+ / 3.2+):**
+  - Browser (`DriveActivityProvider`, survives page/tab/account switches) & native (`Desktop 1.6.0`, `Android 1.5.0`) uploads support Pause/Resume, exponential-backoff retry from Google's exact `308` offset, `offline`/`online` auto-pause & resume, `ifExists: "reuse"` folder uploads, conflict choices (`Keep both` / `Skip` / `Replace`), Pause-first cancel (`Keep` vs `Wipe batch`), MD5+size integrity verification (never deleting replaced files until verified), and strict source-file drift checks (`size + mtimeMs`).
   - Zero temporary files are created in your visible Drive folders: Google holds uncommitted chunks in its hidden upload buffer, and Loom calls `DELETE` on cancel, wipe, failure, and hourly expiry (> 24 h). Manage cache size and unfinished sessions in **Settings → Google Drive → Drive Cache & Unfinished Sessions**.
-  - **Optional "Encrypt on Drive (`.lmenc`)"** (unchecked by default on upload): uses standalone `LMENC01` AES-256-GCM encryption (256 KiB aligned header + 4 MiB aligned frames, HKDF domain-separated from Backup Vault DEKs) hiding both contents and filename from Google. Transparently decrypted by Loom on preview/download, or standalone via `scripts/loom-decrypt-file.mjs`.
+  - **Cached account avatars & Drive browser UX (3.2+):** Connected Google account profile photos are cached server-side (`GET /api/gdrive/accounts/:id/avatar`, 96×96 WebP, stale fallback) and paired with right-click/kebab/long-press context menus, `Ctrl`/`Shift`/`Ctrl+A` multi-select, bulk star/same-Drive Move & Copy/streaming hidden-form ZIP64 download, inline rename, sort controls, and live busy spinners.
+  - **Optional "Encrypt on Drive (`.lmenc`)"** (unchecked by default on Web, Windows, and Android): uses standalone `LMENC01` AES-256-GCM encryption (256 KiB aligned header + 4 MiB aligned frames, HKDF domain-separated from Backup Vault DEKs) hiding both contents and filename from Google. Supports HTTP `206` range seeking for videos/audio inside Loom, or standalone offline decryption:
+
+```bash
+node scripts/loom-decrypt-file.mjs --in encrypted.lmenc --out restored.bin --key "$LOOM_GDRIVE_ENCRYPTION_KEY"
+```

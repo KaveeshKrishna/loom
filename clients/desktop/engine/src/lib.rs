@@ -290,6 +290,9 @@ impl Engine {
         let title = req.title.clone().unwrap_or_else(|| title_for(&req.sources));
         let id = self.s.store.create_batch(Direction::Upload, &title, &req.dest_dir, None, req.on_conflict)?;
         self.s.store.set_meta(&format!("sources:{id}"), &serde_json::to_string(&req.sources).unwrap_or_default())?;
+        if req.encrypt {
+            self.s.store.set_meta(&format!("encrypt:{id}"), "1")?;
+        }
         let e = self.clone();
         tokio::spawn(async move { e.scan_upload(id).await });
         Ok(id)
@@ -369,6 +372,7 @@ impl Engine {
         if !matches!(policy, OnConflict::Ask | OnConflict::Skip) || !self.s.checking.lock().unwrap().insert(id) {
             return;
         }
+        let is_drive = gdrive::DriveTarget::parse(&dest).is_some();
         let e = self.clone();
         tokio::spawn(async move {
             let mut asked = 0i64;
@@ -380,6 +384,13 @@ impl Engine {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+                if is_drive {
+                    // Drive conflict checks are handled server-side inside gdriveInitUpload.
+                    let free: Vec<ItemId> = todo.iter().map(|t| t.0).collect();
+                    let _ = e.s.store.checked(&free);
+                    e.s.wake.notify_one();
                     continue;
                 }
                 let query: Vec<(String, u64, i64)> = todo.iter().map(|t| (t.1.clone(), t.2 as u64, t.3)).collect();
@@ -507,6 +518,13 @@ impl Engine {
                 r.cancel.cancel();
             }
         }
+        let drive_target = self
+            .s
+            .store
+            .batch_info(batch)
+            .ok()
+            .flatten()
+            .and_then(|(_, _, remote_dir, ..)| gdrive::DriveTarget::parse(&remote_dir));
         // Let running chunk workers drop cleanly before deleting partial/final artifacts.
         if wipe && item.is_none() {
             for _ in 0..40 {
@@ -517,14 +535,36 @@ impl Engine {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let (remote_batch_id, sessions) = self.s.store.wipe_cancel(batch)?;
-            let outcome = self.s.api.wipe_batch(remote_batch_id.as_deref(), &sessions).await?;
+            let outcome = if let Some(ref target) = drive_target {
+                for s in &sessions {
+                    self.s.api.gdrive_abort_session(&target.account_id, s).await;
+                }
+                if let Some(ref bid) = remote_batch_id {
+                    let v = self.s.api.gdrive_wipe_batch(&target.account_id, bid).await.unwrap_or_default();
+                    WipeOutcome {
+                        deleted_files: v.get("filesRemoved").and_then(|x| x.as_u64()).unwrap_or(0),
+                        deleted_dirs: v.get("foldersRemoved").and_then(|x| x.as_u64()).unwrap_or(0),
+                        cancelled_sessions: v.get("sessionsAborted").and_then(|x| x.as_u64()).unwrap_or(0),
+                    }
+                } else {
+                    WipeOutcome::default()
+                }
+            } else {
+                self.s.api.wipe_batch(remote_batch_id.as_deref(), &sessions).await?
+            };
             self.s.ensured_dirs.lock().unwrap().retain(|(b, _)| *b != batch);
             self.publish();
             return Ok(outcome);
         }
         let sessions = self.s.store.cancel(batch, item)?;
-        for s in sessions {
-            let _ = self.s.api.delete_session(&s).await;
+        if let Some(ref target) = drive_target {
+            for s in sessions {
+                self.s.api.gdrive_abort_session(&target.account_id, &s).await;
+            }
+        } else {
+            for s in sessions {
+                let _ = self.s.api.delete_session(&s).await;
+            }
         }
         if let Some((Direction::Download, ..)) = self.s.store.batch_info(batch)? {
             for it in self.s.store.items(batch, 0, i64::MAX)? {
@@ -794,6 +834,7 @@ impl Engine {
                     }
                     target.folder_id = cur;
                 }
+                let encrypt = self.s.store.get_meta(&format!("encrypt:{}", item.batch_id)).ok().flatten().as_deref() == Some("1");
                 return gdrive::upload_gdrive_item(
                     &self.s.api,
                     &self.s.store,
@@ -801,8 +842,10 @@ impl Engine {
                     item,
                     &gdrive::DriveUploadOpts {
                         batch_id: remote_batch_id.as_deref(),
-                        encrypt: false,
+                        encrypt,
                         cancel: &cancel,
+                        limiter: &self.s.limiter,
+                        meter: &self.s.meter,
                     },
                     |bytes| {
                         progress.store(bytes as i64, Ordering::Relaxed);

@@ -45,7 +45,7 @@ import { prisma } from "./prisma";
 import { UPLOAD_TEMP_DIR, MEDIA_ROOT } from "./path-security";
 import { initFs } from "./fs-operations";
 import { getUserScope, type UserScope } from "./scope";
-import { isStorageMaintenanceMode } from "./storage-health";
+import { assertMediaWriteAllowed } from "./storage-health";
 import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
@@ -215,9 +215,7 @@ export async function createUploadSession(
 ) {
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
-  if (await isStorageMaintenanceMode()) {
-    throw new HttpError(503, "Storage maintenance mode is active (Safe to Unmount). Try again after maintenance ends.");
-  }
+  await assertMediaWriteAllowed();
   const destDir = scope.toReal(input.destDir);
   const relativePath = validateRelativeFilePath(input.relativePath);
   const size = Number(input.size);
@@ -333,6 +331,7 @@ export async function writeChunk(
   signal: AbortSignal
 ): Promise<number> {
   if (session.mode === "chunks") throw badRequest("This upload takes numbered chunks (?chunk=N)");
+  await assertMediaWriteAllowed();
   if (busy.has(session.id)) throw conflict("A chunk for this upload is already being written", { received: Number(session.received) });
   busy.add(session.id);
   const file = partialPath(session.id);
@@ -423,6 +422,7 @@ export async function writeChunkAt(
   signal: AbortSignal
 ): Promise<ChunkState> {
   if (session.mode !== "chunks") throw badRequest("This upload takes chunks in order (?offset=N)");
+  await assertMediaWriteAllowed();
   if (session.result) throw conflict("This upload is already complete", { result: session.result });
   const size = Number(session.size);
   const cs = chunkSizeOf(session);
@@ -575,6 +575,7 @@ async function finalizeOnce(
   onConflict: UploadConflict
 ): Promise<FinalizeResult> {
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  await assertMediaWriteAllowed();
   if (onConflict === "replace" && !scope.canDelete) {
     throw forbidden("Delete permission is required to replace existing files");
   }

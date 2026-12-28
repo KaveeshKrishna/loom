@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Folder, Loader2, ChevronRight, X } from "lucide-react";
+import { Folder, Loader2, ChevronRight, AlertTriangle } from "lucide-react";
+import { Dialog } from "@/components/ui/Dialog";
 
 interface FolderRow {
   id: string;
@@ -20,59 +21,98 @@ export function DriveFolderPicker({
   onCancel: () => void;
   onPick: (folderId: string, folderName: string) => void;
 }) {
-  const [folderId, setFolderId] = useState("root");
-  const [crumbs, setCrumbs] = useState<{ id: string; name: string }[]>([{ id: "root", name: "My Drive" }]);
+  // Start empty so the server resolves the user's effective root (access.rootFolderId ?? "root").
+  const [folderId, setFolderId] = useState("");
+  const [crumbs, setCrumbs] = useState<{ id: string; name: string }[]>([]);
   const [items, setItems] = useState<FolderRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     let alive = true;
+    const ctrl = new AbortController();
     setLoading(true);
-    fetch(`/api/gdrive/accounts/${accountId}/files?section=my-drive&folderId=${encodeURIComponent(folderId)}&type=folders`)
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
+    setError(null);
+    const qs = new URLSearchParams({ section: "my-drive", type: "folders" });
+    if (folderId) qs.set("folderId", folderId);
+    fetch(`/api/gdrive/accounts/${accountId}/files?${qs.toString()}`, { signal: ctrl.signal, cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : r.json().then((d) => Promise.reject(new Error(d.error || `Failed to list folders (${r.status})`)))))
       .then((d) => {
         if (!alive) return;
         setItems((d.items ?? []).filter((i: FolderRow) => i.type === "DIRECTORY"));
         if (Array.isArray(d.breadcrumbs) && d.breadcrumbs.length > 0) setCrumbs(d.breadcrumbs);
       })
+      .catch((err) => {
+        if (!alive || err?.name === "AbortError") return;
+        setItems([]);
+        setError((err as Error).message || "Could not load Google Drive folders.");
+      })
       .finally(() => alive && setLoading(false));
     return () => {
       alive = false;
+      ctrl.abort();
     };
-  }, [accountId, folderId]);
+  }, [accountId, folderId, reloadTick]);
 
-  const current = crumbs[crumbs.length - 1] ?? { id: folderId, name: "Folder" };
+  const current = crumbs[crumbs.length - 1] ?? { id: folderId || "root", name: "Folder" };
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onClick={(e) => e.target === e.currentTarget && onCancel()}>
-      <div className="bg-[hsl(var(--card))] border rounded-2xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
-        <div className="flex items-center justify-between px-4 py-3 border-b">
-          <h3 className="text-sm font-semibold">{title}</h3>
-          <button onClick={onCancel} className="p-1 rounded hover:bg-[hsl(var(--accent))]" aria-label="Close">
-            <X size={16} />
+    <Dialog
+      open
+      onClose={onCancel}
+      title={title}
+      footer={
+        <>
+          <button type="button" onClick={onCancel} className="px-3 py-1.5 text-xs rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+          <button
+            type="button"
+            disabled={loading || Boolean(error)}
+            onClick={() => onPick(current.id, current.name)}
+            className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 disabled:opacity-50"
+          >
+            Use &quot;{current.name}&quot;
           </button>
-        </div>
-        <div className="flex items-center gap-1 px-4 py-2 text-xs text-[hsl(var(--muted-foreground))] border-b overflow-x-auto no-scrollbar">
-          {crumbs.map((c, idx) => (
-            <span key={c.id} className="flex items-center gap-1 shrink-0">
-              {idx > 0 && <ChevronRight size={12} />}
-              <button onClick={() => setFolderId(c.id)} className={idx === crumbs.length - 1 ? "font-medium text-[hsl(var(--foreground))]" : "hover:underline"}>
-                {c.name}
-              </button>
-            </span>
-          ))}
-        </div>
-        <div className="flex-1 overflow-y-auto divide-y min-h-[180px]">
+        </>
+      }
+    >
+      <div className="space-y-2">
+        {crumbs.length > 0 && (
+          <div className="flex items-center gap-1 pb-2 text-xs text-[hsl(var(--muted-foreground))] border-b overflow-x-auto no-scrollbar">
+            {crumbs.map((c, idx) => (
+              <span key={c.id} className="flex items-center gap-1 shrink-0">
+                {idx > 0 && <ChevronRight size={12} />}
+                <button
+                  type="button"
+                  onClick={() => setFolderId(c.id)}
+                  className={idx === crumbs.length - 1 ? "font-medium text-[hsl(var(--foreground))]" : "hover:underline"}
+                >
+                  {c.name}
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="divide-y min-h-[180px] max-h-[50vh] overflow-y-auto">
           {loading ? (
             <div className="flex justify-center py-10"><Loader2 size={18} className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>
+          ) : error ? (
+            <div className="py-8 px-4 text-center text-xs space-y-2 text-rose-600 dark:text-rose-400">
+              <AlertTriangle size={20} className="mx-auto" />
+              <p>{error}</p>
+              <button type="button" onClick={() => setReloadTick((t) => t + 1)} className="px-3 py-1.5 rounded border hover:bg-[hsl(var(--accent))] text-[hsl(var(--foreground))]">
+                Retry
+              </button>
+            </div>
           ) : items.length === 0 ? (
             <p className="py-10 text-center text-xs text-[hsl(var(--muted-foreground))]">No subfolders here.</p>
           ) : (
             items.map((f) => (
               <button
+                type="button"
                 key={f.id}
                 onClick={() => setFolderId(f.id)}
-                className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-left hover:bg-[hsl(var(--accent))]"
+                className="w-full flex items-center gap-2.5 px-3 py-2.5 text-sm text-left hover:bg-[hsl(var(--accent))] rounded"
               >
                 <Folder size={16} className="text-[hsl(var(--primary))] shrink-0" />
                 <span className="truncate">{f.name}</span>
@@ -80,13 +120,7 @@ export function DriveFolderPicker({
             ))
           )}
         </div>
-        <div className="flex items-center justify-end gap-2 px-4 py-3 border-t">
-          <button onClick={onCancel} className="px-3 py-1.5 text-xs rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-          <button onClick={() => onPick(current.id, current.name)} className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90">
-            Use &quot;{current.name}&quot;
-          </button>
-        </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

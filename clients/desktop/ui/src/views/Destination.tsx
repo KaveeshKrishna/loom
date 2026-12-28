@@ -22,6 +22,7 @@ export function Destination() {
   const [listing, setListing] = useState<FolderListing | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
   const [policy, setPolicy] = useState<OnConflict>("ask");
+  const [encryptOnDrive, setEncryptOnDrive] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
@@ -188,6 +189,20 @@ export function Destination() {
         </span>
         <Select label="If a file with the same name is already there" value={policy} onChange={setPolicy} options={POLICIES} />
       </div>
+      {path.startsWith("gdrive://") && (
+        <label className="mx-5 mt-2 flex items-start gap-2 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--surface))] px-3 py-2 text-xs cursor-pointer">
+          <input
+            type="checkbox"
+            checked={encryptOnDrive}
+            onChange={(e) => setEncryptOnDrive(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            <span className="font-medium text-[hsl(var(--foreground))]">Encrypt on Drive (.lmenc)</span>
+            <span className="block text-[hsl(var(--muted-foreground))]">AES-256-GCM hides contents and filename from Google (unchecked by default).</span>
+          </span>
+        </label>
+      )}
       {folderReadOnly && (
         <p className="flex items-center gap-1.5 px-5 pt-2 text-xs text-[hsl(var(--muted-foreground))]">
           <Lock size={12} className="shrink-0" />
@@ -204,7 +219,7 @@ export function Destination() {
             setBusy(true);
             setError(null);
             try {
-              await api.confirmUpload(path, policy);
+              await api.confirmUpload(path, policy, path.startsWith("gdrive://") && encryptOnDrive);
             } catch (e) {
               setError(String(e));
               setBusy(false);

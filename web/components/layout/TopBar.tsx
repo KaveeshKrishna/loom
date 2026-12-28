@@ -577,7 +577,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
 
       {/* Mobile Floating Search — hidden on settings page */}
       {!isSettingsPage && (
-        <div className="md:hidden fixed bottom-6 left-1/2 -translate-x-1/2 w-[calc(100%-3rem)] max-w-[320px] flex items-center gap-2 z-50 shadow-2xl bg-[hsl(var(--background)/0.95)] backdrop-blur-md p-1.5 rounded-2xl border border-[hsl(var(--border))]">
+        <div className="md:hidden fixed bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 w-[calc(100%-3rem)] max-w-[320px] flex items-center gap-2 z-50 shadow-2xl bg-[hsl(var(--background)/0.95)] backdrop-blur-md p-1.5 rounded-2xl border border-[hsl(var(--border))]">
           {searchInputContent}
         </div>
       )}

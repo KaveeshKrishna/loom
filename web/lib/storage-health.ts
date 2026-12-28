@@ -1,11 +1,11 @@
 /**
  * storage-health.ts — unprivileged external-media mount detection &
- * Sentinel-compatible Storage Maintenance ("Safe to Unmount") helpers.
+ * host-manager-compatible Storage Maintenance ("Safe to Unmount") helpers.
  *
  * Loom runs as UID 1000 without CAP_SYS_ADMIN so it never mounts/unmounts disks
  * directly. Instead it detects unmounted/empty/swapped media drives, pauses
- * writers cleanly, and exposes active writer counts so Sentinel (or the Owner)
- * can unmount/remount the external SSD safely.
+ * writers cleanly, and exposes active writer counts so an external host manager
+ * (or the Owner) can unmount/remount the external SSD safely.
  */
 
 import fs from "fs/promises";
@@ -18,6 +18,7 @@ import { UNFINISHED } from "./uploads";
 
 const MAINT_KEY = "storage_maintenance";
 const LAST_DEV_KEY = "media_last_st_dev";
+const DEV_CHANGED_KEY = "media_device_changed_ack";
 
 export interface StorageMountStatus {
   mediaRoot: string;
@@ -86,26 +87,38 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     const stat = await fs.stat(MEDIA_ROOT);
     deviceId = String(stat.dev);
     const entries = await fs.readdir(MEDIA_ROOT);
-    entryCount = entries.filter((n) => n !== "." && n !== "..").length;
+    // Ignore Loom's internal dot-dirs so a stray .tmp-upload on an unmounted root dir doesn't hide detachment.
+    entryCount = entries.filter((n) => n !== "." && n !== ".." && n !== ".tmp-upload" && n !== ".LoomTrash").length;
   } catch (err) {
     mounted = false;
     warningReason = `Media directory unreadable (${(err as NodeJS.ErrnoException).code ?? "error"}). Drive may be detached.`;
   }
 
-  const [indexedFileCount, maintRow, lastDevRow] = await Promise.all([
+  const [indexedFileCount, maintRow, lastDevRow, changedFlagRow] = await Promise.all([
     prisma.fileNode.count({ where: { inTrash: false, type: "FILE" } }),
     prisma.systemStatus.findUnique({ where: { key: MAINT_KEY } }),
     prisma.systemStatus.findUnique({ where: { key: LAST_DEV_KEY } }),
+    prisma.systemStatus.findUnique({ where: { key: DEV_CHANGED_KEY } }),
   ]);
 
   let mediaMountWarning = !mounted;
   if (mounted && entryCount === 0 && indexedFileCount > 0) {
     mediaMountWarning = true;
     mounted = false;
-    warningReason = `Media drive appears unmounted or empty (0 entries on disk, but ${indexedFileCount.toLocaleString()} files are indexed). Remount on the host (or via Sentinel) to restore access.`;
+    warningReason = `Media drive appears unmounted or empty (0 entries on disk, but ${indexedFileCount.toLocaleString()} files are indexed). Remount the drive on the host to restore access.`;
   }
 
-  const deviceChanged = Boolean(deviceId && lastDevRow?.value && lastDevRow.value !== deviceId);
+  let deviceChanged = changedFlagRow?.value === "true";
+  if (deviceId && !mediaMountWarning && lastDevRow?.value && lastDevRow.value !== deviceId) {
+    deviceChanged = true;
+    await prisma.systemStatus
+      .upsert({
+        where: { key: DEV_CHANGED_KEY },
+        update: { value: "true" },
+        create: { key: DEV_CHANGED_KEY, value: "true" },
+      })
+      .catch(() => {});
+  }
   if (deviceId && !mediaMountWarning && (!lastDevRow || lastDevRow.value !== deviceId)) {
     await prisma.systemStatus
       .upsert({

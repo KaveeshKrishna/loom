@@ -93,6 +93,7 @@ function FolderView() {
       canWrite={folder.canWrite}
       openId={params.get("open")}
       editPath={params.get("edit")}
+      focusNames={params.get("focus")}
     />
   );
 }

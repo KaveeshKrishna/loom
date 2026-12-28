@@ -162,6 +162,7 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
     } else if (data.disabled === true && id !== owner.id) {
       await tx.session.deleteMany({ where: { userId: id } });
+      await tx.device.deleteMany({ where: { userId: id } });
       await tx.devicePairing.deleteMany({ where: { userId: id, consumedAt: null } });
     }
     await tx.auditLog.create({

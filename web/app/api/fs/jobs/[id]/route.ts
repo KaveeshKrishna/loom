@@ -28,6 +28,9 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   const body = await readJson<{ action?: unknown }>(req);
   if (body.action !== "pause" && body.action !== "resume") throw badRequest("action must be pause or resume");
   const ok = setDriveTransferPaused(job.id, body.action === "pause");
+  if (!ok) {
+    return NextResponse.json({ ok: false, error: "This job is not running or does not support pause/resume" }, { status: 409 });
+  }
   return NextResponse.json({ ok, paused: body.action === "pause" });
 });
 

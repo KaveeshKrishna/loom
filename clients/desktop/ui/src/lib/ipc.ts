@@ -231,7 +231,7 @@ export const api = {
   listFolder: (path: string) => invoke<FolderListing>("list_folder", { path }),
   createFolder: (parent: string, name: string) => invoke<string>("create_folder", { parent, name }),
   pendingUpload: () => invoke<PendingUpload | null>("pending_upload"),
-  confirmUpload: (destDir: string, onConflict: OnConflict) => invoke<void>("confirm_upload", { destDir, onConflict }),
+  confirmUpload: (destDir: string, onConflict: OnConflict, encrypt = false) => invoke<void>("confirm_upload", { destDir, onConflict, encrypt }),
   cancelPendingUpload: () => invoke<void>("cancel_pending_upload"),
   recentDestinations: () => invoke<string[]>("recent_destinations"),
   settings: () => invoke<AppSettings>("settings"),

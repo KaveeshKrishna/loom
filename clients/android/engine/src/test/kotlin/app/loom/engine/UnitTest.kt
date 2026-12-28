@@ -100,5 +100,7 @@ class UnitTest {
         assertTrue(DriveTarget.parse("gdrive://") == null)
         assertTrue(DriveTarget.parse("gdrive://bad\$id/root") == null)
         assertTrue(DriveTarget.parse("gdrive://acc/a/b") == null)
+        assertTrue(DriveTarget.parse("gdrive://../root") == null)
+        assertTrue(DriveTarget.parse("gdrive://acc/..") == null)
     }
 }

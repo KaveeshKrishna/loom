@@ -8,8 +8,10 @@ import { route, requireUser, readJson } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { moveItem, parseConflictAction } from "@/lib/file-ops";
 import { parentOf } from "@/lib/fs-guard";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   const body = await readJson<{ sourcePath?: string; newName?: string; action?: string }>(req);

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   ArchiveRestore,
   Plus,
@@ -22,13 +23,20 @@ import {
   Lock,
   Unlock,
   Settings2,
+  Copy,
+  Check,
+  Search,
+  ExternalLink,
+  Cloud,
+  ArrowRightLeft,
   X,
 } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
 import { toast } from "@/components/ui/Toaster";
-import { dialogs } from "@/components/ui/Dialog";
+import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { pickFolder } from "@/components/files/FolderPicker";
+import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
 
 interface HealthSummary {
   connectedAccounts: number;
@@ -53,6 +61,8 @@ interface HealthSummary {
 interface DriveAccountOpt {
   id: string;
   label: string;
+  color: string;
+  avatarUrl?: string | null;
   email: string | null;
   status: string;
   quotaLimitBytes: string | null;
@@ -77,6 +87,7 @@ interface Repo {
   redundancyMode: "NONE" | "XOR_PARITY" | "REED_SOLOMON" | "MIRROR_2X";
   dataShards: number;
   parityShards: number;
+  placementStrategy?: "WEIGHTED_HEADROOM" | "BALANCED" | "SEQUENTIAL";
   compressionCodec: string;
   encryptionEnabled: boolean;
   encryptionKeyMode: string;
@@ -122,6 +133,7 @@ interface Snapshot {
   unchangedCount: number;
   deletedCount: number;
   createdAt: string;
+  policy?: { id: string; name: string } | null;
   repository: { id: string; name: string };
 }
 
@@ -133,6 +145,7 @@ interface BackupRunRow {
   error: string | null;
   stats: Record<string, unknown>;
   createdAt: string;
+  policy?: { id: string; name: string } | null;
   repository: { name: string };
 }
 
@@ -148,10 +161,25 @@ interface PreviewResult {
 
 const DEFAULT_EXCLUDES = [".LoomTrash/**", ".tmp-upload/**", "**/.loom-tmp-*"];
 
+const statusPillClass = (status: string) => {
+  if (status === "COMPLETE" || status === "COMPLETED" || status === "ACTIVE") return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400";
+  if (status === "BUILDING" || status === "RUNNING" || status === "PENDING") return "bg-sky-500/12 text-sky-700 dark:text-sky-400";
+  if (status === "DEGRADED" || status === "PAUSED" || status === "DRAINING") return "bg-amber-500/15 text-amber-700 dark:text-amber-400";
+  if (status === "FAILED" || status === "OFFLINE" || status === "CANCELLED") return "bg-rose-500/12 text-rose-700 dark:text-rose-400";
+  return "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]";
+};
+
+function minDrivesRequired(mode: Repo["redundancyMode"], dataShards: number, parityShards: number): number {
+  if (mode === "NONE") return 1;
+  if (mode === "MIRROR_2X") return 2;
+  if (mode === "XOR_PARITY") return Math.max(2, dataShards) + 1;
+  return Math.max(2, dataShards) + Math.max(1, parityShards);
+}
+
 const emptyPolicyForm = (repoId = "") => ({
   id: "" as string,
   repositoryId: repoId,
-  name: "Full Library Weekly",
+  name: "Weekly Library Backup",
   scopeMode: "FULL_LIBRARY" as "FULL_LIBRARY" | "SELECTED_FOLDERS",
   includePaths: [] as string[],
   manualPathsText: "",
@@ -179,14 +207,17 @@ export function BackupsDashboard() {
   const [runs, setRuns] = useState<BackupRunRow[]>([]);
   const [driveAccounts, setDriveAccounts] = useState<DriveAccountOpt[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // New repo modal
   const [showRepoForm, setShowRepoForm] = useState(false);
+  const [creatingRepo, setCreatingRepo] = useState(false);
   const [repoForm, setRepoForm] = useState({
     name: "Main Backup Vault",
     redundancyMode: "XOR_PARITY" as Repo["redundancyMode"],
     dataShards: 4,
     parityShards: 1,
+    placementStrategy: "WEIGHTED_HEADROOM" as "WEIGHTED_HEADROOM" | "BALANCED" | "SEQUENTIAL",
     keepFreeGb: 3,
     maxBackupGb: "",
     maxBackupPercent: 75,
@@ -197,6 +228,13 @@ export function BackupsDashboard() {
     driveAccountIds: [] as string[],
   });
   const [recoveryKeyModal, setRecoveryKeyModal] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
+
+  // Delete vault modal
+  const [deleteRepoModal, setDeleteRepoModal] = useState<{ repo: Repo; deleteDriveFiles: boolean; busy: boolean } | null>(null);
+
+  // Convert redundancy modal
+  const [convertModal, setConvertModal] = useState<{ repo: Repo; targetMode: "NONE" | "XOR_PARITY" | "REED_SOLOMON" | "MIRROR_2X"; dataShards: number; parityShards: number; busy: boolean } | null>(null);
 
   // Pool / edit vault modal
   const [poolModalRepo, setPoolModalRepo] = useState<Repo | null>(null);
@@ -214,20 +252,41 @@ export function BackupsDashboard() {
   const [openSnap, setOpenSnap] = useState<Snapshot | null>(null);
   const [snapEntries, setSnapEntries] = useState<{ id: string; relativePath: string; name: string; type: string; size: string; changeKind: string }[]>([]);
   const [snapParent, setSnapParent] = useState("");
+  const [snapSearch, setSnapSearch] = useState("");
+  const [snapChangeFilter, setSnapChangeFilter] = useState("");
+  const [snapOffset, setSnapOffset] = useState(0);
+  const [snapTotal, setSnapTotal] = useState(0);
+  const [snapLoading, setSnapLoading] = useState(false);
+
+  // Restore options dialog
+  const [restoreTarget, setRestoreTarget] = useState<{ snap: Snapshot; relativePath: string; destDir: string; replaceExisting: boolean } | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Backups", href: "/backups" }]);
   }, [setBreadcrumbs]);
 
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
+      const [hR, rR, pR, sR, rnR, daR] = await Promise.all([
+        fetch("/api/backups/health", { cache: "no-store" }),
+        fetch("/api/backups/repos", { cache: "no-store" }),
+        fetch("/api/backups/policies", { cache: "no-store" }),
+        fetch("/api/backups/snapshots", { cache: "no-store" }),
+        fetch("/api/backups/runs", { cache: "no-store" }),
+        fetch("/api/gdrive/accounts", { cache: "no-store" }),
+      ]);
+      if (!rR.ok || !hR.ok) {
+        setLoadError("Could not load LoomVault status. Please retry.");
+        return;
+      }
       const [h, r, p, s, rn, da] = await Promise.all([
-        fetch("/api/backups/health", { cache: "no-store" }).then((x) => (x.ok ? x.json() : null)),
-        fetch("/api/backups/repos", { cache: "no-store" }).then((x) => (x.ok ? x.json() : { repos: [] })),
-        fetch("/api/backups/policies", { cache: "no-store" }).then((x) => (x.ok ? x.json() : { policies: [] })),
-        fetch("/api/backups/snapshots", { cache: "no-store" }).then((x) => (x.ok ? x.json() : { snapshots: [] })),
-        fetch("/api/backups/runs", { cache: "no-store" }).then((x) => (x.ok ? x.json() : { runs: [] })),
-        fetch("/api/gdrive/accounts", { cache: "no-store" }).then((x) => (x.ok ? x.json() : { accounts: [] })),
+        hR.json(),
+        rR.json(),
+        pR.ok ? pR.json() : { policies: [] },
+        sR.ok ? sR.json() : { snapshots: [] },
+        rnR.ok ? rnR.json() : { runs: [] },
+        daR.ok ? daR.json() : { accounts: [] },
       ]);
       setHealth(h?.summary ?? null);
       setRepos(r.repos ?? []);
@@ -236,72 +295,123 @@ export function BackupsDashboard() {
       setRuns(rn.runs ?? []);
       setDriveAccounts(da.accounts ?? []);
       setPolicyForm((f) => (!f.repositoryId && r.repos?.length ? { ...f, repositoryId: r.repos[0].id } : f));
+    } catch {
+      setLoadError("Network error loading LoomVault backups.");
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   // Auto-refresh while runs are active
   useEffect(() => {
     const active = runs.some((r) => r.status === "RUNNING" || r.status === "PENDING");
     if (!active) return;
-    const t = setInterval(load, 4000);
+    const t = setInterval(() => void load(), 4000);
     return () => clearInterval(t);
   }, [runs, load]);
 
+  const minNeededForCreate = minDrivesRequired(repoForm.redundancyMode, repoForm.dataShards, repoForm.parityShards);
+  const createCountOk = repoForm.driveAccountIds.length >= minNeededForCreate;
+
   const createRepo = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch("/api/backups/repos", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...repoForm,
-        maxBackupGb: repoForm.maxBackupGb ? Number(repoForm.maxBackupGb) : undefined,
-      }),
-    });
-    const d = await res.json();
-    if (!res.ok) {
-      toast.error(d.error ?? "Failed to create backup vault");
+    if (!createCountOk) {
+      toast.error(`Select at least ${minNeededForCreate} Google Drive account(s) for ${repoForm.redundancyMode}.`);
       return;
     }
-    setShowRepoForm(false);
-    if (d.recoveryKey) setRecoveryKeyModal(d.recoveryKey);
-    toast.success("Backup repository created");
-    load();
+    setCreatingRepo(true);
+    try {
+      const res = await fetch("/api/backups/repos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...repoForm,
+          maxBackupGb: repoForm.maxBackupGb ? Number(repoForm.maxBackupGb) : undefined,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Failed to create backup vault");
+        return;
+      }
+      setShowRepoForm(false);
+      if (d.recoveryKey) {
+        setCopiedKey(false);
+        setRecoveryKeyModal(d.recoveryKey);
+      }
+      toast.success("Backup vault created");
+      await load();
+    } finally {
+      setCreatingRepo(false);
+    }
   };
 
-  const deleteRepo = async (repo: Repo) => {
-    const ok = await dialogs.confirm({
-      title: `Delete vault "${repo.name}"?`,
-      message: "Removes vault metadata and policies from Loom's database (Drive files stay untouched until you delete them). Continue?",
-      confirmLabel: "Delete Vault",
-      danger: true,
-    });
-    if (!ok) return;
-    const res = await fetch(`/api/backups/repos/${repo.id}`, { method: "DELETE" });
-    if (!res.ok) {
+  const confirmDeleteRepo = async () => {
+    if (!deleteRepoModal) return;
+    setDeleteRepoModal((m) => (m ? { ...m, busy: true } : null));
+    try {
+      const qs = deleteRepoModal.deleteDriveFiles ? "?deleteDriveFiles=1" : "";
+      const res = await fetch(`/api/backups/repos/${encodeURIComponent(deleteRepoModal.repo.id)}${qs}`, { method: "DELETE" });
       const d = await res.json().catch(() => ({}));
-      toast.error(d.error ?? "Could not delete vault");
-    } else {
-      toast.success("Vault deleted");
-      load();
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not delete vault");
+        setDeleteRepoModal((m) => (m ? { ...m, busy: false } : null));
+        return;
+      }
+      toast.success(
+        deleteRepoModal.deleteDriveFiles
+          ? `Vault deleted (${d.driveFilesDeleted ?? 0} Drive folder(s) removed${d.driveCleanupErrors ? `, ${d.driveCleanupErrors} warning(s)` : ""})`
+          : "Vault metadata deleted (Drive files untouched)"
+      );
+      setDeleteRepoModal(null);
+      await load();
+    } catch {
+      toast.error("Network error deleting vault");
+      setDeleteRepoModal((m) => (m ? { ...m, busy: false } : null));
+    }
+  };
+
+  const submitConvertRedundancy = async () => {
+    if (!convertModal) return;
+    setConvertModal((m) => (m ? { ...m, busy: true } : null));
+    try {
+      const res = await fetch("/api/backups/maintenance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repositoryId: convertModal.repo.id,
+          kind: "CONVERT",
+          targetRedundancyMode: convertModal.targetMode,
+          targetDataShards: convertModal.dataShards,
+          targetParityShards: convertModal.parityShards,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not start redundancy conversion");
+        setConvertModal((m) => (m ? { ...m, busy: false } : null));
+        return;
+      }
+      toast.success("Redundancy conversion queued");
+      setConvertModal(null);
+      setTab("runs");
+      await load();
+    } catch {
+      toast.error("Network error starting conversion");
+      setConvertModal((m) => (m ? { ...m, busy: false } : null));
     }
   };
 
   const addPoolMembers = async () => {
     if (!poolModalRepo || addPoolIds.length === 0) return;
-    const res = await fetch(`/api/backups/repos/${poolModalRepo.id}/pool`, {
+    const res = await fetch(`/api/backups/repos/${encodeURIComponent(poolModalRepo.id)}/pool`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        driveAccountIds: addPoolIds,
-        keepFreeGb: poolKeepFreeGb,
-        maxBackupPercent: poolMaxPct,
-      }),
+      body: JSON.stringify({ driveAccountIds: addPoolIds, keepFreeGb: poolKeepFreeGb, maxBackupPercent: poolMaxPct }),
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) toast.error(d.error ?? "Could not add drives");
@@ -309,7 +419,21 @@ export function BackupsDashboard() {
       toast.success("Pool updated");
       setAddPoolIds([]);
       setPoolModalRepo(null);
-      load();
+      await load();
+    }
+  };
+
+  const setPoolMemberState = async (repoId: string, driveAccountId: string, state: PoolMember["state"]) => {
+    const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ driveAccountId, state }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) toast.error(d.error ?? "Failed to update Drive state");
+    else {
+      toast.success(`Drive marked ${state}`);
+      await load();
     }
   };
 
@@ -320,7 +444,7 @@ export function BackupsDashboard() {
       confirmLabel: "Remove",
     });
     if (!ok) return;
-    const res = await fetch(`/api/backups/repos/${repoId}/pool`, {
+    const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ driveAccountId }),
@@ -330,7 +454,7 @@ export function BackupsDashboard() {
     else {
       toast.success(`Removed "${label}"`);
       setPoolModalRepo(null);
-      load();
+      await load();
     }
   };
 
@@ -347,15 +471,18 @@ export function BackupsDashboard() {
       confirmLabel: "Save",
     });
     if (pct === null) return;
-    const res = await fetch(`/api/backups/repos/${repoId}/pool`, {
+    const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ driveAccountId: m.driveAccountId, keepFreeGb: Number(gb), maxBackupPercent: Number(pct) }),
     });
     if (res.ok) {
       toast.success("Reserve limits updated");
-      load();
-    } else toast.error("Failed to update reserve");
+      await load();
+    } else {
+      const d = await res.json().catch(() => ({}));
+      toast.error(d.error ?? "Failed to update reserve");
+    }
   };
 
   const resolvedIncludePaths = () => {
@@ -393,7 +520,7 @@ export function BackupsDashboard() {
           excludePatterns: policyForm.excludeText.split("\n").map((s) => s.trim()).filter(Boolean),
         }),
       });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error ?? "Preview failed");
       setPreview(d);
     } catch (err) {
@@ -429,18 +556,18 @@ export function BackupsDashboard() {
       enabled: policyForm.enabled,
     };
     const isEdit = Boolean(policyForm.id);
-    const res = await fetch(isEdit ? `/api/backups/policies/${policyForm.id}` : "/api/backups/policies", {
+    const res = await fetch(isEdit ? `/api/backups/policies/${encodeURIComponent(policyForm.id)}` : "/api/backups/policies", {
       method: isEdit ? "PATCH" : "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const d = await res.json();
+    const d = await res.json().catch(() => ({}));
     if (!res.ok) toast.error(d.error ?? "Could not save policy");
     else {
       setShowPolicyForm(false);
       setPreview(null);
       toast.success(isEdit ? "Backup policy updated" : "Backup policy created");
-      load();
+      await load();
     }
   };
 
@@ -477,28 +604,33 @@ export function BackupsDashboard() {
       danger: true,
     });
     if (!ok) return;
-    const res = await fetch(`/api/backups/policies/${p.id}`, { method: "DELETE" });
+    const res = await fetch(`/api/backups/policies/${encodeURIComponent(p.id)}`, { method: "DELETE" });
     if (res.ok) {
       toast.success("Policy deleted");
-      load();
+      await load();
     } else toast.error("Failed to delete policy");
   };
 
   const togglePolicyEnabled = async (p: Policy) => {
-    const res = await fetch(`/api/backups/policies/${p.id}`, {
+    const res = await fetch(`/api/backups/policies/${encodeURIComponent(p.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: !p.enabled }),
     });
-    if (res.ok) load();
+    if (res.ok) await load();
+    else toast.error("Could not update policy");
   };
 
   const runPolicyNow = async (p: Policy) => {
-    const res = await fetch(`/api/backups/policies/${p.id}/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+    const res = await fetch(`/api/backups/policies/${encodeURIComponent(p.id)}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
     if (res.ok) {
       toast.success(`Backup started for "${p.name}"`);
       setTab("runs");
-      load();
+      await load();
     } else {
       const d = await res.json().catch(() => ({}));
       toast.error(d.error ?? "Failed to queue backup");
@@ -506,6 +638,22 @@ export function BackupsDashboard() {
   };
 
   const runMaintenance = async (repositoryId: string, kind: "VERIFY" | "SCRUB" | "REPAIR" | "GC" | "DRAIN", driveAccountId?: string) => {
+    const repo = repos.find((r) => r.id === repositoryId);
+    if (kind === "DRAIN" && repo && repo.redundancyMode !== "NONE") {
+      const activeOthers = repo.poolMembers.filter((m) => m.state === "ACTIVE" && m.driveAccountId !== driveAccountId).length;
+      const needed = minDrivesRequired(repo.redundancyMode, repo.dataShards, repo.parityShards);
+      if (activeOthers < needed) {
+        const goConvert = await dialogs.confirm({
+          title: "Not enough spare Google Drives to Drain",
+          message: `This vault uses ${repo.redundancyMode} (needs ${needed} distinct active Drive(s)), and only ${activeOthers} other active Drive(s) exist.\n\nEither add another Drive to the pool first, OR downgrade redundancy to None (1×) so packs can move safely to the remaining Drive(s). Open Redundancy Converter now?`,
+          confirmLabel: "Convert Redundancy…",
+        });
+        if (goConvert) {
+          setConvertModal({ repo, targetMode: "NONE", dataShards: 1, parityShards: 0, busy: false });
+        }
+        return;
+      }
+    }
     const res = await fetch("/api/backups/maintenance", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -514,7 +662,7 @@ export function BackupsDashboard() {
     if (res.ok) {
       toast.success(`${kind} job queued`);
       setTab("runs");
-      load();
+      await load();
     } else {
       const d = await res.json().catch(() => ({}));
       toast.error(d.error ?? `${kind} failed`);
@@ -522,25 +670,53 @@ export function BackupsDashboard() {
   };
 
   const controlRun = async (id: string, action: "pause" | "resume" | "cancel") => {
-    await fetch(`/api/backups/runs/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }) });
-    load();
+    const res = await fetch(`/api/backups/runs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      toast.error(d.error ?? `Could not ${action} run`);
+    }
+    await load();
   };
 
   const toggleLockSnapshot = async (s: Snapshot) => {
-    const res = await fetch(`/api/backups/snapshots/${s.id}`, {
+    const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(s.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ isLocked: !s.isLocked }),
     });
     if (res.ok) {
       toast.success(!s.isLocked ? "Snapshot locked (protected from auto-prune)" : "Snapshot unlocked");
-      load();
+      await load();
+    } else toast.error("Failed to update snapshot lock");
+  };
+
+  const deleteSnapshot = async (s: Snapshot) => {
+    const ok = await dialogs.confirm({
+      title: `Delete snapshot from ${new Date(s.createdAt).toLocaleString()}?`,
+      message: "Unreferenced chunks/packs will be reclaimed by garbage collection automatically.",
+      confirmLabel: "Delete Snapshot",
+      danger: true,
+    });
+    if (!ok) return;
+    const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) toast.error(d.error ?? "Could not delete snapshot");
+    else {
+      toast.success("Snapshot deleted (GC queued to free Drive space)");
+      await load();
     }
   };
 
   const showImpact = async (repoId: string, accountId: string, label: string) => {
-    const res = await fetch(`/api/backups/repos/${repoId}/impact?accountId=${encodeURIComponent(accountId)}`);
-    if (!res.ok) return;
+    const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/impact?accountId=${encodeURIComponent(accountId)}`);
+    if (!res.ok) {
+      toast.error("Could not calculate loss impact");
+      return;
+    }
     const d = await res.json();
     await dialogs.confirm({
       title: `Loss Impact if "${label}" vanished`,
@@ -549,33 +725,78 @@ export function BackupsDashboard() {
     });
   };
 
-  const browseSnapshot = async (snap: Snapshot, parentPath = "") => {
-    setOpenSnap(snap);
-    setSnapParent(parentPath);
-    const res = await fetch(`/api/backups/snapshots/${snap.id}/files?parentPath=${encodeURIComponent(parentPath)}`);
-    if (res.ok) {
+  const loadSnapshotEntries = async (snap: Snapshot, parentPath: string, q: string, changeKind: string, offset: number) => {
+    setSnapLoading(true);
+    try {
+      const qs = new URLSearchParams({ parentPath, offset: String(offset), limit: "150" });
+      if (q.trim()) qs.set("q", q.trim());
+      if (changeKind) qs.set("changeKind", changeKind);
+      const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(snap.id)}/files?${qs.toString()}`);
+      if (!res.ok) {
+        toast.error("Could not load snapshot entries");
+        return;
+      }
       const d = await res.json();
       setSnapEntries(d.entries ?? []);
+      setSnapTotal(Number(d.total ?? (d.entries?.length ?? 0)));
+      setSnapParent(parentPath);
+      setSnapOffset(offset);
+    } finally {
+      setSnapLoading(false);
     }
   };
 
-  const restoreEntry = async (snap: Snapshot, relativePath = "") => {
-    const ok = await dialogs.confirm({
-      title: relativePath ? `Restore "${relativePath}"?` : "Restore entire snapshot?",
-      message: "Files are SHA-256 verified before replacing anything (replaced files go to Loom Trash).",
-      confirmLabel: "Start Restore",
-    });
-    if (!ok) return;
+  const browseSnapshot = (snap: Snapshot) => {
+    setOpenSnap(snap);
+    setSnapSearch("");
+    setSnapChangeFilter("");
+    void loadSnapshotEntries(snap, "", "", "", 0);
+  };
+
+  const submitRestore = async () => {
+    if (!restoreTarget) return;
+    const { snap, relativePath, destDir, replaceExisting } = restoreTarget;
     const res = await fetch("/api/backups/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ snapshotId: snap.id, relativePath, replaceExisting: true }),
+      body: JSON.stringify({
+        snapshotId: snap.id,
+        relativePath,
+        destDir: destDir.trim() || undefined,
+        replaceExisting,
+      }),
     });
-    if (res.ok) {
-      toast.success("Restore job queued");
-      setOpenSnap(null);
-      setTab("runs");
-      load();
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast.error(d.error ?? "Failed to queue restore");
+      return;
+    }
+    toast.success("Restore job queued — files are indexed automatically when finished.");
+    setRestoreTarget(null);
+    setOpenSnap(null);
+    setTab("runs");
+    await load();
+  };
+
+  const copyRecoveryKey = async () => {
+    if (!recoveryKeyModal) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(recoveryKeyModal);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = recoveryKeyModal;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedKey(true);
+      setTimeout(() => setCopiedKey(false), 2000);
+    } catch {
+      toast.error("Please select and copy the key manually.");
     }
   };
 
@@ -587,30 +808,49 @@ export function BackupsDashboard() {
   const pct = (v?: string) => (totalLim > 0 ? Math.min(100, (Number(v ?? 0) / totalLim) * 100) : 0);
 
   return (
-    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6 pb-24 md:pb-8">
+    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6 pb-8">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold flex items-center gap-2">
             <ArchiveRestore size={22} className="text-[hsl(var(--primary))]" /> LoomVault Backups
           </h1>
           <p className="text-sm text-[hsl(var(--muted-foreground))]">
-            FastCDC deduplicated, losslessly compressed (zstd), AES-256-GCM encrypted, versioned backups across your Google Drives with per-account Gmail free-space reserves.
+            FastCDC deduplicated, zstd-compressed, AES-256-GCM encrypted backups pooled across your Google Drives.{" "}
+            <Link href="/drive" className="text-[hsl(var(--primary))] hover:underline">Google Drive</Link> ·{" "}
+            <Link href="/settings?tab=gdrive" className="text-[hsl(var(--primary))] hover:underline">Drive Settings</Link> ·{" "}
+            <Link href="/settings?tab=storage" className="text-[hsl(var(--primary))] hover:underline">Storage Safety</Link>
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <button onClick={load} className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))]" title="Refresh"><RefreshCw size={14} /></button>
-          <button onClick={() => setShowRepoForm(true)} className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90">
+          <button onClick={() => void load()} className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))]" title="Refresh"><RefreshCw size={14} /></button>
+          <button
+            onClick={() => {
+              if (driveAccounts.length === 0) {
+                toast.info("Connect at least one Google Drive account first.");
+              }
+              setShowRepoForm(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90"
+          >
             <Plus size={14} /> New Backup Vault
           </button>
         </div>
       </div>
 
+      {loadError && (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button onClick={() => void load()} className="px-2.5 py-1 rounded border border-rose-500/30 hover:bg-rose-500/10">Retry</button>
+        </div>
+      )}
+
       {health?.mediaMountWarning && (
         <div className="bg-rose-500/12 border border-rose-500/30 rounded-xl p-4 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-          <div>
+          <div className="space-y-1">
             <p className="font-semibold">Backups paused — media drive looks unmounted or empty</p>
-            <p className="mt-0.5">{health.warningReason}</p>
+            <p>{health.warningReason}</p>
+            <Link href="/settings?tab=storage" className="inline-flex items-center gap-1 underline font-medium">Open Storage Safety →</Link>
           </div>
         </div>
       )}
@@ -641,21 +881,21 @@ export function BackupsDashboard() {
       {tab === "overview" && health && (
         <div className="space-y-5">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="bg-[hsl(var(--card))] border rounded-xl p-4">
-              <p className="text-xs text-[hsl(var(--muted-foreground))]">Pooled Drives</p>
-              <p className="text-2xl font-semibold mt-1">{health.pooledAccounts} <span className="text-xs font-normal text-[hsl(var(--muted-foreground))]">/ {health.connectedAccounts}</span></p>
+            <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
+              <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Pooled Drives</p>
+              <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{health.pooledAccounts} <span className="text-xs font-normal text-[hsl(var(--muted-foreground))]">/ {health.connectedAccounts}</span></p>
             </div>
-            <div className="bg-[hsl(var(--card))] border rounded-xl p-4">
-              <p className="text-xs text-[hsl(var(--muted-foreground))]">Backup Space Available</p>
-              <p className="text-2xl font-semibold mt-1 text-emerald-600 dark:text-emerald-400">{formatBytes(Number(health.totalAvailableBackupBytes))}</p>
+            <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
+              <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Backup Available</p>
+              <p className="text-lg sm:text-2xl font-semibold mt-1 text-emerald-600 dark:text-emerald-400 tabular-nums">{formatBytes(Number(health.totalAvailableBackupBytes))}</p>
             </div>
-            <div className="bg-[hsl(var(--card))] border rounded-xl p-4">
-              <p className="text-xs text-[hsl(var(--muted-foreground))]">Stored Backups</p>
-              <p className="text-2xl font-semibold mt-1">{formatBytes(Number(health.totalBackupUsedBytes))}</p>
+            <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
+              <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Stored Backups</p>
+              <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{formatBytes(Number(health.totalBackupUsedBytes))}</p>
             </div>
-            <div className="bg-[hsl(var(--card))] border rounded-xl p-4">
-              <p className="text-xs text-[hsl(var(--muted-foreground))]">Snapshots</p>
-              <p className="text-2xl font-semibold mt-1">{health.snapshotCount}</p>
+            <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
+              <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Snapshots</p>
+              <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{health.snapshotCount}</p>
             </div>
           </div>
 
@@ -672,7 +912,7 @@ export function BackupsDashboard() {
                 <div className="bg-emerald-500/80 h-full" style={{ width: `${pct(health.totalAvailableBackupBytes)}%` }} title="Available backup budget" />
               </div>
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[hsl(var(--muted-foreground))]">
-                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-slate-400" /> Personal Gmail/Photos/Drive ({formatBytes(Number(health.totalUsedOtherBytes))})</span>
+                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-slate-400" /> Personal Drive/Gmail ({formatBytes(Number(health.totalUsedOtherBytes))})</span>
                 <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-[hsl(var(--primary))]" /> Loom Backups ({formatBytes(Number(health.totalBackupUsedBytes))})</span>
                 <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-amber-400" /> Protected Gmail Reserve ({formatBytes(Number(health.totalReservedBytes))})</span>
                 <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" /> Available Budget ({formatBytes(Number(health.totalAvailableBackupBytes))})</span>
@@ -680,10 +920,21 @@ export function BackupsDashboard() {
             </div>
           )}
 
+          {repos.length === 0 && (
+            <div className="border rounded-2xl p-6 bg-[hsl(var(--card))] text-xs space-y-2">
+              <p className="font-semibold text-sm">How LoomVault Backups Work (3 steps)</p>
+              <ol className="list-decimal list-inside space-y-1 text-[hsl(var(--muted-foreground))]">
+                <li>Connect one or more Google accounts under <Link href="/drive" className="text-[hsl(var(--primary))] hover:underline">Google Drive</Link>.</li>
+                <li>Create a <strong>Vault</strong> (chooses encryption, redundancy, and Gmail free-space reserves).</li>
+                <li>Create a <strong>Policy</strong> (picks which folders to back up, schedule, and auto-prune retention) and click <strong>Back up now</strong>.</li>
+              </ol>
+            </div>
+          )}
+
           {(health.needsReauthCount > 0 || health.inactivityRiskCount > 0 || health.degradedStripes > 0 || health.unrecoverableStripes > 0) && (
             <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 space-y-1 text-xs">
               <p className="font-semibold flex items-center gap-1.5 text-amber-700 dark:text-amber-400"><AlertTriangle size={14} /> Attention needed</p>
-              {health.needsReauthCount > 0 && <p>{health.needsReauthCount} Google Drive account(s) need reconnection.</p>}
+              {health.needsReauthCount > 0 && <p>{health.needsReauthCount} Google Drive account(s) need reconnection in <Link href="/settings?tab=gdrive" className="underline">Drive Settings</Link>.</p>}
               {health.inactivityRiskCount > 0 && <p>{health.inactivityRiskCount} account(s) are approaching Google&apos;s 6-month token inactivity limit.</p>}
               {health.degradedStripes > 0 && <p>{health.degradedStripes} stripe(s) are degraded — run <strong>Repair</strong> from the Vaults tab.</p>}
               {health.unrecoverableStripes > 0 && <p className="text-rose-600">{health.unrecoverableStripes} stripe(s) are unrecoverable.</p>}
@@ -705,37 +956,57 @@ export function BackupsDashboard() {
                     <h3 className="font-semibold text-sm flex flex-wrap items-center gap-2">
                       {r.name}
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">
-                        {r.redundancyMode === "REED_SOLOMON" ? `RS ${r.dataShards}+${r.parityShards}` : r.redundancyMode === "XOR_PARITY" ? `XOR ${r.dataShards}+1` : r.redundancyMode}
+                        {r.redundancyMode === "REED_SOLOMON" ? `RS ${r.dataShards}+${r.parityShards}` : r.redundancyMode === "XOR_PARITY" ? `XOR ${r.dataShards}+1` : r.redundancyMode === "MIRROR_2X" ? "Mirror 2×" : "None (1×)"}
                       </span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">{r.compressionCodec}</span>
                       {r.encryptionEnabled && <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">AES-256-GCM</span>}
                     </h3>
-                    <p className="text-xs text-[hsl(var(--muted-foreground))]">{r.poolMembers.length} pooled drives · {r._count.packs} packs · {r._count.snapshots} snapshots</p>
+                    <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                      {r.poolMembers.length} pooled drives · {r._count.packs} packs · {r._count.snapshots} snapshots · {r._count.policies} polic{r._count.policies === 1 ? "y" : "ies"}
+                    </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <button onClick={() => setPoolModalRepo(r)} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Settings2 size={12} /> Manage Pool</button>
-                    <button onClick={() => runMaintenance(r.id, "VERIFY")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><ShieldCheck size={12} /> Verify</button>
-                    <button onClick={() => runMaintenance(r.id, "SCRUB")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]">Deep Scrub</button>
-                    <button onClick={() => runMaintenance(r.id, "REPAIR")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Wrench size={12} /> Repair</button>
-                    <button onClick={() => runMaintenance(r.id, "GC")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Trash2 size={12} /> Prune &amp; GC</button>
-                    <button onClick={() => deleteRepo(r)} className="p-1.5 text-rose-500 border border-rose-500/20 rounded-lg hover:bg-rose-500/10" title="Delete vault"><Trash2 size={12} /></button>
+                    <button onClick={() => setConvertModal({ repo: r, targetMode: r.redundancyMode === "NONE" ? "MIRROR_2X" : "NONE", dataShards: r.redundancyMode === "NONE" ? 1 : r.dataShards, parityShards: r.parityShards, busy: false })} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><ArrowRightLeft size={12} /> Convert</button>
+                    <button onClick={() => void runMaintenance(r.id, "VERIFY")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><ShieldCheck size={12} /> Verify</button>
+                    <button onClick={() => void runMaintenance(r.id, "SCRUB")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]">Deep Scrub</button>
+                    <button onClick={() => void runMaintenance(r.id, "REPAIR")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Wrench size={12} /> Repair</button>
+                    <button onClick={() => void runMaintenance(r.id, "GC")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Trash2 size={12} /> Prune &amp; GC</button>
+                    <button onClick={() => setDeleteRepoModal({ repo: r, deleteDriveFiles: false, busy: false })} className="p-1.5 text-rose-500 border border-rose-500/20 rounded-lg hover:bg-rose-500/10" title="Delete vault"><Trash2 size={12} /></button>
                   </div>
                 </div>
                 <div className="divide-y border rounded-xl overflow-hidden">
                   {r.poolMembers.map((m) => (
-                    <div key={m.id} className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <p className="font-medium truncate">{m.driveAccount.label} <span className="font-normal text-[hsl(var(--muted-foreground))]">({m.driveAccount.email})</span></p>
-                        <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                          Backup used: {formatBytes(Number(m.usedByBackupBytes))} · Reserve free: {formatBytes(Number(m.keepFreeBytes))}
-                          {m.maxBackupPercent ? ` · Max ${m.maxBackupPercent}%` : ""}
-                        </p>
+                    <div key={m.id} className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <DriveAvatar accountId={m.driveAccount.id} label={m.driveAccount.label} color={m.driveAccount.color} avatarUrl={m.driveAccount.avatarUrl} size="md" />
+                        <div className="min-w-0">
+                          <p className="font-medium truncate flex items-center gap-1.5 flex-wrap">
+                            <span>{m.driveAccount.label}</span>
+                            <span className={cn("text-[10px] px-1.5 py-0.5 rounded-full", statusPillClass(m.state))}>{m.state}</span>
+                            <span className="font-normal text-[hsl(var(--muted-foreground))] truncate">{m.driveAccount.email}</span>
+                          </p>
+                          <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                            Backup used: {formatBytes(Number(m.usedByBackupBytes))} · Reserve free: {formatBytes(Number(m.keepFreeBytes))}
+                            {m.maxBackupPercent ? ` · Max ${m.maxBackupPercent}%` : ""}
+                          </p>
+                        </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        <button onClick={() => updateMemberReserve(r.id, m)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Limits</button>
-                        <button onClick={() => showImpact(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Loss Impact</button>
-                        <button onClick={() => runMaintenance(r.id, "DRAIN", m.driveAccountId)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Drain</button>
-                        <button onClick={() => removePoolMember(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border text-rose-500 hover:bg-rose-500/10">Remove</button>
+                        <select
+                          value={m.state}
+                          onChange={(e) => void setPoolMemberState(r.id, m.driveAccountId, e.target.value as PoolMember["state"])}
+                          className="px-1.5 py-1 text-[11px] rounded border bg-[hsl(var(--accent))]"
+                          aria-label="Member state"
+                        >
+                          <option value="ACTIVE">Active</option>
+                          <option value="DRAINING">Draining</option>
+                          <option value="OFFLINE">Offline</option>
+                        </select>
+                        <button onClick={() => void updateMemberReserve(r.id, m)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Limits</button>
+                        <button onClick={() => void showImpact(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Impact</button>
+                        <button onClick={() => void runMaintenance(r.id, "DRAIN", m.driveAccountId)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Drain</button>
+                        <button onClick={() => void removePoolMember(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border text-rose-500 hover:bg-rose-500/10">Remove</button>
                       </div>
                     </div>
                   ))}
@@ -754,7 +1025,7 @@ export function BackupsDashboard() {
               onClick={() => {
                 setPolicyForm(emptyPolicyForm(repos[0]?.id ?? ""));
                 setPreview(null);
-                setShowPolicyForm((v) => !v);
+                setShowPolicyForm(true);
               }}
               disabled={repos.length === 0}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50"
@@ -762,136 +1033,6 @@ export function BackupsDashboard() {
               <Plus size={13} /> New Policy
             </button>
           </div>
-          {showPolicyForm && (
-            <form onSubmit={savePolicy} className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-4 text-xs">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold">{policyForm.id ? "Edit Backup Policy" : "New Backup Policy"}</h3>
-                <button type="button" onClick={() => setShowPolicyForm(false)} className="p-1 rounded hover:bg-[hsl(var(--accent))]"><X size={14} /></button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="font-medium mb-1 block">Policy name</label>
-                  <input value={policyForm.name} onChange={(e) => setPolicyForm((f) => ({ ...f, name: e.target.value }))} required className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-                </div>
-                <div>
-                  <label className="font-medium mb-1 block">Vault (Repository)</label>
-                  <select value={policyForm.repositoryId} onChange={(e) => setPolicyForm((f) => ({ ...f, repositoryId: e.target.value }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" disabled={Boolean(policyForm.id)}>
-                    {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="font-medium mb-1 block">Scope</label>
-                  <select value={policyForm.scopeMode} onChange={(e) => { setPolicyForm((f) => ({ ...f, scopeMode: e.target.value as "FULL_LIBRARY" | "SELECTED_FOLDERS" })); setPreview(null); }} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
-                    <option value="FULL_LIBRARY">Entire local library</option>
-                    <option value="SELECTED_FOLDERS">Specific folder(s)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="font-medium mb-1 block">Schedule</label>
-                  <select value={policyForm.scheduleMode} onChange={(e) => setPolicyForm((f) => ({ ...f, scheduleMode: e.target.value as "MANUAL" | "INTERVAL" | "CRON" }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
-                    <option value="MANUAL">Manual only</option>
-                    <option value="INTERVAL">Every N hours</option>
-                    <option value="CRON">Cron schedule</option>
-                  </select>
-                </div>
-                {policyForm.scheduleMode === "INTERVAL" && (
-                  <div>
-                    <label className="font-medium mb-1 block">Interval (hours)</label>
-                    <input type="number" min={1} max={8760} value={policyForm.intervalHours} onChange={(e) => setPolicyForm((f) => ({ ...f, intervalHours: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-                  </div>
-                )}
-                {policyForm.scheduleMode === "CRON" && (
-                  <div>
-                    <label className="font-medium mb-1 block">Cron expression (UTC)</label>
-                    <input value={policyForm.cronExpr} onChange={(e) => setPolicyForm((f) => ({ ...f, cronExpr: e.target.value }))} placeholder="0 3 * * 0" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono" />
-                  </div>
-                )}
-                <div>
-                  <label className="font-medium mb-1 block">Bandwidth limit (MB/s, optional)</label>
-                  <input type="number" min={1} value={policyForm.bandwidthLimitMbps} onChange={(e) => setPolicyForm((f) => ({ ...f, bandwidthLimitMbps: e.target.value }))} placeholder="Unlimited" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-                </div>
-              </div>
-
-              {policyForm.scopeMode === "SELECTED_FOLDERS" && (
-                <div className="space-y-2 border rounded-lg p-3 bg-[hsl(var(--accent)/0.35)]">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium">Selected Folders</span>
-                    <button type="button" onClick={addPickedFolder} className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[hsl(var(--card))] border rounded-lg hover:bg-[hsl(var(--accent))]">
-                      <FolderOpen size={13} /> Browse &amp; add folder…
-                    </button>
-                  </div>
-                  {policyForm.includePaths.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {policyForm.includePaths.map((fp) => (
-                        <span key={fp} className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] font-mono text-[11px]">
-                          {fp}
-                          <button type="button" onClick={() => setPolicyForm((f) => ({ ...f, includePaths: f.includePaths.filter((x) => x !== fp) }))}><X size={11} /></button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <textarea
-                    value={policyForm.manualPathsText}
-                    onChange={(e) => setPolicyForm((f) => ({ ...f, manualPathsText: e.target.value }))}
-                    placeholder="Optional: paste additional relative folder paths (one per line, e.g. Abhi/Documents)"
-                    className="w-full px-3 py-2 bg-[hsl(var(--card))] border rounded-lg font-mono text-[11px]"
-                    rows={2}
-                  />
-                </div>
-              )}
-
-              {/* Auto-Prune GFS Retention */}
-              <div className="border rounded-lg p-3 space-y-2.5 bg-[hsl(var(--accent)/0.25)]">
-                <label className="flex items-start gap-2 cursor-pointer">
-                  <input type="checkbox" checked={policyForm.autoPruneAfterBackup} onChange={(e) => setPolicyForm((f) => ({ ...f, autoPruneAfterBackup: e.target.checked }))} className="mt-0.5" />
-                  <span>
-                    <span className="font-semibold block">Automatically prune expired snapshots &amp; reclaim Drive space</span>
-                    <span className="text-[11px] text-[hsl(var(--muted-foreground))]">
-                      Runs <strong>only</strong> after a successful, non-empty backup (never after a failed or 0-file run). Even with FastCDC deduplication, deleted or replaced files continue taking Drive space until expired snapshots are pruned and garbage-collected. Locked snapshots are always protected.
-                    </span>
-                  </span>
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                  {([
-                    ["retainLast", "Keep last N"],
-                    ["retainDaily", "Daily"],
-                    ["retainWeekly", "Weekly"],
-                    ["retainMonthly", "Monthly"],
-                    ["retainYearly", "Yearly"],
-                  ] as const).map(([key, label]) => (
-                    <div key={key}>
-                      <label className="text-[11px] text-[hsl(var(--muted-foreground))] block mb-0.5">{label}</label>
-                      <input type="number" min={0} max={365} value={policyForm[key]} onChange={(e) => setPolicyForm((f) => ({ ...f, [key]: Number(e.target.value) }))} className="w-full px-2 py-1 bg-[hsl(var(--card))] border rounded" />
-                    </div>
-                  ))}
-                </div>
-                <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
-                  Example: <strong>Keep last {policyForm.retainLast}</strong> keeps your latest snapshot plus the {Math.max(0, policyForm.retainLast - 1)} previous snapshot(s); when a new backup completes, the oldest outside your retention window expires automatically (unless locked). Set Daily/Weekly/Monthly/Yearly to <code>0</code> if you only want Keep last N.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button type="button" onClick={runDryRunPreview} disabled={previewing} className="flex items-center gap-1.5 px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">
-                  {previewing ? <Loader2 size={13} className="animate-spin" /> : <SearchCheck size={13} />} Preview (Dry Run)
-                </button>
-                <div className="flex gap-2">
-                  <button type="button" onClick={() => setShowPolicyForm(false)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-                  <button type="submit" className="px-4 py-1.5 font-medium bg-[hsl(var(--primary))] text-white rounded-lg">{policyForm.id ? "Save Changes" : "Create Policy"}</button>
-                </div>
-              </div>
-
-              {preview && (
-                <div className={cn("p-3 rounded-lg border text-[11px] space-y-1", preview.mediaMountWarning || preview.missingPaths.length > 0 ? "bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300" : "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300")}>
-                  {preview.mediaMountWarning ? (
-                    <p className="font-semibold">{preview.warningReason}</p>
-                  ) : (
-                    <p>Found <strong>{preview.fileCount.toLocaleString()}</strong> file(s) across <strong>{preview.dirCount.toLocaleString()}</strong> folder(s) · Total raw size: <strong>{formatBytes(Number(preview.totalRawBytes))}</strong>{preview.truncated ? " (truncated at 100k items)" : ""}.</p>
-                  )}
-                  {preview.missingPaths.length > 0 && <p>Missing path(s): <code>{preview.missingPaths.join(", ")}</code></p>}
-                </div>
-              )}
-            </form>
-          )}
           <div className="divide-y border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
             {policies.length === 0 ? (
               <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No backup policies yet.</p>
@@ -899,7 +1040,7 @@ export function BackupsDashboard() {
               policies.map((p) => (
                 <div key={p.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="min-w-0">
-                    <p className="font-semibold text-sm flex items-center gap-2">
+                    <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
                       {p.name}
                       {!p.enabled && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">Paused</span>}
                       {p.autoPruneAfterBackup && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">Auto-prune</span>}
@@ -910,12 +1051,12 @@ export function BackupsDashboard() {
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button onClick={() => runPolicyNow(p)} className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
+                    <button onClick={() => void runPolicyNow(p)} className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
                       <Play size={12} /> Back up now
                     </button>
-                    <button onClick={() => togglePolicyEnabled(p)} className="px-2 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={p.enabled ? "Disable schedule" : "Enable schedule"}>{p.enabled ? "Disable" : "Enable"}</button>
+                    <button onClick={() => void togglePolicyEnabled(p)} className="px-2 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">{p.enabled ? "Disable" : "Enable"}</button>
                     <button onClick={() => editPolicy(p)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title="Edit policy"><Pencil size={12} /></button>
-                    <button onClick={() => deletePolicy(p)} className="p-1.5 border rounded-lg text-rose-500 hover:bg-rose-500/10" title="Delete policy"><Trash2 size={12} /></button>
+                    <button onClick={() => void deletePolicy(p)} className="p-1.5 border rounded-lg text-rose-500 hover:bg-rose-500/10" title="Delete policy"><Trash2 size={12} /></button>
                   </div>
                 </div>
               ))
@@ -930,27 +1071,45 @@ export function BackupsDashboard() {
           {snapshots.length === 0 ? (
             <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No snapshots created yet.</p>
           ) : (
-            snapshots.map((s) => (
-              <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div className="space-y-0.5">
-                  <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
-                    {new Date(s.createdAt).toLocaleString()}
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">{s.status}</span>
-                    {s.isLocked && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center gap-1"><Lock size={10} /> Locked</span>}
-                  </p>
-                  <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
-                    {s.repository.name} · {s.fileCount} files · Raw {formatBytes(Number(s.rawBytes))} · Deduped {formatBytes(Number(s.dedupedBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))} (+{s.addedCount} / ~{s.modifiedCount} / ={s.unchangedCount} / -{s.deletedCount})
-                  </p>
+            snapshots.map((s) => {
+              const browsable = s.status === "COMPLETE" || s.status === "DEGRADED";
+              return (
+                <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                      <span>{s.policy?.name ? `${s.policy.name} — ` : ""}{new Date(s.createdAt).toLocaleString()}</span>
+                      <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(s.status))}>{s.status}</span>
+                      {s.isLocked && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center gap-1"><Lock size={10} /> Locked</span>}
+                    </p>
+                    <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
+                      Vault: {s.repository.name} · {s.fileCount} files · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-400">{s.modifiedCount} modified</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{s.unchangedCount} unchanged</span>
+                      {s.deletedCount > 0 && <span className="px-1.5 py-0.5 rounded bg-rose-500/12 text-rose-700 dark:text-rose-400">{s.deletedCount} deleted</span>}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
+                      {s.isLocked ? <Unlock size={13} /> : <Lock size={13} />}
+                    </button>
+                    {browsable && (
+                      <>
+                        <button onClick={() => browseSnapshot(s)} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
+                        <button onClick={() => setRestoreTarget({ snap: s, relativePath: "", destDir: "", replaceExisting: true })} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1">
+                          <RotateCcw size={12} /> Restore
+                        </button>
+                      </>
+                    )}
+                    <button onClick={() => void deleteSnapshot(s)} className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10" title="Delete snapshot">
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button onClick={() => toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot (protect from auto-prune)"}>
-                    {s.isLocked ? <Unlock size={13} /> : <Lock size={13} />}
-                  </button>
-                  <button onClick={() => browseSnapshot(s, "")} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
-                  <button onClick={() => restoreEntry(s, "")} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1"><RotateCcw size={12} /> Restore</button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
@@ -961,119 +1120,302 @@ export function BackupsDashboard() {
           {runs.length === 0 ? (
             <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No backup runs recorded yet.</p>
           ) : (
-            runs.map((r) => (
-              <div key={r.id} className="px-4 py-3 space-y-1.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold flex items-center gap-2">
-                    {r.status === "COMPLETED" && <CheckCircle2 size={14} className="text-emerald-500" />}
-                    {r.kind} · {r.repository.name}
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">{r.status}</span>
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {r.status === "RUNNING" && <button onClick={() => controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
-                    {r.status === "PAUSED" && <button onClick={() => controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
-                    {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
-                  </div>
-                </div>
-                {(r.status === "RUNNING" || r.status === "PAUSED") && (
-                  <div className="space-y-1">
-                    <div className="h-1.5 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                      <div className="h-full bg-[hsl(var(--primary))]" style={{ width: `${r.progress}%` }} />
+            runs.map((r) => {
+              const commonParent = typeof r.stats?.commonParent === "string" ? r.stats.commonParent : "";
+              const focusNames = Array.isArray(r.stats?.focusNames) ? (r.stats.focusNames as string[]).filter(Boolean) : [];
+              const restoredHref = (() => {
+                if (r.kind !== "RESTORE" || r.status !== "COMPLETED") return null;
+                const base = commonParent ? `/files/${commonParent.split("/").map(encodeURIComponent).join("/")}` : "/files";
+                return focusNames.length > 0 ? `${base}?focus=${encodeURIComponent(focusNames.slice(0, 10).join(","))}` : base;
+              })();
+              return (
+                <div key={r.id} className="px-4 py-3 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold flex flex-wrap items-center gap-2">
+                      {r.status === "COMPLETED" && <CheckCircle2 size={14} className="text-emerald-500" />}
+                      {r.kind}{r.policy?.name ? ` · ${r.policy.name}` : ""} · {r.repository.name}
+                      <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(r.status))}>{r.status}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {restoredHref && (
+                        <Link href={restoredHref} className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 hover:bg-emerald-500/20">
+                          <ExternalLink size={11} /> Open Restored Folder
+                        </Link>
+                      )}
+                      {r.status === "RUNNING" && <button onClick={() => void controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
+                      {r.status === "PAUSED" && <button onClick={() => void controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
+                      {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => void controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
                     </div>
-                    {typeof r.stats?.currentFile === "string" && (
-                      <p className="text-[11px] text-[hsl(var(--muted-foreground))] truncate">{r.progress}% · {r.stats.currentFile}</p>
-                    )}
                   </div>
-                )}
-                {r.status === "COMPLETED" && r.stats && (
-                  <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                    {r.kind === "BACKUP" && `Files: ${r.stats.fileCount ?? 0} · Uploaded: ${formatBytes(Number(r.stats.uploadedBytes ?? 0))}${r.stats.prunedCount ? ` · Auto-pruned: ${r.stats.prunedCount}` : ""}`}
-                    {(r.kind === "VERIFY" || r.kind === "SCRUB") && `Checked: ${r.stats.checked ?? 0} · Healthy: ${r.stats.healthy ?? 0} · Bad: ${r.stats.bad ?? 0}`}
-                    {r.kind === "GC" && `Chunks deleted: ${r.stats.chunksDeleted ?? 0} · Packs deleted: ${r.stats.packsDeleted ?? 0} · Reclaimed: ${formatBytes(Number(r.stats.reclaimedBytes ?? 0))}`}
-                    {r.kind === "RESTORE" && `Restored: ${r.stats.restored ?? 0} file(s)`}
-                    {r.kind === "REPAIR" && `Repaired: ${r.stats.repaired ?? 0} pack(s)`}
-                    {r.kind === "DRAIN" && `Migrated: ${r.stats.moved ?? 0} pack(s)`}
-                  </p>
-                )}
-                {r.error && <p className="text-rose-500">{r.error}</p>}
-              </div>
-            ))
+                  {(r.status === "RUNNING" || r.status === "PAUSED") && (
+                    <div className="space-y-1">
+                      <div className="h-1.5 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                        <div className="h-full bg-[hsl(var(--primary))]" style={{ width: `${r.progress}%` }} />
+                      </div>
+                      {typeof r.stats?.currentFile === "string" && (
+                        <p className="text-[11px] text-[hsl(var(--muted-foreground))] truncate">{r.progress}% · {r.stats.currentFile}</p>
+                      )}
+                    </div>
+                  )}
+                  {r.status === "COMPLETED" && r.stats && (
+                    <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                      {r.kind === "BACKUP" && `Files: ${r.stats.fileCount ?? 0} · Uploaded: ${formatBytes(Number(r.stats.uploadedBytes ?? 0))}${r.stats.prunedCount ? ` · Auto-pruned: ${r.stats.prunedCount}` : ""}`}
+                      {(r.kind === "VERIFY" || r.kind === "SCRUB") && `Checked: ${r.stats.checked ?? 0} · Healthy: ${r.stats.healthy ?? 0} · Bad: ${r.stats.bad ?? 0}${r.stats.inconclusive ? ` · Inconclusive: ${r.stats.inconclusive}` : ""}`}
+                      {r.kind === "GC" && `Chunks deleted: ${r.stats.chunksDeleted ?? 0} · Packs deleted: ${r.stats.packsDeleted ?? 0} · Reclaimed: ${formatBytes(Number(r.stats.reclaimedBytes ?? 0))}`}
+                      {r.kind === "RESTORE" && `Restored: ${r.stats.restored ?? 0} file(s)${commonParent ? ` → /${commonParent}` : " → /"}`}
+                      {r.kind === "REPAIR" && `Repaired: ${r.stats.repaired ?? 0} pack(s)`}
+                      {r.kind === "DRAIN" && `Migrated: ${r.stats.moved ?? 0} pack(s)`}
+                      {r.kind === "CONVERT" && `Converted to ${String(r.stats.targetMode ?? "new mode")}${r.stats.deletedShards ? ` (${r.stats.deletedShards} redundant shards cleaned)` : ""}`}
+                    </p>
+                  )}
+                  {r.error && <p className="text-rose-500">{r.error}</p>}
+                </div>
+              );
+            })
           )}
         </div>
       )}
 
-      {/* New Repo Modal */}
-      {showRepoForm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto" onClick={(e) => e.target === e.currentTarget && setShowRepoForm(false)}>
-          <form onSubmit={createRepo} className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-lg shadow-2xl space-y-4 my-auto text-xs">
-            <h3 className="text-sm font-semibold">Create Backup Vault</h3>
+      {/* Create Vault Dialog */}
+      <Dialog open={showRepoForm} onClose={() => { if (!creatingRepo) setShowRepoForm(false); }} title="Create Backup Vault" wide>
+        <form onSubmit={createRepo} className="space-y-4 text-xs">
+          <div>
+            <label className="font-medium mb-1 block">Vault name</label>
+            <input value={repoForm.name} onChange={(e) => setRepoForm((f) => ({ ...f, name: e.target.value }))} required className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg text-sm" />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="font-medium mb-1 block">Vault name</label>
-              <input value={repoForm.name} onChange={(e) => setRepoForm((f) => ({ ...f, name: e.target.value }))} required className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg text-sm" />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="font-medium mb-1 block">Redundancy</label>
-                <select value={repoForm.redundancyMode} onChange={(e) => setRepoForm((f) => ({ ...f, redundancyMode: e.target.value as Repo["redundancyMode"] }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
-                  <option value="XOR_PARITY">XOR Parity (k+1 — recommended)</option>
-                  <option value="REED_SOLOMON">Reed-Solomon (k+m — max safety)</option>
-                  <option value="MIRROR_2X">Mirror 2× (2 distinct accounts)</option>
-                  <option value="NONE">None (1× — max capacity)</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-medium mb-1 block">Compression (100% lossless)</label>
-                <select value={repoForm.compressionCodec} onChange={(e) => setRepoForm((f) => ({ ...f, compressionCodec: e.target.value }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
-                  <option value="zstd">Zstandard (smart bypass for media)</option>
-                  <option value="none">None</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-medium mb-1 block">Keep free for Gmail (GB / account)</label>
-                <input type="number" min={0} step={0.5} value={repoForm.keepFreeGb} onChange={(e) => setRepoForm((f) => ({ ...f, keepFreeGb: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-              </div>
-              <div>
-                <label className="font-medium mb-1 block">Max backup % per account</label>
-                <input type="number" min={10} max={100} value={repoForm.maxBackupPercent} onChange={(e) => setRepoForm((f) => ({ ...f, maxBackupPercent: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-              </div>
+              <label className="font-medium mb-1 block">Redundancy</label>
+              <select value={repoForm.redundancyMode} onChange={(e) => setRepoForm((f) => ({ ...f, redundancyMode: e.target.value as Repo["redundancyMode"] }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="NONE">None (1× — works with 1+ Drive, max capacity)</option>
+                <option value="MIRROR_2X">Mirror 2× (needs 2+ Drives)</option>
+                <option value="XOR_PARITY">XOR Parity k+1 (needs k+1 Drives)</option>
+                <option value="REED_SOLOMON">Reed-Solomon k+m (needs k+m Drives)</option>
+              </select>
             </div>
             <div>
-              <label className="font-medium mb-1 block">Select Google Drive accounts for pool ({repoForm.driveAccountIds.length} selected)</label>
-              <div className="max-h-36 overflow-y-auto border rounded-lg divide-y">
+              <label className="font-medium mb-1 block">Compression (100% lossless)</label>
+              <select value={repoForm.compressionCodec} onChange={(e) => setRepoForm((f) => ({ ...f, compressionCodec: e.target.value }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="zstd">Zstandard (skips already-compressed media)</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            {(repoForm.redundancyMode === "XOR_PARITY" || repoForm.redundancyMode === "REED_SOLOMON") && (
+              <div>
+                <label className="font-medium mb-1 block">Data shards (k): {repoForm.dataShards}</label>
+                <input type="range" min={2} max={10} value={repoForm.dataShards} onChange={(e) => setRepoForm((f) => ({ ...f, dataShards: Number(e.target.value) }))} className="w-full" />
+              </div>
+            )}
+            {repoForm.redundancyMode === "REED_SOLOMON" && (
+              <div>
+                <label className="font-medium mb-1 block">Parity shards (m): {repoForm.parityShards}</label>
+                <input type="range" min={1} max={4} value={repoForm.parityShards} onChange={(e) => setRepoForm((f) => ({ ...f, parityShards: Number(e.target.value) }))} className="w-full" />
+              </div>
+            )}
+            <div>
+              <label className="font-medium mb-1 block">Keep free for Gmail (GB / account)</label>
+              <input type="number" min={0} step={0.5} value={repoForm.keepFreeGb} onChange={(e) => setRepoForm((f) => ({ ...f, keepFreeGb: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Max backup % per account</label>
+              <input type="number" min={10} max={100} value={repoForm.maxBackupPercent} onChange={(e) => setRepoForm((f) => ({ ...f, maxBackupPercent: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Placement strategy</label>
+              <select value={repoForm.placementStrategy} onChange={(e) => setRepoForm((f) => ({ ...f, placementStrategy: e.target.value as "WEIGHTED_HEADROOM" | "BALANCED" | "SEQUENTIAL" }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="WEIGHTED_HEADROOM">Weighted by free headroom</option>
+                <option value="BALANCED">Balanced evenly</option>
+                <option value="SEQUENTIAL">Fill one Drive at a time</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Encryption key mode</label>
+              <select value={repoForm.encryptionKeyMode} onChange={(e) => setRepoForm((f) => ({ ...f, encryptionKeyMode: e.target.value as "SERVER_MANAGED_WRAPPED" | "PASSPHRASE_ONLY" }))} className="w-full px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="SERVER_MANAGED_WRAPPED">Recovery Key + Server-wrapped (recommended)</option>
+                <option value="PASSPHRASE_ONLY">Passphrase only (zero-knowledge)</option>
+              </select>
+            </div>
+          </div>
+          {repoForm.encryptionKeyMode === "PASSPHRASE_ONLY" && (
+            <div>
+              <label className="font-medium mb-1 block">Vault passphrase (required for backup/restore/verify)</label>
+              <input type="password" value={repoForm.passphrase} onChange={(e) => setRepoForm((f) => ({ ...f, passphrase: e.target.value }))} required minLength={8} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" placeholder="Minimum 8 characters" />
+            </div>
+          )}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="font-medium">Pool Google Drives ({repoForm.driveAccountIds.length} selected)</label>
+              <span className={cn("text-[11px] font-medium", createCountOk ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
+                Need at least {minNeededForCreate} Drive{minNeededForCreate === 1 ? "" : "s"}
+              </span>
+            </div>
+            {driveAccounts.length === 0 ? (
+              <div className="p-3 border rounded-lg text-[hsl(var(--muted-foreground))] flex items-center gap-2">
+                <Cloud size={14} /> No Google Drives connected yet — <Link href="/drive" className="text-[hsl(var(--primary))] hover:underline">connect one first</Link>.
+              </div>
+            ) : (
+              <div className="max-h-40 overflow-y-auto border rounded-lg divide-y">
                 {driveAccounts.map((a) => (
-                  <label key={a.id} className="flex items-center gap-2 px-3 py-1.5 cursor-pointer hover:bg-[hsl(var(--accent))]">
+                  <label key={a.id} className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[hsl(var(--accent))]">
                     <input
                       type="checkbox"
                       checked={repoForm.driveAccountIds.includes(a.id)}
                       onChange={(e) => setRepoForm((f) => ({ ...f, driveAccountIds: e.target.checked ? [...f.driveAccountIds, a.id] : f.driveAccountIds.filter((x) => x !== a.id) }))}
                     />
-                    <span className="truncate">{a.label} ({a.email})</span>
+                    <DriveAvatar accountId={a.id} label={a.label} color={a.color} avatarUrl={a.avatarUrl} size="sm" />
+                    <span className="truncate">{a.label} <span className="text-[hsl(var(--muted-foreground))]">({a.email})</span></span>
                   </label>
                 ))}
               </div>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setShowRepoForm(false)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button type="submit" className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium">Create Vault</button>
-            </div>
-          </form>
-        </div>
-      )}
+            )}
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <button type="button" onClick={() => setShowRepoForm(false)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+            <button type="submit" disabled={creatingRepo || !createCountOk} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium disabled:opacity-50 flex items-center gap-1.5">
+              {creatingRepo && <Loader2 size={12} className="animate-spin" />} Create Vault
+            </button>
+          </div>
+        </form>
+      </Dialog>
 
-      {/* Manage Pool Modal */}
-      {poolModalRepo && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={(e) => e.target === e.currentTarget && setPoolModalRepo(null)}>
-          <div className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-md shadow-2xl space-y-4 text-xs">
-            <h3 className="text-sm font-semibold">Add Google Drives to &ldquo;{poolModalRepo.name}&rdquo;</h3>
-            <div className="max-h-40 overflow-y-auto border rounded-lg divide-y">
+      {/* Policy Editor Dialog */}
+      <Dialog open={showPolicyForm} onClose={() => setShowPolicyForm(false)} title={policyForm.id ? "Edit Backup Policy" : "New Backup Policy"} wide>
+        <form onSubmit={savePolicy} className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="font-medium mb-1 block">Policy name</label>
+              <input value={policyForm.name} onChange={(e) => setPolicyForm((f) => ({ ...f, name: e.target.value }))} required className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Vault (Repository)</label>
+              <select value={policyForm.repositoryId} onChange={(e) => setPolicyForm((f) => ({ ...f, repositoryId: e.target.value }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" disabled={Boolean(policyForm.id)}>
+                {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Scope</label>
+              <select value={policyForm.scopeMode} onChange={(e) => { setPolicyForm((f) => ({ ...f, scopeMode: e.target.value as "FULL_LIBRARY" | "SELECTED_FOLDERS" })); setPreview(null); }} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="FULL_LIBRARY">Entire local library</option>
+                <option value="SELECTED_FOLDERS">Specific folder(s)</option>
+              </select>
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Schedule</label>
+              <select value={policyForm.scheduleMode} onChange={(e) => setPolicyForm((f) => ({ ...f, scheduleMode: e.target.value as "MANUAL" | "INTERVAL" | "CRON" }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="MANUAL">Manual only</option>
+                <option value="INTERVAL">Every N hours</option>
+                <option value="CRON">Cron schedule</option>
+              </select>
+            </div>
+            {policyForm.scheduleMode === "INTERVAL" && (
+              <div>
+                <label className="font-medium mb-1 block">Interval (hours)</label>
+                <input type="number" min={1} max={8760} value={policyForm.intervalHours} onChange={(e) => setPolicyForm((f) => ({ ...f, intervalHours: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+              </div>
+            )}
+            {policyForm.scheduleMode === "CRON" && (
+              <div>
+                <label className="font-medium mb-1 block">Cron expression (UTC)</label>
+                <input value={policyForm.cronExpr} onChange={(e) => setPolicyForm((f) => ({ ...f, cronExpr: e.target.value }))} placeholder="0 3 * * 0" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono" />
+              </div>
+            )}
+            <div>
+              <label className="font-medium mb-1 block">Bandwidth limit (MB/s, optional)</label>
+              <input type="number" min={1} value={policyForm.bandwidthLimitMbps} onChange={(e) => setPolicyForm((f) => ({ ...f, bandwidthLimitMbps: e.target.value }))} placeholder="Unlimited" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+          </div>
+
+          {policyForm.scopeMode === "SELECTED_FOLDERS" && (
+            <div className="space-y-2 border rounded-lg p-3 bg-[hsl(var(--accent)/0.35)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">Selected Folders</span>
+                <button type="button" onClick={() => void addPickedFolder()} className="flex items-center gap-1.5 px-2.5 py-1.5 bg-[hsl(var(--card))] border rounded-lg hover:bg-[hsl(var(--accent))]">
+                  <FolderOpen size={13} /> Browse &amp; add folder…
+                </button>
+              </div>
+              {policyForm.includePaths.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {policyForm.includePaths.map((fp) => (
+                    <span key={fp} className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[hsl(var(--primary)/0.14)] text-[hsl(var(--primary))] font-mono text-[11px]">
+                      {fp}
+                      <button type="button" onClick={() => setPolicyForm((f) => ({ ...f, includePaths: f.includePaths.filter((x) => x !== fp) }))}><X size={11} /></button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <textarea
+                value={policyForm.manualPathsText}
+                onChange={(e) => setPolicyForm((f) => ({ ...f, manualPathsText: e.target.value }))}
+                placeholder="Optional: paste relative folder paths (one per line, e.g. Photos/2025)"
+                className="w-full px-3 py-2 bg-[hsl(var(--card))] border rounded-lg font-mono text-[11px]"
+                rows={2}
+              />
+            </div>
+          )}
+
+          <div className="border rounded-lg p-3 space-y-2.5 bg-[hsl(var(--accent)/0.25)]">
+            <label className="flex items-start gap-2 cursor-pointer">
+              <input type="checkbox" checked={policyForm.autoPruneAfterBackup} onChange={(e) => setPolicyForm((f) => ({ ...f, autoPruneAfterBackup: e.target.checked }))} className="mt-0.5" />
+              <span>
+                <span className="font-semibold block">Automatically prune expired snapshots &amp; reclaim Drive space</span>
+                <span className="text-[11px] text-[hsl(var(--muted-foreground))]">
+                  Runs <strong>only</strong> after a successful, non-empty backup. Locked snapshots are always protected.
+                </span>
+              </span>
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {([
+                ["retainLast", "Keep last N"],
+                ["retainDaily", "Daily"],
+                ["retainWeekly", "Weekly"],
+                ["retainMonthly", "Monthly"],
+                ["retainYearly", "Yearly"],
+              ] as const).map(([key, label]) => (
+                <div key={key}>
+                  <label className="text-[11px] text-[hsl(var(--muted-foreground))] block mb-0.5">{label}</label>
+                  <input type="number" min={0} max={365} value={policyForm[key]} onChange={(e) => setPolicyForm((f) => ({ ...f, [key]: Number(e.target.value) }))} className="w-full px-2 py-1 bg-[hsl(var(--card))] border rounded" />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button type="button" onClick={() => void runDryRunPreview()} disabled={previewing} className="flex items-center gap-1.5 px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">
+              {previewing ? <Loader2 size={13} className="animate-spin" /> : <SearchCheck size={13} />} Preview (Dry Run)
+            </button>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setShowPolicyForm(false)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button type="submit" className="px-4 py-1.5 font-medium bg-[hsl(var(--primary))] text-white rounded-lg">{policyForm.id ? "Save Changes" : "Create Policy"}</button>
+            </div>
+          </div>
+
+          {preview && (
+            <div className={cn("p-3 rounded-lg border text-[11px] space-y-1", preview.mediaMountWarning || preview.missingPaths.length > 0 ? "bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300" : "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300")}>
+              {preview.mediaMountWarning ? (
+                <p className="font-semibold">{preview.warningReason}</p>
+              ) : (
+                <p>Found <strong>{preview.fileCount.toLocaleString()}</strong> file(s) across <strong>{preview.dirCount.toLocaleString()}</strong> folder(s) · Total raw size: <strong>{formatBytes(Number(preview.totalRawBytes))}</strong>{preview.truncated ? " (truncated at 100k items)" : ""}.</p>
+              )}
+              {preview.missingPaths.length > 0 && <p>Missing path(s): <code>{preview.missingPaths.join(", ")}</code></p>}
+            </div>
+          )}
+        </form>
+      </Dialog>
+
+      {/* Manage Pool Dialog */}
+      <Dialog open={Boolean(poolModalRepo)} onClose={() => setPoolModalRepo(null)} title={poolModalRepo ? `Add Google Drives to "${poolModalRepo.name}"` : "Manage Pool"}>
+        {poolModalRepo && (
+          <div className="space-y-4 text-xs">
+            <div className="max-h-44 overflow-y-auto border rounded-lg divide-y">
               {driveAccounts.filter((a) => !poolModalRepo.poolMembers.some((m) => m.driveAccountId === a.id)).length === 0 ? (
                 <p className="p-3 text-[hsl(var(--muted-foreground))]">All connected Google Drives are already in this pool.</p>
               ) : (
                 driveAccounts
                   .filter((a) => !poolModalRepo.poolMembers.some((m) => m.driveAccountId === a.id))
                   .map((a) => (
-                    <label key={a.id} className="flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-[hsl(var(--accent))]">
+                    <label key={a.id} className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[hsl(var(--accent))]">
                       <input type="checkbox" checked={addPoolIds.includes(a.id)} onChange={(e) => setAddPoolIds((ids) => (e.target.checked ? [...ids, a.id] : ids.filter((x) => x !== a.id)))} />
+                      <DriveAvatar accountId={a.id} label={a.label} color={a.color} avatarUrl={a.avatarUrl} size="sm" />
                       <span className="truncate">{a.label} ({a.email})</span>
                     </label>
                   ))
@@ -1091,54 +1433,204 @@ export function BackupsDashboard() {
             </div>
             <div className="flex justify-end gap-2">
               <button onClick={() => setPoolModalRepo(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button onClick={addPoolMembers} disabled={addPoolIds.length === 0} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50">Add Selected</button>
+              <button onClick={() => void addPoolMembers()} disabled={addPoolIds.length === 0} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50">Add Selected</button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Dialog>
+
+      {/* Convert Redundancy Dialog */}
+      <Dialog open={Boolean(convertModal)} onClose={() => { if (!convertModal?.busy) setConvertModal(null); }} title={convertModal ? `Convert Redundancy — ${convertModal.repo.name}` : "Convert Redundancy"}>
+        {convertModal && (
+          <div className="space-y-4 text-xs">
+            <p className="text-[hsl(var(--muted-foreground))]">
+              Safely downgrade redundant parity/mirror shards to <strong>None (1×)</strong> (allowing you to drain or remove spare Drives), or update stripe settings for future backups.
+            </p>
+            <div>
+              <label className="font-medium block mb-1">Target redundancy mode</label>
+              <select value={convertModal.targetMode} onChange={(e) => setConvertModal((m) => (m ? { ...m, targetMode: e.target.value as Repo["redundancyMode"] } : null))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="NONE">None (1× — cleans up mirror &amp; parity shards)</option>
+                <option value="MIRROR_2X">Mirror 2× (future writes)</option>
+                <option value="XOR_PARITY">XOR Parity k+1 (future writes)</option>
+                <option value="REED_SOLOMON">Reed-Solomon k+m (future writes)</option>
+              </select>
+            </div>
+            {(convertModal.targetMode === "XOR_PARITY" || convertModal.targetMode === "REED_SOLOMON") && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="font-medium block mb-1">Data shards (k)</label>
+                  <input type="number" min={2} max={10} value={convertModal.dataShards} onChange={(e) => setConvertModal((m) => (m ? { ...m, dataShards: Number(e.target.value) } : null))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+                </div>
+                {convertModal.targetMode === "REED_SOLOMON" && (
+                  <div>
+                    <label className="font-medium block mb-1">Parity shards (m)</label>
+                    <input type="number" min={1} max={4} value={convertModal.parityShards} onChange={(e) => setConvertModal((m) => (m ? { ...m, parityShards: Number(e.target.value) } : null))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setConvertModal(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={() => void submitConvertRedundancy()} disabled={convertModal.busy} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium flex items-center gap-1.5">
+                {convertModal.busy && <Loader2 size={12} className="animate-spin" />} Queue Conversion
+              </button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Delete Vault Dialog */}
+      <Dialog open={Boolean(deleteRepoModal)} onClose={() => { if (!deleteRepoModal?.busy) setDeleteRepoModal(null); }} title={deleteRepoModal ? `Delete vault "${deleteRepoModal.repo.name}"?` : "Delete Vault"} role="alertdialog">
+        {deleteRepoModal && (
+          <div className="space-y-4 text-xs">
+            <p className="text-[hsl(var(--muted-foreground))]">This permanently deletes the vault&apos;s policies, snapshot index, and metadata from Loom.</p>
+            <label className="flex items-start gap-2 cursor-pointer p-3 rounded-lg bg-rose-500/8 border border-rose-500/20">
+              <input
+                type="checkbox"
+                checked={deleteRepoModal.deleteDriveFiles}
+                onChange={(e) => setDeleteRepoModal((m) => (m ? { ...m, deleteDriveFiles: e.target.checked } : null))}
+                className="mt-0.5"
+              />
+              <span>
+                <span className="font-semibold text-rose-600 dark:text-rose-400">Also permanently delete encrypted backup folders from Google Drive</span>
+                <span className="block text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">Frees Drive space immediately. Leave unchecked if you want to keep packs for offline recovery.</span>
+              </span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setDeleteRepoModal(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={() => void confirmDeleteRepo()} disabled={deleteRepoModal.busy} className="px-4 py-1.5 bg-rose-600 text-white rounded-lg font-medium flex items-center gap-1.5">
+                {deleteRepoModal.busy && <Loader2 size={12} className="animate-spin" />} Delete Vault
+              </button>
+            </div>
+          </div>
+        )}
+      </Dialog>
 
       {/* One-time Recovery Key Modal */}
-      {recoveryKeyModal && (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4">
-          <div className="bg-[hsl(var(--card))] border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
-            <h3 className="text-base font-semibold flex items-center gap-2"><KeyRound size={18} className="text-amber-500" /> Save Your Recovery Key</h3>
-            <p className="text-xs text-[hsl(var(--muted-foreground))]">Store this key somewhere safe outside your server. If your server SSD and database are ever lost, this key lets you restore all backups directly from Google Drive using <code>scripts/loom-backup-restore.mjs</code>.</p>
-            <code className="block p-3 rounded-lg bg-[hsl(var(--accent))] border font-mono text-xs break-all select-all">{recoveryKeyModal}</code>
-            <button onClick={() => setRecoveryKeyModal(null)} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg">I have saved this key</button>
+      <Dialog open={Boolean(recoveryKeyModal)} onClose={() => setRecoveryKeyModal(null)} title="Save Your Recovery Key" role="alertdialog" noBackdropClose>
+        <div className="space-y-4 text-xs">
+          <p className="flex items-center gap-2 font-medium text-amber-600 dark:text-amber-400"><KeyRound size={16} /> Store this key safely outside your server.</p>
+          <p className="text-[hsl(var(--muted-foreground))]">This key unlocks this vault even if your server SSD and database are lost (using <code>scripts/loom-backup-restore.mjs</code>). Each vault has its own independent key.</p>
+          <code className="block p-3 rounded-lg bg-[hsl(var(--accent))] border font-mono text-xs break-all select-all">{recoveryKeyModal}</code>
+          <div className="flex gap-2">
+            <button onClick={() => void copyRecoveryKey()} className="flex-1 py-2 text-xs font-medium border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center justify-center gap-1.5">
+              {copiedKey ? <Check size={13} /> : <Copy size={13} />} {copiedKey ? "Copied" : "Copy Key"}
+            </button>
+            <button onClick={() => setRecoveryKeyModal(null)} className="flex-1 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg">I have saved this key</button>
           </div>
         </div>
-      )}
+      </Dialog>
 
       {/* Snapshot Browser Modal */}
-      {openSnap && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={(e) => e.target === e.currentTarget && setOpenSnap(null)}>
-          <div className="bg-[hsl(var(--card))] border rounded-2xl w-full max-w-2xl max-h-[80vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b flex items-center justify-between text-sm">
-              <span className="font-semibold flex items-center gap-2"><HardDrive size={15} /> Snapshot {new Date(openSnap.createdAt).toLocaleString()}</span>
-              <button onClick={() => setOpenSnap(null)} className="text-xs px-2 py-1 rounded hover:bg-[hsl(var(--accent))]">Close</button>
+      <Dialog open={Boolean(openSnap)} onClose={() => setOpenSnap(null)} title={openSnap ? `Snapshot ${openSnap.policy?.name ? `· ${openSnap.policy.name} · ` : ""}${new Date(openSnap.createdAt).toLocaleString()}` : "Snapshot"} wide>
+        {openSnap && (
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap gap-2">
+              <div className="relative flex-1 min-w-[160px]">
+                <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+                <input
+                  value={snapSearch}
+                  onChange={(e) => setSnapSearch(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, 0); }}
+                  placeholder="Search snapshot files…"
+                  className="w-full pl-8 pr-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+                />
+              </div>
+              <select
+                value={snapChangeFilter}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSnapChangeFilter(v);
+                  void loadSnapshotEntries(openSnap, snapParent, snapSearch, v, 0);
+                }}
+                className="px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+              >
+                <option value="">All changes</option>
+                <option value="ADDED">Added</option>
+                <option value="MODIFIED">Modified</option>
+                <option value="UNCHANGED">Unchanged</option>
+              </select>
+              <button onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, 0)} className="px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Apply</button>
             </div>
-            {snapParent && (
-              <button onClick={() => browseSnapshot(openSnap, snapParent.includes("/") ? snapParent.slice(0, snapParent.lastIndexOf("/")) : "")} className="text-left px-4 py-2 text-xs border-b text-[hsl(var(--primary))] hover:bg-[hsl(var(--accent))]">
-                ← Up one level
+            {snapParent && !snapSearch && (
+              <button onClick={() => void loadSnapshotEntries(openSnap, snapParent.includes("/") ? snapParent.slice(0, snapParent.lastIndexOf("/")) : "", "", snapChangeFilter, 0)} className="text-[hsl(var(--primary))] hover:underline">
+                ← Up from /{snapParent}
               </button>
             )}
-            <div className="flex-1 overflow-y-auto divide-y text-xs">
-              {snapEntries.map((e) => (
-                <div key={e.id} className="px-4 py-2 flex items-center justify-between gap-2">
-                  <button
-                    onClick={() => e.type === "DIRECTORY" && browseSnapshot(openSnap, e.relativePath)}
-                    className="truncate text-left flex-1 hover:underline"
-                  >
-                    {e.type === "DIRECTORY" ? "📁 " : ""}{e.name}
-                  </button>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] shrink-0">{e.changeKind}</span>
-                  <button onClick={() => restoreEntry(openSnap, e.relativePath)} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore</button>
+            <div className="border rounded-xl max-h-[50vh] overflow-y-auto divide-y">
+              {snapLoading ? (
+                <div className="py-10 flex justify-center"><Loader2 size={18} className="animate-spin" /></div>
+              ) : snapEntries.length === 0 ? (
+                <p className="py-8 text-center text-[hsl(var(--muted-foreground))]">No matching entries.</p>
+              ) : (
+                snapEntries.map((e) => (
+                  <div key={e.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <button onClick={() => e.type === "DIRECTORY" && void loadSnapshotEntries(openSnap, e.relativePath, "", snapChangeFilter, 0)} className="truncate text-left flex-1 hover:underline flex items-center gap-1.5">
+                      {e.type === "DIRECTORY" ? <FolderOpen size={13} className="text-sky-500 shrink-0" /> : <HardDrive size={12} className="text-[hsl(var(--muted-foreground))] shrink-0" />}
+                      <span className="truncate">{snapSearch ? e.relativePath : e.name}</span>
+                    </button>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] shrink-0">{e.changeKind}</span>
+                    <button onClick={() => setRestoreTarget({ snap: openSnap, relativePath: e.relativePath, destDir: "", replaceExisting: true })} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
+                  </div>
+                ))
+              )}
+            </div>
+            {snapTotal > 150 && (
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-[hsl(var(--muted-foreground))]">Showing {snapOffset + 1}–{Math.min(snapTotal, snapOffset + snapEntries.length)} of {snapTotal}</span>
+                <div className="flex gap-1.5">
+                  <button disabled={snapOffset === 0} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, Math.max(0, snapOffset - 150))} className="px-2.5 py-1 border rounded disabled:opacity-40">Prev</button>
+                  <button disabled={snapOffset + 150 >= snapTotal} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, snapOffset + 150)} className="px-2.5 py-1 border rounded disabled:opacity-40">Next</button>
                 </div>
-              ))}
+              </div>
+            )}
+          </div>
+        )}
+      </Dialog>
+
+      {/* Restore Options Dialog */}
+      <Dialog open={Boolean(restoreTarget)} onClose={() => setRestoreTarget(null)} title={restoreTarget?.relativePath ? `Restore "${restoreTarget.relativePath}"` : "Restore entire snapshot"}>
+        {restoreTarget && (
+          <div className="space-y-4 text-xs">
+            <p className="text-[hsl(var(--muted-foreground))]">
+              Restored files are SHA-256 verified before replacing anything (replaced files go to <Link href="/trash" className="text-[hsl(var(--primary))] hover:underline">Loom Trash</Link>) and indexed automatically so they appear in Files right away.
+            </p>
+            <div className="space-y-1.5">
+              <label className="font-medium block">Destination folder on Local SSD (leave empty for original path)</label>
+              <div className="flex gap-2">
+                <input
+                  value={restoreTarget.destDir}
+                  onChange={(e) => setRestoreTarget((t) => (t ? { ...t, destDir: e.target.value } : null))}
+                  placeholder="Original location"
+                  className="flex-1 px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const p = await pickFolder({ title: "Choose restore destination", confirmLabel: "Use" });
+                    if (p !== null) setRestoreTarget((t) => (t ? { ...t, destDir: p } : null));
+                  }}
+                  className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))] shrink-0"
+                >
+                  Browse…
+                </button>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={restoreTarget.replaceExisting}
+                onChange={(e) => setRestoreTarget((t) => (t ? { ...t, replaceExisting: e.target.checked } : null))}
+              />
+              Replace existing files (safely moves previous versions to Trash)
+            </label>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setRestoreTarget(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={() => void submitRestore()} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium">Start Restore</button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Dialog>
     </div>
   );
 }

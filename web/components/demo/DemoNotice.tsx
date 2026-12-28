@@ -2,22 +2,34 @@
 
 /**
  * The DEMO badge + explanatory popup — only ever rendered in the demo
- * build (see MainShell/LoginForm swaps in loom-demo/build.sh). Modeled
- * directly on the equivalent component in the Sentinel project's own
- * public demo, adapted to Loom's visual language.
+ * build (see MainShell/LoginForm swaps in loom-demo/build.sh).
  */
 import { useEffect, useState } from "react";
 import { AlertTriangle, Info, X } from "lucide-react";
 import { resetDemo } from "@/lib/demo/state";
 
 export function DemoModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-[150] flex items-center justify-center bg-black/50 p-4"
+      onMouseDown={(e) => {
+        if (e.button === 0 && e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="alertdialog"
         aria-modal="true"
-        onClick={(e) => e.stopPropagation()}
+        aria-label="About this demo"
         className="bg-[hsl(var(--background))] border border-[hsl(var(--border))] rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-200"
       >
         <div className="flex items-center justify-between px-5 py-3 border-b bg-[hsl(var(--muted))]">
@@ -25,7 +37,7 @@ export function DemoModal({ open, onClose }: { open: boolean; onClose: () => voi
             <AlertTriangle size={17} className="text-amber-500" />
             <h2 className="text-sm font-semibold">Important — please read</h2>
           </div>
-          <button onClick={onClose} className="p-1 rounded-md text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] transition-colors">
+          <button onClick={onClose} aria-label="Close" className="p-1 rounded-md text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] transition-colors">
             <X size={16} />
           </button>
         </div>

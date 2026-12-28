@@ -3,7 +3,7 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, readJson } from "@/lib/http";
+import { route, requireUser, readJson, badRequest } from "@/lib/http";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
 import { copyDriveFile, getDriveFile } from "@/lib/gdrive/client";
 import { isValidDriveId, validateDriveName } from "@/lib/gdrive/names";
@@ -21,7 +21,14 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const src = await getDriveFile(id, fileId, "id,name,parents");
   const parentId = typeof body.parentId === "string" && isValidDriveId(body.parentId) ? body.parentId : src.parents?.[0] ?? access.rootFolderId ?? "root";
   await assertInsideDriveRoot(access, parentId);
-  const name = body.name !== undefined ? validateDriveName(body.name) : `${src.name} (copy)`;
+  let name = `${src.name} (copy)`;
+  if (body.name !== undefined) {
+    try {
+      name = validateDriveName(body.name);
+    } catch (e) {
+      throw badRequest((e as Error).message);
+    }
+  }
 
   const copied = await copyDriveFile(id, fileId, { name, parentId });
   await prisma.auditLog.create({

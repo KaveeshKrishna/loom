@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff, Folder, FolderLock, Ban, HardDrive, Tag, Cloud } from "lucide-react";
 import { pickFolder } from "@/components/files/FolderPicker";
-import { dialogs } from "@/components/ui/Dialog";
+import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { toast } from "@/components/ui/Toaster";
 import { formatBytes } from "@/lib/utils";
 import { CATEGORY_BADGE_CLASSES, CATEGORY_COLORS, type CategoryColor } from "@/lib/user-categories-shared";
@@ -498,12 +498,12 @@ export function UsersPanel() {
   return (
     <div className="max-w-3xl space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Users</h2>
           <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">Manage accounts, scoped Home Roots, quotas, and privileges.</p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setShowCategories((v) => !v)}
@@ -740,19 +740,14 @@ export function UsersPanel() {
         )}
       </div>
 
-      {/* Edit modal */}
-      {editUser && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto"
-          onClick={(e) => { if (e.target === e.currentTarget && !editSubmitting) setEditUser(null); }}
-          onKeyDown={(e) => { if (e.key === "Escape" && !editSubmitting) setEditUser(null); }}
-        >
-          <form onSubmit={handleEdit} className="bg-[hsl(var(--card))] border rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 my-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">Edit user</h3>
-              <button type="button" onClick={() => setEditUser(null)} className="p-1 rounded-md hover:bg-[hsl(var(--accent))] transition-colors"><X size={16} /></button>
-            </div>
-
+      {/* Edit modal (shared Dialog — immune to drag-out backdrop close) */}
+      <Dialog
+        open={Boolean(editUser)}
+        onClose={() => { if (!editSubmitting) setEditUser(null); }}
+        title="Edit user"
+      >
+        {editUser && (
+          <form onSubmit={handleEdit} className="space-y-4">
             <div>
               <label className="text-xs font-medium mb-1 block text-[hsl(var(--muted-foreground))]">Email (read-only)</label>
               <p className="text-sm px-3 py-1.5 bg-[hsl(var(--accent)/0.5)] rounded-lg border border-dashed">{editUser.email}</p>
@@ -818,8 +813,8 @@ export function UsersPanel() {
               </button>
             </div>
           </form>
-        </div>
-      )}
+        )}
+      </Dialog>
     </div>
   );
 }

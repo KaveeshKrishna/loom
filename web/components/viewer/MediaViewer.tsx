@@ -165,7 +165,7 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
       if (e.key === "Escape") close();
       else if (e.key === "ArrowRight") go(1);
       else if (e.key === "ArrowLeft") go(-1);
-      else if (e.key === "i" && node) onShowDetails?.(node);
+      else if (e.key === "i" && !e.ctrlKey && !e.metaKey && !e.altKey && node) onShowDetails?.(node);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -334,7 +334,9 @@ function ImageStage({ node, adapter, onSwipe }: { node: LNode; adapter: MediaSou
           <div className="text-white/70 flex flex-col items-center gap-2 text-center px-6" data-zoom-ignore>
             <AlertTriangle size={30} className="text-amber-400" />
             <p>This image can&apos;t be shown in the browser.</p>
-            <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download it instead</a>
+            {(adapter.canDownload ? adapter.canDownload(node) : true) && (
+              <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download it instead</a>
+            )}
           </div>
         ) : (
           <img
@@ -408,7 +410,10 @@ function VideoStage({
     return () => ctrl.abort();
   }, [adapter, node]);
 
+  const cleanupVideoRef = useRef<(() => void) | null>(null);
   const bindVideo = useCallback((el: HTMLVideoElement | null) => {
+    cleanupVideoRef.current?.();
+    cleanupVideoRef.current = null;
     videoElRef.current = el;
     if (!el) return;
     const syncMeta = () => {
@@ -425,6 +430,14 @@ function VideoStage({
     el.addEventListener("play", onPlay);
     el.addEventListener("pause", onPause);
     el.addEventListener("volumechange", syncMeta);
+    cleanupVideoRef.current = () => {
+      el.removeEventListener("loadedmetadata", syncMeta);
+      el.removeEventListener("durationchange", syncMeta);
+      el.removeEventListener("timeupdate", syncTime);
+      el.removeEventListener("play", onPlay);
+      el.removeEventListener("pause", onPause);
+      el.removeEventListener("volumechange", syncMeta);
+    };
     syncMeta();
   }, []);
 
@@ -571,9 +584,13 @@ function HlsPlayer({
       setBuffering(false);
     };
     const onWaiting = () => setBuffering(true);
+    const onNativeError = () => {
+      if (!hlsInstance) onFatalRef.current("This video couldn't be converted for playback.");
+    };
     video.addEventListener("playing", onPlaying);
     video.addEventListener("waiting", onWaiting);
     video.addEventListener("loadeddata", onPlaying);
+    video.addEventListener("error", onNativeError);
 
     if (video.canPlayType("application/vnd.apple.mpegurl") && !("MediaSource" in window)) {
       video.src = manifestUrl;
@@ -609,6 +626,7 @@ function HlsPlayer({
       video.removeEventListener("playing", onPlaying);
       video.removeEventListener("waiting", onWaiting);
       video.removeEventListener("loadeddata", onPlaying);
+      video.removeEventListener("error", onNativeError);
       hlsInstance?.destroy();
     };
   }, [manifestUrl]);

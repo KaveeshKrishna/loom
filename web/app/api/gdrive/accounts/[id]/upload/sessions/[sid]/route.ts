@@ -8,7 +8,8 @@ import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, badRequest, forbidden, notFound } from "@/lib/http";
-import { requireDrivePerm } from "@/lib/gdrive/permissions";
+import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
+import { gdriveUploadChunkBytes } from "@/lib/gdrive/config";
 import { decryptSecret } from "@/lib/gdrive/crypto";
 import { abortResumableUpload, deleteDriveFilePermanent, putResumableChunk, queryResumableOffset } from "@/lib/gdrive/client";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
@@ -26,8 +27,13 @@ interface EncryptedSessionState {
 function decodeSessionSecret(raw: string, encrypted: boolean): { uri: string; enc?: EncryptedSessionState } {
   if (!encrypted) return { uri: raw };
   const parsed = JSON.parse(raw) as EncryptedSessionState;
+  if (!parsed || typeof parsed.uri !== "string" || typeof parsed.saltHex !== "string" || typeof parsed.prefixB64 !== "string") {
+    throw badRequest("Corrupted encrypted upload session state");
+  }
   return { uri: parsed.uri, enc: parsed };
 }
+
+const MAX_CHUNK_BODY_BYTES = 128 * 1024 * 1024; // hard cap against OOM on malformed PUT requests
 
 function encOffsetToPlainOffset(committedEnc: number, rawSize: number): number {
   if (committedEnc <= LMENC_ALIGNED_HEADER_BYTES) return 0;
@@ -47,8 +53,9 @@ async function loadOwnedSession(userId: string, isOwner: boolean, accountId: str
 export const GET = route<Ctx>(async (_req, { params }) => {
   const user = await requireUser();
   const { id, sid } = await params;
-  await requireDrivePerm(user, id, "upload");
+  const access = await requireDrivePerm(user, id, "upload");
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
+  await assertInsideDriveRoot(access, s.parentFolderId);
   const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
   if (!raw) throw badRequest("Upload session URI unreadable");
   const decoded = decodeSessionSecret(raw, s.encrypted);
@@ -60,6 +67,7 @@ export const GET = route<Ctx>(async (_req, { params }) => {
     status: s.status,
     received,
     size,
+    chunkSize: s.encrypted ? LMENC_ALIGNED_PLAIN_BLOCK : gdriveUploadChunkBytes(),
     encrypted: s.encrypted,
     resultFileId: s.resultFileId,
   });
@@ -70,7 +78,13 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   const { id, sid } = await params;
   const access = await requireDrivePerm(user, id, "upload");
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
+  await assertInsideDriveRoot(access, s.parentFolderId);
   if (s.status !== "ACTIVE") throw badRequest(`Upload session is ${s.status.toLowerCase()}`);
+
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_CHUNK_BODY_BYTES) {
+    throw badRequest(`Upload chunk exceeds ${Math.round(MAX_CHUNK_BODY_BYTES / 1024 ** 2)} MiB limit`);
+  }
 
   const rawSecret = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
   if (!rawSecret) throw badRequest("Upload session expired");
@@ -81,6 +95,9 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   if (!Number.isFinite(plainOffset) || plainOffset < 0) throw badRequest("Invalid offset");
 
   const plainBuf = Buffer.from(await req.arrayBuffer());
+  if (plainBuf.length > MAX_CHUNK_BODY_BYTES) {
+    throw badRequest(`Upload chunk exceeds ${Math.round(MAX_CHUNK_BODY_BYTES / 1024 ** 2)} MiB limit`);
+  }
   const totalEnc = Number(s.size);
 
   let uploadData: Buffer = plainBuf;
@@ -91,6 +108,18 @@ export const PUT = route<Ctx>(async (req, { params }) => {
     uploadMime = "application/octet-stream";
     if (plainOffset % LMENC_ALIGNED_PLAIN_BLOCK !== 0) {
       throw badRequest(`Encrypted upload chunks must align to ${LMENC_ALIGNED_PLAIN_BLOCK} bytes`);
+    }
+    if (decoded.enc.rawSize > 0 && plainBuf.length === 0) {
+      throw badRequest("Empty chunk is not valid for a non-empty encrypted upload");
+    }
+    if (plainBuf.length > LMENC_ALIGNED_PLAIN_BLOCK) {
+      throw badRequest(`Encrypted upload chunk exceeds ${LMENC_ALIGNED_PLAIN_BLOCK} bytes`);
+    }
+    if (plainOffset + plainBuf.length < decoded.enc.rawSize && plainBuf.length !== LMENC_ALIGNED_PLAIN_BLOCK) {
+      throw badRequest(`Non-final encrypted upload chunks must be exactly ${LMENC_ALIGNED_PLAIN_BLOCK} bytes`);
+    }
+    if (plainOffset + plainBuf.length > decoded.enc.rawSize) {
+      throw badRequest("Encrypted upload chunk extends beyond declared file size");
     }
     const key = deriveFileKey(Buffer.from(decoded.enc.saltHex, "hex"));
     const blockIdx = Math.floor(plainOffset / LMENC_ALIGNED_PLAIN_BLOCK);
@@ -108,6 +137,8 @@ export const PUT = route<Ctx>(async (req, { params }) => {
       uploadData = encryptLmencBlock(key, blockIdx, plainBuf);
       uploadStart = LMENC_ALIGNED_HEADER_BYTES + blockIdx * frameStride;
     }
+  } else if (plainOffset + plainBuf.length > totalEnc) {
+    throw badRequest("Upload chunk extends beyond declared file size");
   }
 
   const result = await putResumableChunk(id, decoded.uri, {
@@ -119,23 +150,27 @@ export const PUT = route<Ctx>(async (req, { params }) => {
 
   if (result.done) {
     // Verify size & optional MD5 integrity before marking complete.
+    // NEVER permanently delete pre-existing Drive files updated in place (`replacedExisting`).
+    const discardOnBadIntegrity = () =>
+      s.replacedExisting ? Promise.resolve() : deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+
     const actualSize = result.file.size ? Number(result.file.size) : totalEnc;
     if (actualSize !== totalEnc) {
-      await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+      await discardOnBadIntegrity();
       await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
       throw badRequest(`Drive upload size mismatch (expected ${totalEnc}, got ${actualSize})`);
     }
     if (!s.encrypted && s.expectedMd5 && result.file.md5Checksum && result.file.md5Checksum.toLowerCase() !== s.expectedMd5) {
-      await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+      await discardOnBadIntegrity();
       await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
-      throw badRequest("Drive upload MD5 checksum mismatch — corrupted file discarded");
+      throw badRequest("Drive upload MD5 checksum mismatch — upload marked failed");
     }
     if (!s.encrypted && plainOffset === 0 && plainBuf.length === totalEnc && result.file.md5Checksum) {
       const md5 = crypto.createHash("md5").update(plainBuf).digest("hex");
       if (result.file.md5Checksum.toLowerCase() !== md5) {
-        await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+        await discardOnBadIntegrity();
         await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
-        throw badRequest("Drive upload MD5 mismatch — corrupted file discarded");
+        throw badRequest("Drive upload MD5 mismatch — upload marked failed");
       }
     }
 
@@ -179,8 +214,9 @@ export const PUT = route<Ctx>(async (req, { params }) => {
 export const DELETE = route<Ctx>(async (_req, { params }) => {
   const user = await requireUser();
   const { id, sid } = await params;
-  await requireDrivePerm(user, id, "upload");
+  const access = await requireDrivePerm(user, id, "upload");
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
+  await assertInsideDriveRoot(access, s.parentFolderId);
   if (s.status !== "COMPLETED") {
     const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
     if (raw) {

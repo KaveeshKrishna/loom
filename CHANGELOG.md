@@ -2,6 +2,25 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.2.0
+
+- **Google Drive UX, Caching & Seeking Upgrades.**
+  - Cached Google account profile avatars (`GET /api/gdrive/accounts/:id/avatar`, 96×96 WebP, stale-fallback, purged on disconnect) across Drive Hub, Drive Settings, Drive Browser, and LoomVault Pools.
+  - Global `DriveActivityProvider` mounted in `MainShell` so resumable browser Drive uploads and `GDRIVE_*` transfer jobs persist across page/tab/account switches with live MB/s, ETA, Pause/Resume, and Wipe Batch.
+  - Upgraded `/drive/:id` browser with right-click `<Menu>` / kebab / long-press context menus, `Ctrl`/`Shift`/`Ctrl+A` multi-select, bulk star/same-Drive Move & Copy/streaming hidden-form ZIP64 download/Trash/Restore/Delete, bounded concurrency (`3`) with live pending spinners & optimistic rollback, inline rename, sort dropdown, `dragDepth` drop overlay, section write gating, `NEEDS_REAUTH` banner, and `MediaViewer` details dialog.
+  - HTTP `206` Range-aware `.lmenc` streaming decryption (`lmencEncryptedSpan` + `decryptLmencRangeStream`) for instant seekable playback of encrypted videos/audio on Google Drive, plus `replace` upload safety (never deletes existing file before integrity check passes).
+  - Hardened Google Drive backend: cross-origin redirect `Authorization` stripping, fail-closed production encryption keys, root-folder move/rename & cycle guards, HLS probe/spawn deduplication + stderr draining, unique ZIP paths with cycle detection & truncation markers, and per-user SSE scoping for `__gdrive__`.
+- **LoomVault Backups Reliability, Redundancy Conversion & Guided UX.**
+  - Post-restore automatic `FileNode` indexing, `PROCESS_FILE` thumbnail/metadata queueing, real `TrashItem` rows on replace, `fileMode`/dir `mtime` restoration, symlink containment checks, and **"Open Restored Folder"** button linking to `/files/<parent>?focus=<names>`.
+  - Clear policy attribution (`policy.name`) on Snapshots & Runs, color-coded status pills, human-readable delta badges, Snapshot search/filter/pagination, Restore destination folder picker, `DELETE /api/backups/snapshots/:id`, and `DELETE /api/backups/repos/:id?deleteDriveFiles=1`.
+  - New `CONVERT` maintenance job to downgrade vault redundancy (e.g. `XOR`/`MIRROR_2X` → `NONE`) and safely clean redundant shards, `ACTIVE`/`DRAINING`/`OFFLINE` pool member states, guided Drain fallback dialog, upfront shard/headroom pre-flight checks, atomic rollback + 30s tx timeouts on all stripe modes, orphan `BUILDING` snapshot recovery on scanner restart, proper 5-field UTC cron evaluator, and linear-time ReDoS-safe glob matching.
+- **Dialog, Viewer, Storage Safety & Mobile Polish.**
+  - Shared `<Dialog>` hardened against drag-out backdrop closes (`onMouseDown` + `button === 0`), focus stealing (`onClose` ref), stacked `z-index` + topmost-only Escape/Tab trapping, and ref-counted body scroll lock — migrated across Drive, Backups, Settings, and Windows desktop UI.
+  - Fixed `ZoomPanStage` rotation-order pan clamping, synchronous gesture refs, and 2-finger pinch on `<video>`; added `assertMediaWriteAllowed()` across mutating local SSD routes and `canTouchMediaSafely()` guards in maintenance sweeps; added `deviceChanged` acknowledgement in **Settings → Storage**.
+- **Native Clients Parity (`Desktop 1.6.0`, `Android 1.5.0`).**
+  - Optional **"Encrypt on Drive (`.lmenc`)"** toggle (unchecked by default) wired end-to-end across Web, Windows (`Destination.tsx`), and Android (`Destination.kt`), plus `setLocation` Google Drive context, `gdrive://` cancel/wipe routing, local conflict skipping, transient offset preservation, vanished-file session abort, speed-limiter support, and Windows minimize media pause.
+- **Database migration:** Strictly additive migration (`20261229120000_v3_2_vault_convert_manifests_mode`) adding `CONVERT` to `BackupRunKind`, `manifestFileIds` on `backup_snapshots`, and `fileMode` on `backup_snapshot_entries`.
+
 ## 3.1.0
 
 - **Google Drive Upload/Transfer Resilience, Hygiene & Optional E2E Encryption.**
@@ -13,9 +32,9 @@ What changed in each version of Loom, newest first. Update with `./scripts/updat
   - Fail-closed guards reject missing `includePaths` folders or unmounted/empty `/media` before creating any snapshot or uploading any manifest (never silently producing a `0`-file `COMPLETE` snapshot).
   - Visual **Folder Picker** (`Browse & add folder…`) + **Preview (Dry Run)** (`POST /api/backups/preview`) inside Backup Policies, alongside manual path entry.
   - Full Policy edit/delete/enable-disable, Vault pool management (add/remove drained Drives, edit Gmail reserves, delete Vault), **Lock / Unlock snapshot** (`PATCH /api/backups/snapshots/:id`), configurable `autoPruneAfterBackup` toggle with retention math disclaimers, cooperative Pause/Resume inside backup/restore/verify/scrub/repair/drain, deep `SCRUB` decrypt + chunk SHA-256 checks, and `RESTORE` symlink/containment guards + guaranteed `.loom-tmp-restore-*` cleanup.
-- **Sentinel-Ready Mount Safety & Safe-to-Unmount Mode.**
+- **External Host-Ready Mount Safety & Safe-to-Unmount Mode.**
   - Unprivileged unmounted-media detection banner across Loom when `/media` is empty while `file_nodes` has indexed files.
-  - **Safe-to-Unmount Maintenance Mode** (`Settings → Storage`, `GET /api/storage/mount-status`, `POST /api/storage/maintenance`, optional scoped `LOOM_MAINTENANCE_TOKEN` for Sentinel) pauses scanner & backups, blocks new SSD writes (`503`), and reports live active writers.
+  - **Safe-to-Unmount Maintenance Mode** (`Settings → Storage`, `GET /api/storage/mount-status`, `POST /api/storage/maintenance`, optional scoped `LOOM_MAINTENANCE_TOKEN`) pauses scanner & backups, blocks new SSD writes (`503`), and reports live active writers.
   - Switched `/media` bind mounts in `compose.yml` to `propagation: rslave` and added an empty-media warning in `scripts/update.sh`.
 - **Pause Video & Audio on App Close/Hide + Native Drive Queues.**
   - Windows (`1.5.0`) hides to tray after pausing `<video>`/`<audio>`; Android (`1.4.0`) pauses on `onStop()` (ignoring orientation changes); Web listens for `loom-app-hidden`/`pagehide`.

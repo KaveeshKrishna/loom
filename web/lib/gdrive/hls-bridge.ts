@@ -20,10 +20,11 @@ import { mkdir, readdir, rename, stat } from "fs/promises";
 import { Readable } from "stream";
 import { prisma } from "../prisma";
 import { getHardwareReport } from "../hardware";
-import { getDriveFile, streamDriveMedia } from "./client";
+import { getDriveFile, resolveShortcutIfNeeded, streamDriveMedia } from "./client";
 import { GDRIVE_VIDEOS_DIR } from "./cache";
 import { HLS_PROFILE } from "../hls-manager";
 import { isValidDriveId } from "./names";
+import { isLmencName } from "./e2e-file";
 
 const SEGMENT_DURATION = 6;
 const IDLE_GRACE_MS = 20_000;
@@ -112,8 +113,13 @@ async function ensureLoopbackProxy(): Promise<{ port: number; register: (account
   return {
     port,
     register: (accountId, fileId, ttlMs = 30 * 60_000) => {
+      // Sweep expired tokens opportunistically to prevent memory leaks.
+      const now = Date.now();
+      for (const [k, v] of state.tokens) {
+        if (v.expiresAt < now) state.tokens.delete(k);
+      }
       const token = crypto.randomBytes(32).toString("hex");
-      state.tokens.set(token, { accountId, fileId, expiresAt: Date.now() + ttlMs });
+      state.tokens.set(token, { accountId, fileId, expiresAt: now + ttlMs });
       return { token, url: `http://127.0.0.1:${port}/${token}` };
     },
     unregister: (token) => {
@@ -145,11 +151,25 @@ export interface DriveProbeResult {
 }
 
 export async function probeDriveVideo(accountId: string, fileId: string): Promise<DriveProbeResult> {
-  const file = await getDriveFile(accountId, fileId, "id,name,mimeType,size,modifiedTime,md5Checksum,videoMediaMetadata(width,height,durationMillis)");
+  const raw = await getDriveFile(accountId, fileId, "id,name,mimeType,size,modifiedTime,md5Checksum,shortcutDetails(targetId,targetMimeType),videoMediaMetadata(width,height,durationMillis)");
+  const file = await resolveShortcutIfNeeded(accountId, raw);
   const ver = versionKeyOf(file);
 
+  // Encrypted .lmenc videos stream directly via /serve Range 206 decryption (FFmpeg cannot read ciphertext).
+  if (isLmencName(file.name)) {
+    return {
+      compatible: true,
+      durationSeconds: file.videoMediaMetadata?.durationMillis ? Number(file.videoMediaMetadata.durationMillis) / 1000 : null,
+      width: file.videoMediaMetadata?.width ?? null,
+      height: file.videoMediaMetadata?.height ?? null,
+      videoCodec: null,
+      audioCodec: null,
+      versionKey: ver,
+    };
+  }
+
   const cached = await prisma.gDriveMediaMeta.findUnique({
-    where: { driveAccountId_fileId: { driveAccountId: accountId, fileId } },
+    where: { driveAccountId_fileId: { driveAccountId: accountId, fileId: file.id } },
   });
   if (cached && cached.versionKey === ver && cached.browserCompatible !== null) {
     void prisma.gDriveMediaMeta.update({ where: { id: cached.id }, data: { lastAccessedAt: new Date() } }).catch(() => {});
@@ -166,7 +186,7 @@ export async function probeDriveVideo(accountId: string, fileId: string): Promis
 
   // Fast heuristic for standard MP4/WebM metadata before invoking ffprobe over the network.
   const proxy = await ensureLoopbackProxy();
-  const { token, url } = proxy.register(accountId, fileId, 120_000);
+  const { token, url } = proxy.register(accountId, file.id, 120_000);
   let durationSeconds: number | null = file.videoMediaMetadata?.durationMillis ? Number(file.videoMediaMetadata.durationMillis) / 1000 : null;
   let width: number | null = file.videoMediaMetadata?.width ?? null;
   let height: number | null = file.videoMediaMetadata?.height ?? null;
@@ -182,7 +202,10 @@ export async function probeDriveVideo(accountId: string, fileId: string): Promis
         { stdio: ["ignore", "pipe", "pipe"] }
       );
       let buf = "";
-      p.stdout.on("data", (d) => (buf += d.toString()));
+      p.stdout.on("data", (d) => {
+        if (buf.length < 512 * 1024) buf += d.toString();
+      });
+      p.stderr.on("data", () => {});
       const t = setTimeout(() => {
         p.kill("SIGKILL");
         reject(new Error("Probe timeout"));
@@ -312,6 +335,10 @@ export async function getDriveHlsAsset(
       break;
     }
   }
+  if (!job) {
+    // Also join an already-starting job at the same segment key to avoid duplicate FFmpeg spawns.
+    job = activeJobs.get(`${jobPrefix}${segIndex}`);
+  }
 
   if (!job) {
     stopLruIfNeeded();
@@ -379,6 +406,8 @@ export async function getDriveHlsAsset(
     ];
 
     const proc = spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+    // Drain stderr continuously so FFmpeg never deadlocks on a full 64 KiB pipe.
+    proc.stderr?.on("data", () => {});
     const created: DriveHlsJob = {
       key,
       accountId,
@@ -400,11 +429,15 @@ export async function getDriveHlsAsset(
     }, 5000);
     idleTimer.unref();
 
-    proc.on("close", async () => {
+    const cleanupProc = () => {
       clearInterval(idleTimer);
       created.process = null;
       proxy.unregister(token);
       activeJobs.delete(key);
+    };
+    proc.on("error", cleanupProc);
+    proc.on("close", async () => {
+      cleanupProc();
       // Promote init.mp4 if not yet present
       if (await isSegmentValid(dir, initName) && !(await isSegmentValid(dir, "init.mp4"))) {
         await rename(path.join(dir, initName), path.join(dir, "init.mp4")).catch(() => {});

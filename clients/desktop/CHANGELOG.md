@@ -4,6 +4,13 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.6.0
+
+- **Optional `.lmenc` encryption toggle on Google Drive uploads:** Added an unchecked-by-default **Encrypt on Drive (`.lmenc`)** toggle in the upload destination dialog when targeting a `gdrive://` folder, matching Web and Android parity.
+- **Drive queue reliability & parity:** Routes `gdrive://` cancel/wipe actions to Google Drive abort/wipe endpoints instead of local SSD endpoints, skips local `/api/fs/conflicts` checks for Drive batches, preserves `session_id` across transient offset-probe errors, aborts orphaned Drive sessions if a local source file vanishes mid-upload, rejects `.`/`..` IDs, reads dynamic `chunkSize` on resume, and enforces the configured speed limiter.
+- **Pause media on window minimize:** Minimizing the main window now pauses active `<video>` and `<audio>` playback just like closing to tray.
+- **Dialog drag-out fix:** Modal dialogs ignore mouseup events outside the backdrop if the press started inside the dialog, trap and restore focus, and stop `Escape` propagation.
+
 ## 1.5.0
 
 - **Pause video & audio when closing to tray:** Hiding the main window now pauses active `<video>` and `<audio>` playback immediately so media never keeps playing in the background.

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -55,13 +56,29 @@ import app.loom.engine.Node
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DestinationPicker(engine: Engine, start: String, what: String, accountCanWrite: Boolean = true, onCancel: () -> Unit, onPick: (String) -> Unit) {
+fun DestinationPicker(
+    engine: Engine,
+    start: String,
+    what: String,
+    accountCanWrite: Boolean = true,
+    onCancel: () -> Unit,
+    onPickWithOptions: ((String, Boolean) -> Unit)? = null,
+    onPick: (String) -> Unit,
+) {
     var path by rememberSaveable { mutableStateOf(start) }
+    val isDriveStart = start.startsWith("gdrive://")
+    var encryptOnDrive by rememberSaveable { mutableStateOf(false) }
     var folders by remember { mutableStateOf<List<Node>?>(null) }
     var canWrite by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(path) {
+        if (isDriveStart && path.startsWith("gdrive://")) {
+            folders = emptyList()
+            canWrite = true
+            problem = null
+            return@LaunchedEffect
+        }
         folders = null
         problem = null
         try {
@@ -135,8 +152,27 @@ fun DestinationPicker(engine: Engine, start: String, what: String, accountCanWri
                         )
                     }
                 }
-                Button(onClick = { onPick(path) }, enabled = writable, modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                    Text("Upload to ${crumbs.last().second}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (isDriveStart && path.startsWith("gdrive://")) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { encryptOnDrive = !encryptOnDrive },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = encryptOnDrive, onCheckedChange = { encryptOnDrive = it })
+                        Column(Modifier.padding(start = 4.dp)) {
+                            Text("Encrypt on Drive (.lmenc)", style = MaterialTheme.typography.bodyMedium)
+                            Text("AES-256-GCM hides contents & filename from Google (unchecked by default).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        val enc = isDriveStart && path.startsWith("gdrive://") && encryptOnDrive
+                        if (onPickWithOptions != null) onPickWithOptions(path, enc) else onPick(path)
+                    },
+                    enabled = writable,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(if (isDriveStart && path.startsWith("gdrive://")) "Upload to Google Drive" else "Upload to ${crumbs.last().second}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

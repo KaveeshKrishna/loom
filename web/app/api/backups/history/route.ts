@@ -13,7 +13,17 @@ export const GET = route(async (req) => {
 
   const entries = await prisma.backupSnapshotEntry.findMany({
     where: { relativePath: relPath, snapshot: { repositoryId: repoId } },
-    include: { snapshot: { select: { id: true, createdAt: true, status: true, note: true } } },
+    select: {
+      id: true,
+      relativePath: true,
+      name: true,
+      type: true,
+      size: true,
+      modifiedAt: true,
+      sha256: true,
+      changeKind: true,
+      snapshot: { select: { id: true, createdAt: true, status: true, note: true, policy: { select: { id: true, name: true } } } },
+    },
     orderBy: { snapshot: { createdAt: "desc" } },
     take: 100,
   });

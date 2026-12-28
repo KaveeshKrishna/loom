@@ -25,6 +25,8 @@ export const GET = route(async () => {
   let totalBackupUsed = BigInt(0);
   let totalReserved = BigInt(0);
   let totalAvailable = BigInt(0);
+  const SAFETY_MARGIN = BigInt(128) * BigInt(1024) ** BigInt(2);
+  const DAILY_LIMIT = BigInt(750) * BigInt(1000) ** BigInt(3);
   const memberByAcc = new Map<string, typeof members>();
   for (const m of members) {
     const arr = memberByAcc.get(m.driveAccountId) ?? [];
@@ -53,8 +55,29 @@ export const GET = route(async () => {
     totalReserved += reserve;
     if (acc.quotaLimitBytes && acc.quotaLimitBytes > BigInt(0)) {
       totalLimit += acc.quotaLimitBytes;
-      const free = acc.quotaLimitBytes - used - reserve;
-      if (free > BigInt(0)) totalAvailable += free;
+      // Match placer.ts headroom rules exactly (ACTIVE + CONNECTED + safety margin + maxBackupPercent/Bytes + 24h window).
+      const hasActive = accMembers.some((m) => m.state === "ACTIVE");
+      if (hasActive && acc.status === "CONNECTED") {
+        const winActive = acc.uploadedWindowResetAt && acc.uploadedWindowResetAt.getTime() > now;
+        const dailyRem = DAILY_LIMIT > (winActive ? acc.uploadedBytes24h : BigInt(0)) ? DAILY_LIMIT - (winActive ? acc.uploadedBytes24h : BigInt(0)) : BigInt(0);
+        let avail = acc.quotaLimitBytes - used - reserve - SAFETY_MARGIN;
+        if (avail < BigInt(0)) avail = BigInt(0);
+        for (const m of accMembers.filter((x) => x.state === "ACTIVE")) {
+          if (m.maxBackupPercent !== null && m.maxBackupPercent >= 0 && m.maxBackupPercent <= 100) {
+            const pctCap = (acc.quotaLimitBytes * BigInt(m.maxBackupPercent)) / BigInt(100);
+            const pctRem = pctCap - m.usedByBackupBytes;
+            const safe = pctRem > BigInt(0) ? pctRem : BigInt(0);
+            if (safe < avail) avail = safe;
+          }
+          if (m.maxBackupBytes !== null) {
+            const capRem = m.maxBackupBytes - m.usedByBackupBytes;
+            const safe = capRem > BigInt(0) ? capRem : BigInt(0);
+            if (safe < avail) avail = safe;
+          }
+        }
+        if (dailyRem < avail) avail = dailyRem;
+        totalAvailable += avail;
+      }
     }
   }
 

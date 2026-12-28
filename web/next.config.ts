@@ -65,7 +65,7 @@ const nextConfig: NextConfig = {
               headers: [
                 {
                   key: "Content-Security-Policy",
-                  value: "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+                  value: "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; img-src 'self' data: blob:",
                 },
               ],
             },

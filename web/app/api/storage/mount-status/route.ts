@@ -1,6 +1,6 @@
 /**
  * GET /api/storage/mount-status — unprivileged mount health, maintenance state,
- * and active writer counts (for Owner UI and Sentinel safe-unmount checks).
+ * and active writer counts (for Owner UI and external host safe-unmount checks).
  */
 import { NextResponse } from "next/server";
 import { route, requireOwner } from "@/lib/http";

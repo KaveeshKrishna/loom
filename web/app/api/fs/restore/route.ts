@@ -9,8 +9,10 @@ import { NextResponse } from "next/server";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { restoreItem, parseConflictAction } from "@/lib/file-ops";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const body = await readJson<{ fileNodeIds?: unknown; destDir?: string | null; action?: string }>(req);
   if (!Array.isArray(body.fileNodeIds) || body.fileNodeIds.length === 0) {

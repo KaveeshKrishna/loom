@@ -142,20 +142,20 @@ If `web/prisma/schema.prisma` was edited without updating `scanner/prisma/schema
 
 ## Google Drive & Backups
 
-- **`redirect_uri_mismatch` on Google sign-in:** Copy the exact Authorized Redirect URI displayed in **Settings → Google Drive** and add it verbatim under Google Cloud Console → Credentials → OAuth client → Authorized redirect URIs.
-- **Google Drive disconnects every 7 days (`invalid_grant`):** Your Google Cloud OAuth consent screen is still in **Testing** mode. Switch Publishing status to **In Production** (no verification needed for < 100 accounts), then click **Reconnect** in Loom.
+- **`redirect_uri_mismatch` on Google sign-in:** Copy the exact Authorized Redirect URI displayed in **Settings → Google Drive** and add it verbatim under Google Cloud Console → Google Auth Platform → Clients → Web application → Authorized redirect URIs.
+- **Google Drive disconnects every 7 days (`invalid_grant`):** Your Google Auth Platform Audience is still in **Testing** mode. Switch Publishing status to **In production** (no verification needed for < 100 accounts), then click **Reconnect** in Loom.
 - **Google Docs export fails with 413 / too large:** Google Drive limits `files.export` to **10 MB** per document. Open large Workspace files directly in Google Drive.
-- **Backup run reports not enough eligible accounts:** One or more pooled accounts hit their **Keep free for Gmail** reserve, **Max backup % / GB** cap, or 750 GB/day upload window. Adjust reserves or add pool storage in **Backups → Vaults**.
-- **Cannot disconnect a Google Drive account (`409`):** The account still holds active LoomVault backup packs. Run **Drain** from **Backups → Vaults** first so packs safely migrate to healthy accounts.
-- **External SSD unmounted (`56.9 GB` root NVMe shown, thumbnails only, `invalid file path` on download):** Your external media drive detached (e.g. `nofail` in `/etc/fstab` left an empty directory on the root partition). Loom 3.1+ shows a top red banner, blocks empty backups/restores, and uses `propagation: rslave` on `/media` in `compose.yml` so remounts propagate into running containers automatically.
-  - **Safe unmount workflow (for Sentinel or host admin):**
+- **Backup run reports not enough eligible accounts:** One or more pooled accounts hit their **Keep free for Gmail** reserve, **Max backup % / GB** cap, or 750 GB/day upload window, or the pool has fewer active Drives than the vault's redundancy mode requires (`NONE`: 1, `MIRROR_2X`: 2, `XOR k+1`: k+1, `RS k+m`: k+m). Adjust reserves, add Drives, or click **Convert** in **Backups → Vaults**.
+- **Cannot disconnect or drain a Google Drive account (`409`):** The account still holds active LoomVault backup packs. Run **Drain** from **Backups → Vaults** first so packs safely migrate to healthy accounts (or use **Convert** to downgrade redundancy to `NONE` first if no spare Drive exists).
+- **External SSD unmounted (root partition size shown, thumbnails only, `invalid file path` on download):** Your external media drive detached (e.g. `nofail` in `/etc/fstab` left an empty directory on the root partition). Loom 3.1+ shows a top red banner, blocks empty backups/restores/writes (`503`), pauses automatic trash/upload sweeps, and uses `propagation: rslave` on `/media` in `compose.yml` so remounts propagate into running containers automatically.
+  - **Safe unmount workflow (for host admin or external automation):**
     1. Call `POST /api/storage/maintenance` `{ "enabled": true }` (Owner session or `Authorization: Bearer $LOOM_MAINTENANCE_TOKEN`) — or click **Prepare to Unmount** in **Settings → Storage**.
     2. Poll `GET /api/storage/mount-status` until `safeToUnmount === true` (`activeWriters.total === 0`).
-    3. Verify with `fuser -m /srv/storage/personal/media`, then run `sync && umount /srv/storage/personal/media`.
+    3. Verify with `fuser -m /mnt/media`, then run `sync && umount /mnt/media`.
   - **Safe remount workflow:**
-    1. Run `mount /srv/storage/personal/media` and verify `mountpoint -q /srv/storage/personal/media`.
+    1. Run `mount /mnt/media` and verify `mountpoint -q /mnt/media`.
     2. Disable maintenance (`POST /api/storage/maintenance` `{ "enabled": false }`). If `rslave` isn't enabled on an older Compose setup, run `docker compose up -d --force-recreate loom-web loom-scanner`.
-  - **Tip for Samsung T7 / USB SSDs:** Check `sudo journalctl -u srv-storage-personal-media.mount` for unexpected unmounts, and disable USB autosuspend if the drive drops while idle.
+  - **Tip for USB external SSDs:** Check `sudo journalctl -u mnt-media.mount` for unexpected unmounts, and disable USB autosuspend if the drive drops while idle.
 
 ## Still stuck?
 

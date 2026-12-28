@@ -11,6 +11,7 @@ import { getRedirectUri, resolveOAuthClient } from "@/lib/gdrive/config";
 import { decryptSecret, encryptSecret, sha256Hex } from "@/lib/gdrive/crypto";
 import { exchangeCodeForTokens, fetchGoogleUserInfo, refreshDriveQuota } from "@/lib/gdrive/client";
 import { publish } from "@/lib/events";
+import { getDriveAccess } from "@/lib/gdrive/permissions";
 
 const STATE_COOKIE = "loom_gd_oauth_state";
 const SAFE_TARGETS = new Set(["/drive", "/settings?tab=gdrive", "/backups"]);
@@ -80,6 +81,10 @@ export async function GET(req: NextRequest) {
     if (stateRow.reconnectAccountId) {
       const existing = await prisma.googleDriveAccount.findUnique({ where: { id: stateRow.reconnectAccountId } });
       if (!existing) throw new Error("Account to reconnect no longer exists.");
+      const access = await getDriveAccess(user, existing.id);
+      if (!access.canManage) {
+        throw new Error("Your permission to reconnect this Google Drive account was revoked.");
+      }
       if (existing.googleUserId !== profile.sub) {
         throw new Error(`Please sign in as ${existing.email} to reconnect this Drive (you signed in as ${profile.email}).`);
       }
@@ -104,7 +109,7 @@ export async function GET(req: NextRequest) {
         data: { userId: user.id, action: "GDRIVE_ACCOUNT_RECONNECTED", details: { driveAccountId: existing.id, email: profile.email } },
       });
       void refreshDriveQuota(existing.id).catch(() => {});
-      void publish({ type: "changed", dirs: ["__gdrive__"] });
+      void publish({ type: "changed", dirs: ["__gdrive__"], userId: user.id });
       return redirectTo(req, stateRow.returnTo, { gdSuccess: "reconnected" });
     }
 
@@ -142,7 +147,7 @@ export async function GET(req: NextRequest) {
       },
     });
     void refreshDriveQuota(created.id).catch(() => {});
-    void publish({ type: "changed", dirs: ["__gdrive__"] });
+    void publish({ type: "changed", dirs: ["__gdrive__"], userId: user.id });
     return redirectTo(req, stateRow.returnTo, { gdSuccess: "connected" });
   } catch (err) {
     return redirectTo(req, stateRow.returnTo, { gdError: ((err as Error).message || "Failed to connect Google Drive").slice(0, 200) });

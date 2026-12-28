@@ -1,5 +1,10 @@
 # Loom for Android: changes
 
+## 1.5.0
+
+- **Optional `.lmenc` encryption toggle on Google Drive uploads:** Added an unchecked-by-default **Encrypt on Drive (`.lmenc`)** checkbox in the upload destination picker when targeting a `gdrive://` folder, matching Web and Windows parity.
+- **Drive queue reliability & parity:** Passes `driveAccountId`/`folderId` through `setLocation`, routes `gdrive://` cancel/wipe actions to Google Drive abort/wipe endpoints, skips local `/api/fs/conflicts` checks for Drive batches, preserves `sessionId` across transient network errors, rethrows `CancellationException` cleanly, aborts orphaned sessions if a source file vanishes mid-upload, rejects `.`/`..` IDs, honors the configured speed limiter, and guards the Transfers conflict dialog poll.
+
 ## 1.4.0
 
 - **Pause video & audio when leaving the app:** Backgrounding or closing the app pauses active `<video>` and `<audio>` playback (skipping screen rotations).

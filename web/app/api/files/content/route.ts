@@ -27,6 +27,7 @@ import { ensureDirectoryNodes, upsertFileNodeFromDisk, sourceVersionOf } from "@
 import { saveVersionToTrash } from "@/lib/file-ops";
 import { publishTreeChange } from "@/lib/events";
 import { isEditableName, looksBinary, MAX_EDITABLE_BYTES } from "@/lib/text-files";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
@@ -51,6 +52,7 @@ export const GET = route(async (req) => {
 });
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
@@ -89,6 +91,7 @@ export const POST = route(async (req) => {
 });
 
 export const PUT = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");

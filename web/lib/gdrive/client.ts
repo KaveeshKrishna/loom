@@ -206,9 +206,6 @@ export async function revokeGoogleToken(account: Pick<GoogleDriveAccount, "acces
 }
 
 async function getValidAccessToken(accountId: string, forceRefresh = false): Promise<string> {
-  const existing = refreshLocks.get(accountId);
-  if (existing) return existing;
-
   const account = await prisma.googleDriveAccount.findUnique({ where: { id: accountId } });
   if (!account) throw new HttpError(404, "Google Drive account not found");
   if (account.status === "DISABLED") throw new HttpError(403, "This Google Drive account is currently paused");
@@ -222,6 +219,10 @@ async function getValidAccessToken(accountId: string, forceRefresh = false): Pro
   ) {
     return currentAccess;
   }
+
+  // Re-check lock synchronously AFTER await so concurrent callers share one refresh HTTP request.
+  const inflight = refreshLocks.get(accountId);
+  if (inflight) return inflight;
 
   const promise = (async () => {
     const refreshToken = decryptSecret(account.refreshTokenEnc, "oauth-tokens");
@@ -282,24 +283,79 @@ async function getValidAccessToken(accountId: string, forceRefresh = false): Pro
   return promise;
 }
 
-/** Record uploaded bytes against this account's rolling 24-hour counter (Google's 750 GB/day limit). */
+/** Record uploaded bytes atomically against this account's rolling 24-hour counter (Google's 750 GB/day limit). */
 export async function recordAccountUploadedBytes(accountId: string, bytes: number): Promise<void> {
   if (bytes <= 0) return;
   const now = new Date();
-  const acc = await prisma.googleDriveAccount.findUnique({
-    where: { id: accountId },
-    select: { uploadedBytes24h: true, uploadedWindowResetAt: true },
-  });
-  if (!acc) return;
-  const expired = !acc.uploadedWindowResetAt || acc.uploadedWindowResetAt.getTime() <= now.getTime();
-  await prisma.googleDriveAccount.update({
-    where: { id: accountId },
-    data: {
-      uploadedBytes24h: expired ? BigInt(bytes) : acc.uploadedBytes24h + BigInt(bytes),
-      uploadedWindowResetAt: expired ? new Date(now.getTime() + DAY_MS) : acc.uploadedWindowResetAt,
-      lastSuccessAt: now,
-    },
-  });
+  const nextReset = new Date(now.getTime() + DAY_MS);
+  const delta = BigInt(bytes);
+  await prisma.$executeRaw`
+    UPDATE "google_drive_accounts"
+    SET
+      "uploadedBytes24h" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${delta} ELSE "uploadedBytes24h" + ${delta} END,
+      "uploadedWindowResetAt" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${nextReset} ELSE "uploadedWindowResetAt" END,
+      "lastSuccessAt" = ${now}
+    WHERE "id" = ${accountId}
+  `;
+}
+
+/** Safe unauthenticated fetch strictly for `*.googleusercontent.com` thumbnails & account avatars (never leaks Bearer token). */
+export async function fetchGoogleImage(
+  urlStr: string,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  let current = urlStr;
+  for (let i = 0; i < 4; i++) {
+    let parsed: URL;
+    try {
+      parsed = new URL(current);
+    } catch {
+      return null;
+    }
+    const isTest = ALLOW_CUSTOM_LOCAL_TEST && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+    const isGoogleImg = parsed.protocol === "https:" && /(^|\.)googleusercontent\.com$/i.test(parsed.hostname);
+    if (!isGoogleImg && !isTest) return null;
+    const res = await fetch(current, {
+      redirect: "manual",
+      headers: { "User-Agent": USER_AGENT },
+      signal: signal ?? AbortSignal.timeout(15_000),
+    }).catch(() => null);
+    if (!res) return null;
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return null;
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    if (!res.ok) return null;
+    const ct = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (!ct.startsWith("image/") || ct === "image/svg+xml") return null;
+    const cl = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(cl) && cl > maxBytes) return null;
+    if (!res.body) return null;
+    const reader = res.body.getReader();
+    const parts: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            void reader.cancel();
+            return null;
+          }
+          parts.push(Buffer.from(value));
+        }
+      }
+    } catch {
+      return null;
+    }
+    return { buffer: Buffer.concat(parts, total), contentType: ct };
+  }
+  return null;
 }
 
 // ─── Core resilient fetch with safe 307 redirect handling ────────────────────
@@ -310,11 +366,26 @@ async function fetchWithRedirects(
   maxRedirects = 5
 ): Promise<Response> {
   let current = url;
+  const origOrigin = (() => {
+    try {
+      return new URL(url).origin;
+    } catch {
+      return "";
+    }
+  })();
   for (let i = 0; i <= maxRedirects; i++) {
     if (!checkAllowedUrl(current)) {
       throw new HttpError(502, "Blocked unexpected redirect host from Google Drive");
     }
-    const res = await fetch(current, { ...init, redirect: "manual" });
+    const headers = new Headers(init.headers);
+    if (origOrigin) {
+      try {
+        if (new URL(current).origin !== origOrigin) headers.delete("Authorization");
+      } catch {
+        headers.delete("Authorization");
+      }
+    }
+    const res = await fetch(current, { ...init, headers, redirect: "manual" });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       if (!loc) return res;
@@ -382,10 +453,11 @@ async function throwDriveError(res: Response, fallback: string): Promise<never> 
 // ─── Typed Drive v3 Operations ───────────────────────────────────────────────
 
 export async function refreshDriveQuota(accountId: string): Promise<DriveQuota> {
-  const res = await gdriveFetch(accountId, `${DRIVE_API}/about?fields=storageQuota`);
+  const res = await gdriveFetch(accountId, `${DRIVE_API}/about?fields=storageQuota,user(photoLink)`);
   if (!res.ok) await throwDriveError(res, "Failed to read Google Drive quota");
   const data = (await res.json()) as {
     storageQuota?: { limit?: string; usage?: string; usageInDrive?: string; usageInDriveTrash?: string };
+    user?: { photoLink?: string };
   };
   const q = data.storageQuota ?? {};
   const quota: DriveQuota = {
@@ -394,6 +466,10 @@ export async function refreshDriveQuota(accountId: string): Promise<DriveQuota> 
     usageInDrive: BigInt(q.usageInDrive ?? "0"),
     usageInDriveTrash: BigInt(q.usageInDriveTrash ?? "0"),
   };
+  const photo =
+    typeof data.user?.photoLink === "string" && /^https:\/\/[a-z0-9.-]*googleusercontent\.com\//i.test(data.user.photoLink)
+      ? data.user.photoLink
+      : undefined;
   await prisma.googleDriveAccount.update({
     where: { id: accountId },
     data: {
@@ -402,6 +478,7 @@ export async function refreshDriveQuota(accountId: string): Promise<DriveQuota> 
       quotaDriveUsedBytes: quota.usageInDrive,
       quotaTrashBytes: quota.usageInDriveTrash,
       quotaUpdatedAt: new Date(),
+      ...(photo ? { avatarUrl: photo } : {}),
     },
   });
   return quota;
@@ -652,8 +729,7 @@ export async function putResumableChunk(
       },
       body: new Uint8Array(opts.data),
       signal: opts.signal,
-    },
-    { skipSlot: true }
+    }
   );
   if (res.status === 200 || res.status === 201) {
     const file = (await res.json()) as DriveFile;

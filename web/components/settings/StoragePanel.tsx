@@ -3,10 +3,12 @@
 /** Settings → Storage: drive usage and what the library is made of. */
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { HardDrive, Loader2, ShieldAlert, CheckCircle2, AlertTriangle } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
+import { dialogs } from "@/components/ui/Dialog";
 
 interface Disk {
   total: number;
@@ -20,6 +22,7 @@ interface MountStatus {
   entryCount: number;
   indexedFileCount: number;
   maintenanceMode: boolean;
+  deviceChanged?: boolean;
   safeToUnmount: boolean;
   activeWriters: { uploads: number; copyJobs: number; driveTransfers: number; backupRuns: number; scannerJobs: number; total: number };
 }
@@ -65,8 +68,8 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
   const [busy, setBusy] = useState(false);
   if (!info.count) return null;
   return (
-    <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex items-start gap-3">
-      <div className="flex-1">
+    <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-start gap-3">
+      <div className="flex-1 min-w-0">
         <p className="text-sm font-medium">
           Unfinished uploads · {info.count} ({formatBytes(info.bytes)})
         </p>
@@ -89,7 +92,7 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
             setBusy(false);
           }
         }}
-        className="shrink-0 text-sm px-3 py-1.5 rounded-md border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+        className="shrink-0 self-start text-sm px-3 py-1.5 rounded-md border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
       >
         Clean up
       </button>
@@ -100,11 +103,32 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
 function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
   const toggle = async () => {
+    const enabling = !ms.maintenanceMode;
+    const ok = await dialogs.confirm({
+      title: enabling ? "Enable Safe-to-Unmount Maintenance Mode?" : "Resume Normal Storage Mode?",
+      message: enabling
+        ? "Loom will block new SSD writes, pause running backups/restores, and pause background scanning so you or your host manager can safely unmount the drive."
+        : "Loom will resume normal SSD writes and background scanning.",
+      confirmLabel: enabling ? "Enable Maintenance" : "Resume Normal Mode",
+    });
+    if (!ok) return;
     setBusy(true);
     try {
-      await api("/api/storage/maintenance", { method: "POST", json: { enabled: !ms.maintenanceMode } });
-      toast.success(!ms.maintenanceMode ? "Storage maintenance mode enabled" : "Storage maintenance mode disabled");
+      await api("/api/storage/maintenance", { method: "POST", json: { enabled: enabling } });
+      toast.success(enabling ? "Storage maintenance mode enabled" : "Storage maintenance mode disabled");
       window.dispatchEvent(new Event("loom-refresh"));
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const ackChange = async () => {
+    setBusy(true);
+    try {
+      await api("/api/storage/maintenance", { method: "POST", json: { acknowledgeDeviceChange: true } });
+      toast.success("Device change acknowledged");
       onChange();
     } catch (e) {
       toast.error((e as Error).message);
@@ -117,10 +141,19 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
       {ms.mediaMountWarning && (
         <div className="bg-rose-500/12 border border-rose-500/30 rounded-xl p-4 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
-          <div>
+          <div className="space-y-1">
             <p className="font-semibold">Media drive looks unmounted or empty</p>
-            <p className="mt-0.5">{ms.warningReason}</p>
+            <p>{ms.warningReason}</p>
+            <p><Link href="/backups" className="underline font-medium">View Backups</Link> · Scheduled backups remain paused until the drive is remounted.</p>
           </div>
+        </div>
+      )}
+      {ms.deviceChanged && !ms.mediaMountWarning && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 text-xs text-amber-800 dark:text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>The media mount device ID changed since the last check (typical after unplug/replug or remount). Verify files look healthy before resuming backups.</span>
+          <button disabled={busy} onClick={ackChange} className="shrink-0 px-2.5 py-1.5 rounded border border-amber-500/40 hover:bg-amber-500/10 font-medium">
+            Acknowledge
+          </button>
         </div>
       )}
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -132,15 +165,18 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
           <p className="text-[hsl(var(--muted-foreground))]">
             {ms.maintenanceMode
               ? ms.safeToUnmount
-                ? "Active — 0 writers running. Safe for Sentinel (or you) to sync and unmount the SSD."
+                ? "Active — 0 writers running. Safe for you (or an external host manager) to sync and unmount the SSD."
                 : `Active — waiting for ${ms.activeWriters.total} active writer(s) to stop (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns}, scanner ${ms.activeWriters.scannerJobs}).`
-              : "Pause scanning, backups, and new SSD writes before Sentinel unmounts your external SSD."}
+              : "Pause scanning, backups, and new SSD writes before unmounting your external SSD."}
+          </p>
+          <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+            <Link href="/backups" className="underline hover:text-[hsl(var(--foreground))]">Backups</Link> · <Link href="/settings?tab=gdrive" className="underline hover:text-[hsl(var(--foreground))]">Google Drive cache &amp; sessions</Link>
           </p>
         </div>
         <button
           disabled={busy}
           onClick={toggle}
-          className="shrink-0 text-xs font-medium px-3.5 py-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+          className="shrink-0 self-start sm:self-center text-xs font-medium px-3.5 py-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
         >
           {busy ? "Working…" : ms.maintenanceMode ? "Resume Normal Mode" : "Prepare to Unmount"}
         </button>
@@ -151,13 +187,23 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
 
 export function StoragePanel() {
   const [s, setS] = useState<Storage | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const load = () => {
+    setError(null);
     fetch("/api/storage", { cache: "no-store" })
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : r.json().then((d) => Promise.reject(new Error(d.error || "Could not load storage info")))))
       .then(setS)
-      .catch(() => {});
+      .catch((e) => setError((e as Error).message));
   };
   useEffect(load, []);
+  if (error) {
+    return (
+      <div className="max-w-2xl bg-rose-500/10 border border-rose-500/30 rounded-xl p-4 text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+        <span>{error}</span>
+        <button onClick={load} className="px-3 py-1.5 text-xs border rounded-lg hover:bg-rose-500/10">Retry</button>
+      </div>
+    );
+  }
   if (!s) return <Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" />;
   const entries = Object.entries(s.breakdown ?? {}).sort((a, b) => Number(b[1].bytes) - Number(a[1].bytes));
   const total = entries.reduce((acc, [, v]) => acc + Number(v.bytes), 0);
@@ -182,17 +228,17 @@ export function StoragePanel() {
           <ul className="mt-3 space-y-1.5">
             {entries.map(([k, v]) => (
               <li key={k} className="flex items-center gap-2 text-sm">
-                <span className={`w-2.5 h-2.5 rounded-full ${LABELS[k]?.color ?? "bg-slate-400"}`} />
-                <span className="flex-1">{LABELS[k]?.label ?? k}</span>
-                <span className="text-[hsl(var(--muted-foreground))] text-xs">{v.files.toLocaleString()} files</span>
-                <span className="w-20 text-right">{formatBytes(v.bytes)}</span>
+                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${LABELS[k]?.color ?? "bg-slate-400"}`} />
+                <span className="flex-1 min-w-0 truncate">{LABELS[k]?.label ?? k}</span>
+                <span className="text-[hsl(var(--muted-foreground))] text-xs shrink-0 tabular-nums">{v.files.toLocaleString()} files</span>
+                <span className="w-20 text-right shrink-0 tabular-nums">{formatBytes(v.bytes)}</span>
               </li>
             ))}
             {s.trashBytes && Number(s.trashBytes) > 0 && (
               <li className="flex items-center gap-2 text-sm pt-1.5 border-t">
-                <span className="w-2.5 h-2.5 rounded-full bg-transparent border" />
-                <span className="flex-1">In Trash</span>
-                <span className="w-20 text-right">{formatBytes(s.trashBytes)}</span>
+                <span className="w-2.5 h-2.5 rounded-full bg-transparent border shrink-0" />
+                <Link href="/trash" className="flex-1 underline hover:text-[hsl(var(--primary))]">In Trash</Link>
+                <span className="w-20 text-right shrink-0 tabular-nums">{formatBytes(s.trashBytes)}</span>
               </li>
             )}
           </ul>

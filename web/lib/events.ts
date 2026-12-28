@@ -167,8 +167,8 @@ export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent 
     if (d === "__devices__") {
       if (!ev.userId || ev.userId === scope.userId) special.add(d);
     } else if (d === "__gdrive__") {
-      if (scope.isOwner) special.add(d);
-      else if (!ev.userId || ev.userId === scope.userId) special.add(d);
+      // Never broadcast Drive events globally to non-owners without an explicit matching userId.
+      if (ev.userId && ev.userId === scope.userId) special.add(d);
     } else if (d === "*") {
       special.add(d);
     } else if (d === ".LoomTrash") {

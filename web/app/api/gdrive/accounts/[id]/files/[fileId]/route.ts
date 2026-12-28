@@ -4,8 +4,8 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, readJson, badRequest } from "@/lib/http";
-import { assertInsideDriveRoot, invalidateDriveAncestorCache, requireDrivePerm } from "@/lib/gdrive/permissions";
+import { route, requireUser, readJson, badRequest, forbidden } from "@/lib/http";
+import { assertInsideDriveRoot, invalidateDriveAncestorCache, isInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
 import { getDriveFile, updateDriveFileMeta } from "@/lib/gdrive/client";
 import { isValidDriveId, validateDriveName } from "@/lib/gdrive/names";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
@@ -39,9 +39,17 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     }
   }
   if (typeof body.starred === "boolean") patch.starred = body.starred;
+  if (access.rootFolderId && fileId === access.rootFolderId && (body.name !== undefined || body.newParentId !== undefined)) {
+    throw forbidden("Cannot rename or move your assigned Google Drive root folder");
+  }
   if (body.newParentId !== undefined) {
     if (!isValidDriveId(body.newParentId)) throw badRequest("Invalid destination folder ID");
+    if (body.newParentId === fileId) throw badRequest("Cannot move a folder into itself");
     await assertInsideDriveRoot(access, body.newParentId);
+    // Prevent moving a folder into one of its own descendants (cycle check).
+    if (await isInsideDriveRoot(id, fileId, body.newParentId)) {
+      throw badRequest("Cannot move a folder into one of its own subfolders");
+    }
     const current = await getDriveFile(id, fileId, "id,parents");
     const prevParent = typeof body.oldParentId === "string" && isValidDriveId(body.oldParentId) ? body.oldParentId : current.parents?.[0];
     if (access.rootFolderId && prevParent) await assertInsideDriveRoot(access, prevParent);

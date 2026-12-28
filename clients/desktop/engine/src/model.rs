@@ -134,6 +134,9 @@ pub struct UploadRequest {
     /// Shown in the Transfers list; None = made from the sources.
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional E2E encryption (.lmenc) for direct Google Drive uploads (unchecked by default).
+    #[serde(default)]
+    pub encrypt: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

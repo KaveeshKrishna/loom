@@ -973,6 +973,7 @@ enum BackupRunKind {
   GC
   DRAIN
   IMPORT
+  CONVERT
 }
 
 enum BackupRunStatus {
@@ -1096,6 +1097,7 @@ model BackupSnapshot {
   deletedCount     Int                   @default(0)
   durationMs       Int?
   manifestDriveIds Json                  @default("[]")
+  manifestFileIds  Json                  @default("[]")
   isLocked         Boolean               @default(false)
   note             String?
   createdAt        DateTime              @default(now())
@@ -1189,6 +1191,7 @@ model BackupSnapshotEntry {
   sha256        String?
   chunkHashes   Json           @default("[]")
   changeKind    String         @default("UNCHANGED")
+  fileMode      Int?
 
   snapshot      BackupSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
 

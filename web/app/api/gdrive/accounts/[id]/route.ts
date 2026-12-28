@@ -6,7 +6,8 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireBrowserUser, readJson, badRequest, conflict, toJson } from "@/lib/http";
 import { requireDrivePerm, serializeDriveAccount } from "@/lib/gdrive/permissions";
-import { revokeGoogleToken } from "@/lib/gdrive/client";
+import { decryptSecret } from "@/lib/gdrive/crypto";
+import { abortResumableUpload, revokeGoogleToken } from "@/lib/gdrive/client";
 import { purgeDriveAccountCache } from "@/lib/gdrive/cache";
 import { stopDriveHlsForAccount } from "@/lib/gdrive/hls-bridge";
 import { abortDriveTransfersForAccount } from "@/lib/gdrive/transfers";
@@ -73,11 +74,52 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
 
   stopDriveHlsForAccount(id);
   abortDriveTransfersForAccount(id);
-  await revokeGoogleToken(access.account);
+
+  // Abort open Google resumable upload sessions so hidden upload buffers don't linger on Google.
+  const openSessions = await prisma.gDriveUploadSession
+    .findMany({
+      where: { driveAccountId: id, status: "ACTIVE" },
+      select: { resumableUriEnc: true, encrypted: true },
+    })
+    .catch(() => []);
+  for (const s of openSessions) {
+    const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
+    if (!raw) continue;
+    let uri = raw;
+    if (s.encrypted) {
+      try {
+        uri = (JSON.parse(raw) as { uri?: string }).uri ?? "";
+      } catch {
+        uri = "";
+      }
+    }
+    if (uri) await abortResumableUpload(id, uri).catch(() => {});
+  }
+
+  // Only allow the Owner to force-detach a Drive from backup pools (even when packCount === 0).
+  if (poolCount > 0 && force && user.role !== "OWNER") {
+    throw conflict("Only the Owner can remove a Drive account from a backup pool.");
+  }
 
   await prisma.$transaction(async (tx) => {
     if (packCount > 0 && force) {
+      const affectedStripes = await tx.backupPack.findMany({
+        where: { driveAccountId: id, stripeId: { not: null } },
+        select: { stripeId: true },
+      });
       await tx.backupPack.deleteMany({ where: { driveAccountId: id } });
+      const stripeIds = [...new Set(affectedStripes.map((s) => s.stripeId).filter((x): x is string => Boolean(x)))];
+      if (stripeIds.length > 0) {
+        const stripes = await tx.backupStripe.findMany({ where: { id: { in: stripeIds } }, include: { packs: true } });
+        for (const st of stripes) {
+          const healthyCount = st.packs.filter((p) => p.status === "HEALTHY").length;
+          const needed = st.redundancyMode === "MIRROR_2X" ? 1 : st.dataShards;
+          await tx.backupStripe.update({
+            where: { id: st.id },
+            data: { status: healthyCount >= needed ? "DEGRADED" : "UNRECOVERABLE" },
+          });
+        }
+      }
     }
     if (poolCount > 0 && force) {
       await tx.backupPoolMember.deleteMany({ where: { driveAccountId: id } });
@@ -92,6 +134,8 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
     });
   });
 
+  // Revoke token AFTER DB transaction commits so a failed delete never breaks live access.
+  await revokeGoogleToken(access.account).catch(() => {});
   await purgeDriveAccountCache(id);
   void publish({ type: "changed", dirs: ["__gdrive__"] });
   return NextResponse.json({ success: true });

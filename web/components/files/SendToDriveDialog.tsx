@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CloudUpload, Loader2, X } from "lucide-react";
+import { CloudUpload, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "@/components/ui/Toaster";
+import { Dialog } from "@/components/ui/Dialog";
 import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
 
 interface DriveOpt {
@@ -67,14 +68,11 @@ export function SendToDriveDialog({
   }
 
   return (
-    <div className="fixed inset-0 z-[105] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-sm space-y-3 shadow-2xl">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold">Send {localPaths.length} item{localPaths.length === 1 ? "" : "s"} to Google Drive</h3>
-          <button onClick={onClose} className="p-1 rounded hover:bg-[hsl(var(--accent))]"><X size={16} /></button>
-        </div>
+    <Dialog open onClose={onClose} title={`Send ${localPaths.length} item${localPaths.length === 1 ? "" : "s"} to Google Drive`}>
+      <div className="space-y-3">
         <div className="flex gap-1.5">
           <button
+            type="button"
             onClick={() => setMode("copy")}
             className={cn("flex-1 py-1.5 text-xs rounded-lg border font-medium", mode === "copy" ? "bg-[hsl(var(--primary))] text-white border-[hsl(var(--primary))]" : "hover:bg-[hsl(var(--accent))]")}
           >
@@ -82,6 +80,7 @@ export function SendToDriveDialog({
           </button>
           {allowMove && (
             <button
+              type="button"
               onClick={() => setMode("move")}
               className={cn("flex-1 py-1.5 text-xs rounded-lg border font-medium", mode === "move" ? "bg-[hsl(var(--primary))] text-white border-[hsl(var(--primary))]" : "hover:bg-[hsl(var(--accent))]")}
             >
@@ -97,6 +96,7 @@ export function SendToDriveDialog({
           <div className="space-y-1.5 max-h-60 overflow-y-auto">
             {drives.map((d) => (
               <button
+                type="button"
                 key={d.id}
                 onClick={() => setPicking(d)}
                 className="w-full flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))]"
@@ -108,6 +108,6 @@ export function SendToDriveDialog({
           </div>
         )}
       </div>
-    </div>
+    </Dialog>
   );
 }

@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::api::Api;
 use crate::error::{Error, Result};
+use crate::meter::{Limiter, Meter};
 use crate::store::{Item, Store};
 use crate::upload::tokio_util_lite::CancelFlag;
 
@@ -55,6 +56,8 @@ impl DriveTarget {
 
 fn is_safe_id(s: &str) -> bool {
     !s.is_empty()
+        && s != "."
+        && s != ".."
         && s.len() <= 128
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
@@ -78,6 +81,8 @@ pub struct DriveSessionStatus {
     pub status: String,
     #[serde(default)]
     pub received: u64,
+    #[serde(default)]
+    pub chunk_size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +249,8 @@ pub struct DriveUploadOpts<'a> {
     pub batch_id: Option<&'a str>,
     pub encrypt: bool,
     pub cancel: &'a CancelFlag,
+    pub limiter: &'a Limiter,
+    pub meter: &'a Meter,
 }
 
 /// Upload one queued item directly to a Google Drive folder via Loom's resumable proxy.
@@ -268,7 +275,16 @@ pub async fn upload_gdrive_item(
         if opts.cancel.is_cancelled() {
             return Err(Error::Transient("Cancelled".into()));
         }
-        let (cur_size, cur_mtime) = stat_local(&start.local_path)?;
+        let (cur_size, cur_mtime) = match stat_local(&start.local_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                if let Some(sid) = session_id.take() {
+                    api.gdrive_abort_session(&target.account_id, &sid).await;
+                    let _ = store.set_session(start.id, None);
+                }
+                return Err(e);
+            }
+        };
         if cur_size != size || cur_mtime != mtime_ms {
             if let Some(sid) = session_id.take() {
                 api.gdrive_abort_session(&target.account_id, &sid).await;
@@ -311,12 +327,23 @@ pub async fn upload_gdrive_item(
                 }
                 Ok(st) if st.status == "ACTIVE" => {
                     on_progress(st.received);
-                    (existing, DEFAULT_CHUNK, st.received)
+                    let cs = if st.chunk_size >= MIN_ALIGNED_CHUNK { st.chunk_size } else { DEFAULT_CHUNK };
+                    (existing, cs, st.received)
                 }
-                _ => {
+                Ok(_) => {
+                    // Explicitly CANCELLED or FAILED on server — start fresh session.
                     session_id = None;
                     let _ = store.set_session(start.id, None);
                     continue;
+                }
+                Err(Error::Permanent(msg)) if msg.contains("404") || msg.contains("410") => {
+                    session_id = None;
+                    let _ = store.set_session(start.id, None);
+                    continue;
+                }
+                Err(e) => {
+                    // Preserve session_id across transient network/5xx errors so we resume cleanly.
+                    return Err(e);
                 }
             },
         };
@@ -333,12 +360,22 @@ pub async fn upload_gdrive_item(
                     return Err(Error::Transient("Cancelled".into()));
                 }
                 let take = (size - offset).min(chunk_size) as usize;
-                let data = read_slice(&start.local_path, offset, take)?;
+                let data = match read_slice(&start.local_path, offset, take) {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        api.gdrive_abort_session(&target.account_id, &sid).await;
+                        let _ = store.set_session(start.id, None);
+                        return Err(e);
+                    }
+                };
                 let mut sent = false;
                 for attempt in 0..5u32 {
+                    opts.limiter.take(take).await;
                     match api.gdrive_put_chunk(&target.account_id, &sid, offset, data.clone()).await {
                         Ok(r) => {
+                            let prev = offset;
                             offset = if r.done { size } else { r.received };
+                            opts.meter.moved(start.batch_id, offset.saturating_sub(prev));
                             on_progress(offset);
                             sent = true;
                             break;
@@ -350,6 +387,7 @@ pub async fn upload_gdrive_item(
                             if matches!(e, Error::Permanent(_) | Error::SignedOut) || attempt == 4 {
                                 if matches!(e, Error::Permanent(_)) {
                                     api.gdrive_abort_session(&target.account_id, &sid).await;
+                                    let _ = store.set_session(start.id, None);
                                 }
                                 return Err(e);
                             }
@@ -397,6 +435,8 @@ mod tests {
         assert!(DriveTarget::parse("gdrive://").is_none());
         assert!(DriveTarget::parse("gdrive://bad$id/root").is_none());
         assert!(DriveTarget::parse("gdrive://acc/a/b").is_none());
+        assert!(DriveTarget::parse("gdrive://../root").is_none());
+        assert!(DriveTarget::parse("gdrive://acc/..").is_none());
     }
 
     #[test]

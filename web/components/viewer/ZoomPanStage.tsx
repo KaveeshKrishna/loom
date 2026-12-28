@@ -130,13 +130,13 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
       let baseW = cw;
       let baseH = ch;
       if (mediaSize && mediaSize.width > 0 && mediaSize.height > 0) {
-        const mw = rotated ? mediaSize.height : mediaSize.width;
-        const mh = rotated ? mediaSize.width : mediaSize.height;
-        const fit = Math.min(cw / mw, ch / mh);
-        baseW = mw * fit;
-        baseH = mh * fit;
+        // Fit unrotated media inside container FIRST (matching CSS scale() -> rotate()), then swap bounding box for 90/270 deg.
+        const fit = Math.min(cw / mediaSize.width, ch / mediaSize.height);
+        const fittedW = mediaSize.width * fit;
+        const fittedH = mediaSize.height * fit;
+        baseW = rotated ? fittedH : fittedW;
+        baseH = rotated ? fittedW : fittedH;
       } else if (rotated) {
-        // Without intrinsic dimensions, keep rotated media generously reachable inside container.
         baseW = cw;
         baseH = ch;
       }
@@ -154,6 +154,8 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
       const nextZoom = clamp(nextZoomRaw, minZoom, maxZoom);
       const prevZoom = zoomRef.current;
       if (nextZoom <= minZoom + 0.001) {
+        zoomRef.current = minZoom;
+        panRef.current = { x: 0, y: 0 };
         setZoomState(minZoom);
         setPanState({ x: 0, y: 0 });
         return;
@@ -166,18 +168,26 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
         const ratio = nextZoom / prevZoom;
         const rawX = cx - (cx - panRef.current.x) * ratio;
         const rawY = cy - (cy - panRef.current.y) * ratio;
+        const nextPan = clampPan(rawX, rawY, nextZoom, rotRef.current);
+        zoomRef.current = nextZoom;
+        panRef.current = nextPan;
         setZoomState(nextZoom);
-        setPanState(clampPan(rawX, rawY, nextZoom, rotRef.current));
+        setPanState(nextPan);
       } else {
         const ratio = prevZoom > 0 ? nextZoom / prevZoom : 1;
+        const nextPan = clampPan(panRef.current.x * ratio, panRef.current.y * ratio, nextZoom, rotRef.current);
+        zoomRef.current = nextZoom;
+        panRef.current = nextPan;
         setZoomState(nextZoom);
-        setPanState(clampPan(panRef.current.x * ratio, panRef.current.y * ratio, nextZoom, rotRef.current));
+        setPanState(nextPan);
       }
     },
     [minZoom, maxZoom, clampPan]
   );
 
   const reset = useCallback(() => {
+    zoomRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
     setZoomState(1);
     setPanState({ x: 0, y: 0 });
   }, []);
@@ -185,7 +195,10 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
   const rotate = useCallback(() => {
     setRotation((r) => {
       const next = (r + 90) % 360;
-      setPanState((p) => clampPan(p.x, p.y, zoomRef.current, next));
+      rotRef.current = next;
+      const nextPan = clampPan(panRef.current.x, panRef.current.y, zoomRef.current, next);
+      panRef.current = nextPan;
+      setPanState(nextPan);
       return next;
     });
   }, [clampPan]);
@@ -270,10 +283,13 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
     movedDuringPointerRef.current = false;
 
     if (pointersRef.current.size === 2) {
-      try {
-        el?.setPointerCapture(e.pointerId);
-      } catch {
-        /* ignore */
+      // Capture BOTH pointers (finger 1 may have been uncaptured on <video> at 1x zoom).
+      for (const pid of pointersRef.current.keys()) {
+        try {
+          el?.setPointerCapture(pid);
+        } catch {
+          /* ignore */
+        }
       }
       startPinchFromMap();
       return;
@@ -305,6 +321,8 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
       const p = pinchRef.current;
       const nextZoom = clamp(p.startZoom * (dist / p.dist), minZoom, maxZoom);
       if (nextZoom <= minZoom + 0.001) {
+        zoomRef.current = minZoom;
+        panRef.current = { x: 0, y: 0 };
         setZoomState(minZoom);
         setPanState({ x: 0, y: 0 });
         return;
@@ -319,8 +337,11 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
         const ratio = nextZoom / p.startZoom;
         const rawX = cx1 - (cx0 - p.startPanX) * ratio;
         const rawY = cy1 - (cy0 - p.startPanY) * ratio;
+        const nextPan = clampPan(rawX, rawY, nextZoom, rotRef.current);
+        zoomRef.current = nextZoom;
+        panRef.current = nextPan;
         setZoomState(nextZoom);
-        setPanState(clampPan(rawX, rawY, nextZoom, rotRef.current));
+        setPanState(nextPan);
       }
       return;
     }
@@ -332,11 +353,15 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
     if (Math.hypot(dx, dy) > 6) movedDuringPointerRef.current = true;
 
     if (zoomRef.current > 1.001) {
-      setPanState(clampPan(drag.panX + dx, drag.panY + dy, zoomRef.current, rotRef.current));
+      const nextPan = clampPan(drag.panX + dx, drag.panY + dy, zoomRef.current, rotRef.current);
+      panRef.current = nextPan;
+      setPanState(nextPan);
     }
   };
 
   const finishPointer = (e: React.PointerEvent<HTMLDivElement>, isCancel: boolean) => {
+    // Ignore duplicate lostpointercapture fired right after pointerup releases capture.
+    if (!pointersRef.current.has(e.pointerId)) return;
     const hadPinch = pinchRef.current !== null;
     const wasSingle = singleDragRef.current;
     pointersRef.current.delete(e.pointerId);
@@ -396,8 +421,8 @@ export const ZoomPanStage = forwardRef<ZoomPanHandle, Props>(function ZoomPanSta
         return;
       }
 
-      // Double-tap zoom detector (touch & pen; mouse uses onDoubleClick cleanly).
-      if (!movedDuringPointerRef.current && wasSingle.pointerType !== "mouse") {
+      // Double-tap zoom detector (touch & pen; skip <video> so native controls aren't disrupted).
+      if (!movedDuringPointerRef.current && wasSingle.pointerType !== "mouse" && (e.target as HTMLElement)?.tagName !== "VIDEO") {
         const now = Date.now();
         const prev = lastTapRef.current;
         if (prev && now - prev.t < DOUBLE_TAP_MS && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < DOUBLE_TAP_DIST_PX) {

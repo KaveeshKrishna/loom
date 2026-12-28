@@ -10,6 +10,7 @@ import { route, requireOwner, toJson } from "@/lib/http";
 import { CACHE_ROOT } from "@/lib/cache-access";
 import { decryptSecret } from "@/lib/gdrive/crypto";
 import { abortResumableUpload } from "@/lib/gdrive/client";
+import { stopDriveHlsForAccount } from "@/lib/gdrive/hls-bridge";
 
 export const dynamic = "force-dynamic";
 
@@ -49,17 +50,29 @@ export const GET = route(async () => {
 });
 
 export const DELETE = route(async (req) => {
-  await requireOwner();
+  const owner = await requireOwner();
   const target = req.nextUrl.searchParams.get("target") || "sessions";
   if (target === "cache") {
+    const accounts = await prisma.googleDriveAccount.findMany({ select: { id: true } });
+    for (const a of accounts) stopDriveHlsForAccount(a.id);
     const gdCache = path.join(CACHE_ROOT, "gdrive");
-    await fs.rm(gdCache, { recursive: true, force: true }).catch(() => {});
+    for (const sub of ["thumbs", "videos"]) {
+      await fs.rm(path.join(gdCache, sub), { recursive: true, force: true }).catch(() => {});
+    }
     await prisma.gDriveMediaMeta.deleteMany({});
+    await prisma.auditLog.create({ data: { userId: owner.id, action: "GDRIVE_CACHE_PURGED", details: {} } });
     return NextResponse.json({ clearedCache: true });
   }
 
+  // Only abort FAILED/CANCELLED sessions or ACTIVE sessions idle for >= 1 hour so in-flight uploads aren't killed.
+  const idleCutoff = new Date(Date.now() - 3_600_000);
   const stale = await prisma.gDriveUploadSession.findMany({
-    where: { status: { in: ["ACTIVE", "FAILED", "CANCELLED"] } },
+    where: {
+      OR: [
+        { status: { in: ["FAILED", "CANCELLED"] } },
+        { status: "ACTIVE", updatedAt: { lt: idleCutoff } },
+      ],
+    },
     select: { id: true, driveAccountId: true, status: true, resumableUriEnc: true, encrypted: true },
   });
   let aborted = 0;
@@ -79,5 +92,6 @@ export const DELETE = route(async (req) => {
     await prisma.gDriveUploadSession.deleteMany({ where: { id: s.id } });
     aborted++;
   }
+  await prisma.auditLog.create({ data: { userId: owner.id, action: "GDRIVE_SESSIONS_CLEANED", details: { aborted } } });
   return NextResponse.json({ aborted });
 });

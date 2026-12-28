@@ -7,7 +7,7 @@
  *  - Signals scanner to pause claiming new jobs via `SystemStatus`.
  *  - Returns live `activeWriters` + `safeToUnmount`.
  *
- * Auth: Owner browser session OR scoped `LOOM_MAINTENANCE_TOKEN` (for Sentinel).
+ * Auth: Owner browser session OR scoped `LOOM_MAINTENANCE_TOKEN` (for external host managers).
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
@@ -18,14 +18,27 @@ import { publish } from "@/lib/events";
 export const dynamic = "force-dynamic";
 
 export const POST = route(async (req) => {
-  const viaSentinel = hasMaintenanceBearer(req);
+  const viaToken = hasMaintenanceBearer(req);
   let actorId: string | null = null;
-  if (!viaSentinel) {
+  if (!viaToken) {
     const owner = await requireOwner();
     actorId = owner.id;
   }
 
-  const body = await readJson<{ enabled?: unknown }>(req);
+  const body = await readJson<{ enabled?: unknown; acknowledgeDeviceChange?: unknown }>(req);
+  if (body.acknowledgeDeviceChange === true) {
+    if (viaToken) throw badRequest("Only the Owner can acknowledge a device change");
+    await prisma.systemStatus
+      .upsert({
+        where: { key: "media_device_changed_ack" },
+        update: { value: "false" },
+        create: { key: "media_device_changed_ack", value: "false" },
+      })
+      .catch(() => {});
+    if (typeof body.enabled !== "boolean") {
+      return NextResponse.json(await getStorageMountStatus({ includeWriters: true }));
+    }
+  }
   if (typeof body.enabled !== "boolean") throw badRequest("enabled must be boolean");
 
   await setStorageMaintenanceMode(body.enabled);
@@ -35,8 +48,7 @@ export const POST = route(async (req) => {
       data: { status: "PAUSED" },
     });
   } else {
-    // Let paused maintenance backups stay user-visible so user or Sentinel can resume explicitly,
-    // or wake scanner back up.
+    // Wake scanner back up cleanly after maintenance ends.
     await prisma.$executeRaw`NOTIFY loom_jobs`.catch(() => {});
   }
 
@@ -44,7 +56,7 @@ export const POST = route(async (req) => {
     data: {
       userId: actorId,
       action: body.enabled ? "STORAGE_MAINTENANCE_ON" : "STORAGE_MAINTENANCE_OFF",
-      details: { source: viaSentinel ? "sentinel" : "owner" },
+      details: { source: viaToken ? "maintenance-token" : "owner" },
     },
   });
 

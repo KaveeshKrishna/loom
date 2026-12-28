@@ -134,8 +134,8 @@ function uniqueName(dir: string, name: string): string {
 
 const daysAgo = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString();
 const demoDevices = [
-  { id: "dev-desktop", name: "Study PC", platform: "windows", appVersion: "1.2.0", createdAt: daysAgo(40), lastSeenAt: new Date(Date.now() - 4 * 60_000).toISOString(), lastIp: "192.168.1.20", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
-  { id: "dev-tablet", name: "Tablet", platform: "android", appVersion: "1.1.0", createdAt: daysAgo(12), lastSeenAt: daysAgo(2), lastIp: "192.168.1.31", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
+  { id: "dev-desktop", name: "Study PC", platform: "windows", appVersion: "1.6.0", createdAt: daysAgo(40), lastSeenAt: new Date(Date.now() - 4 * 60_000).toISOString(), lastIp: "192.168.1.20", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
+  { id: "dev-tablet", name: "Tablet", platform: "android", appVersion: "1.5.0", createdAt: daysAgo(12), lastSeenAt: daysAgo(2), lastIp: "192.168.1.31", current: false, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
 ];
 const demoSessions = [
   { id: "sess-browser-1", name: "Chrome · This browser", platform: "web", browser: "Chrome", os: "Windows", lastIp: "192.168.1.20", createdAt: daysAgo(3), lastSeenAt: new Date().toISOString(), expiresAt: daysAgo(-27), current: true, mine: true, user: { id: "demo-owner", name: "Demo Owner", email: "demo@example.com" } },
@@ -973,6 +973,12 @@ function route(method: string, path: string, ctx: Ctx): unknown {
       },
     };
   }
+  if (p === "/backups/repos" && M("GET")) return { repos: [] };
+  if (p === "/backups/policies" && M("GET")) return { policies: [] };
+  if (p === "/backups/snapshots" && M("GET")) return { snapshots: [] };
+  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("DELETE")) return { success: true };
+  if (p === "/backups/runs" && M("GET")) return { runs: [] };
+  if (p === "/backups/maintenance" && M("POST")) return { run: { id: nextId("run"), kind: String(ctx.body.kind ?? "VERIFY"), status: "COMPLETED" } };
   if (p === "/storage/mount-status" && M("GET")) {
     return {
       mediaRoot: "/media",

@@ -66,8 +66,15 @@ export const POST = route(async (req) => {
     body.redundancyMode === "NONE" || body.redundancyMode === "MIRROR_2X" || body.redundancyMode === "REED_SOLOMON" || body.redundancyMode === "XOR_PARITY"
       ? body.redundancyMode
       : "XOR_PARITY";
-  const dataShards = Math.max(1, Math.min(16, Number(body.dataShards ?? (redundancyMode === "REED_SOLOMON" ? 4 : redundancyMode === "XOR_PARITY" ? 4 : 1))));
-  const parityShards = redundancyMode === "NONE" ? 0 : redundancyMode === "MIRROR_2X" || redundancyMode === "XOR_PARITY" ? 1 : Math.max(1, Math.min(6, Number(body.parityShards ?? 2)));
+  const rawData = body.dataShards !== undefined ? Number(body.dataShards) : redundancyMode === "REED_SOLOMON" ? 4 : redundancyMode === "XOR_PARITY" ? 4 : 1;
+  const rawParity = body.parityShards !== undefined ? Number(body.parityShards) : redundancyMode === "REED_SOLOMON" ? 2 : 1;
+  if (!Number.isFinite(rawData) || !Number.isFinite(rawParity)) {
+    throw badRequest("dataShards and parityShards must be valid numbers");
+  }
+  const dataShards = Math.max(1, Math.min(16, Math.round(rawData)));
+  const parityShards = redundancyMode === "NONE" ? 0 : redundancyMode === "MIRROR_2X" || redundancyMode === "XOR_PARITY" ? 1 : Math.max(1, Math.min(6, Math.round(rawParity)));
+  const minAccounts = redundancyMode === "NONE" ? 1 : redundancyMode === "MIRROR_2X" ? 2 : redundancyMode === "XOR_PARITY" ? 2 : 1 + parityShards;
+  const recommendedAccounts = redundancyMode === "NONE" ? 1 : redundancyMode === "MIRROR_2X" ? 2 : dataShards + parityShards;
 
   const placementStrategy =
     body.placementStrategy === "BALANCED" || body.placementStrategy === "SEQUENTIAL" ? body.placementStrategy : "WEIGHTED_HEADROOM";
@@ -88,24 +95,43 @@ export const POST = route(async (req) => {
   if (encryptionEnabled) {
     const dek = generateDek();
     salt = crypto.randomBytes(16).toString("hex");
-    recoveryKey = generateRecoveryKey();
-    const normalizedRecovery = normalizeRecoveryKey(recoveryKey);
-    recoveryKeyHash = hashRecoveryKey(normalizedRecovery);
-
-    const wrapSecret = encryptionKeyMode === "PASSPHRASE_ONLY" ? passphrase : normalizedRecovery;
-    wrappedDekPassphraseEnc = wrapDek(dek, deriveKeyFromPassphrase(wrapSecret, salt));
-    if (encryptionKeyMode === "SERVER_MANAGED_WRAPPED") {
+    if (encryptionKeyMode === "PASSPHRASE_ONLY") {
+      // In PASSPHRASE_ONLY mode the passphrase itself is the sole recovery secret (no decoy recovery key returned).
+      wrappedDekPassphraseEnc = wrapDek(dek, deriveKeyFromPassphrase(passphrase, salt));
+    } else {
+      recoveryKey = generateRecoveryKey();
+      const normalizedRecovery = normalizeRecoveryKey(recoveryKey);
+      recoveryKeyHash = hashRecoveryKey(normalizedRecovery);
+      wrappedDekPassphraseEnc = wrapDek(dek, deriveKeyFromPassphrase(normalizedRecovery, salt));
       wrappedDekServerEnc = wrapDek(dek, serverBackupKek());
     }
   }
 
   const compressionCodec = body.compressionCodec === "none" ? "none" : "zstd";
-  const packTargetMb = Math.max(8, Math.min(256, Number(body.packTargetMb ?? 64)));
-  const memberIds = Array.isArray(body.driveAccountIds) ? body.driveAccountIds.filter((x): x is string => typeof x === "string") : [];
-  const keepFreeBytes = BigInt(Math.max(0, Math.round(Number(body.keepFreeGb ?? 3) * 1024 ** 3)));
-  const maxBackupBytes = body.maxBackupGb ? BigInt(Math.max(0, Math.round(Number(body.maxBackupGb) * 1024 ** 3))) : null;
+  const rawPackMb = Number(body.packTargetMb ?? 64);
+  const packTargetMb = Number.isFinite(rawPackMb) ? Math.max(8, Math.min(256, Math.round(rawPackMb))) : 64;
+  const memberIds = [...new Set(Array.isArray(body.driveAccountIds) ? body.driveAccountIds.filter((x): x is string => typeof x === "string") : [])];
+  if (memberIds.length === 0) {
+    throw badRequest("Select at least one Google Drive account for this vault's pool.");
+  }
+  if (memberIds.length < minAccounts) {
+    throw badRequest(
+      `${redundancyMode} (${dataShards}+${parityShards}) requires at least ${minAccounts} distinct Google Drive account(s) in the pool (recommended: ${recommendedAccounts} for full stripes). You selected ${memberIds.length}.`
+    );
+  }
+  if (body.strictPoolCheck !== false && memberIds.length < recommendedAccounts) {
+    throw badRequest(
+      `${redundancyMode} ${dataShards}+${parityShards} needs ${recommendedAccounts} distinct Google Drive accounts for full stripes (you selected ${memberIds.length}). Choose fewer data shards, select Mirror 2× (for 2 drives) or None (for 1 drive), or add more Drive accounts.`
+    );
+  }
+  const keepFreeNum = Number(body.keepFreeGb ?? 3);
+  if (!Number.isFinite(keepFreeNum) || keepFreeNum < 0) throw badRequest("keepFreeGb must be a non-negative number");
+  const keepFreeBytes = BigInt(Math.round(keepFreeNum * 1024 ** 3));
+  const maxBackupNum = body.maxBackupGb !== undefined && body.maxBackupGb !== null && body.maxBackupGb !== "" ? Number(body.maxBackupGb) : null;
+  if (maxBackupNum !== null && (!Number.isFinite(maxBackupNum) || maxBackupNum < 0)) throw badRequest("maxBackupGb must be a non-negative number");
+  const maxBackupBytes = maxBackupNum !== null ? BigInt(Math.round(maxBackupNum * 1024 ** 3)) : null;
   const maxBackupPercent =
-    typeof body.maxBackupPercent === "number" && body.maxBackupPercent >= 1 && body.maxBackupPercent <= 100
+    typeof body.maxBackupPercent === "number" && Number.isFinite(body.maxBackupPercent) && body.maxBackupPercent >= 1 && body.maxBackupPercent <= 100
       ? Math.round(body.maxBackupPercent)
       : null;
 

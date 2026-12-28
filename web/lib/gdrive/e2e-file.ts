@@ -7,8 +7,8 @@
  *    chunk with the Vault's dedicated DEK (backed by the Vault's Recovery Key),
  *    and packs/stripes chunks across multiple Drives.
  *  - `LMENC01` wraps a single uploaded file into a self-contained streamable
- *    `.lmenc` file with a domain-separated HKDF subkey (`salt="loom-gdrive-e2e"`,
- *    `info="file-v1"`) derived from `LOOM_GDRIVE_ENCRYPTION_KEY` (or
+ *    `.lmenc` file with a domain-separated HKDF subkey (`salt=<per-file random 16B>`,
+ *    `info="loom-gdrive-e2e:file-v1"`) derived from `LOOM_GDRIVE_ENCRYPTION_KEY` (or
  *    `BETTER_AUTH_SECRET`). It hides both file contents AND original filename
  *    + MIME type from Google, and supports random-access block decryption
  *    (4 MiB blocks) so Loom can stream/download without buffering whole files.
@@ -48,6 +48,9 @@ function masterDriveFileSecret(): Buffer {
   const authSecret = process.env.BETTER_AUTH_SECRET;
   if (authSecret && authSecret !== "generate_a_long_random_secret_here") {
     return Buffer.from(authSecret, "utf8");
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("LOOM_GDRIVE_ENCRYPTION_KEY or BETTER_AUTH_SECRET must be set in production");
   }
   return Buffer.from("development-only-secret-do-not-use-in-production-000", "utf8");
 }
@@ -157,7 +160,7 @@ export function parseLmencHeaderPrefix(buf: Buffer, secretOverride?: Buffer): { 
   if (buf.length < LMENC_FIXED_PREFIX) return null;
   if (!buf.subarray(0, 7).equals(LMENC_MAGIC)) return null;
   const hdrLen = buf.readUInt32BE(51);
-  if (hdrLen <= 0 || hdrLen > 64 * 1024) throw new Error("Invalid LMENC01 header length");
+  if (hdrLen <= 0 || hdrLen > LMENC_ALIGNED_HEADER_BYTES) throw new Error("Invalid LMENC01 header length");
   const dataOffset = LMENC_FIXED_PREFIX + hdrLen;
   if (buf.length < dataOffset) return null;
 
@@ -171,7 +174,14 @@ export function parseLmencHeaderPrefix(buf: Buffer, secretOverride?: Buffer): { 
   decipher.setAuthTag(hdrTag);
   const plain = Buffer.concat([decipher.update(encHdr), decipher.final()]);
   const header = JSON.parse(plain.toString("utf8")) as LmencHeader;
-  if (header.v !== 1 || !Number.isFinite(header.rawSize) || !Number.isFinite(header.blockSize)) {
+  if (
+    header.v !== 1 ||
+    !Number.isFinite(header.rawSize) ||
+    header.rawSize < 0 ||
+    !Number.isFinite(header.blockSize) ||
+    header.blockSize < 1024 ||
+    header.blockSize > 16 * 1024 * 1024
+  ) {
     throw new Error("Unsupported LMENC01 header");
   }
   return { header, key, dataOffset };
@@ -217,6 +227,7 @@ export function decryptLmencStream(
   let pending: Buffer = Buffer.alloc(0);
   let parsed: { header: LmencHeader; key: Buffer; dataOffset: number } | null = null;
   let blockIndex = 0;
+  let emitted = 0;
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -239,7 +250,10 @@ export function decryptLmencStream(
             if (pending.length >= stride) {
               const frame = pending.subarray(0, stride);
               pending = pending.subarray(stride);
-              controller.enqueue(decryptLmencBlock(parsed.key, blockIndex++, frame));
+              const plain = decryptLmencBlock(parsed.key, blockIndex++, frame);
+              emitted += plain.length;
+              if (emitted > parsed.header.rawSize) throw new Error("LMENC01 plaintext overflow");
+              controller.enqueue(plain);
               return;
             }
           }
@@ -250,8 +264,94 @@ export function decryptLmencStream(
           if (done) {
             if (!parsed) throw new Error("Truncated LMENC01 stream header");
             if (pending.length > 0) {
-              controller.enqueue(decryptLmencBlock(parsed.key, blockIndex++, pending));
+              const plain = decryptLmencBlock(parsed.key, blockIndex++, pending);
+              emitted += plain.length;
               pending = Buffer.alloc(0);
+              if (emitted !== parsed.header.rawSize) throw new Error("LMENC01 plaintext size mismatch");
+              controller.enqueue(plain);
+            } else if (emitted !== parsed.header.rawSize) {
+              throw new Error("LMENC01 stream truncated before rawSize");
+            }
+            controller.close();
+            return;
+          }
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      void reader.cancel(reason);
+    },
+  });
+}
+
+/**
+ * Compute encrypted byte span covering plaintext `[start, end]` (inclusive) so
+ * HTTP `206 Partial Content` seeking works on `LMENC01` files in constant memory.
+ */
+export function lmencEncryptedSpan(
+  meta: { dataOffset: number; rawSize: number; blockSize: number },
+  start: number,
+  end: number
+): { firstBlock: number; lastBlock: number; encStart: number; encEnd: number } {
+  const stride = meta.blockSize + LMENC_BLOCK_OVERHEAD;
+  const firstBlock = Math.floor(start / meta.blockSize);
+  const lastBlock = Math.floor(end / meta.blockSize);
+  const encStart = meta.dataOffset + firstBlock * stride;
+  const totalEnc = lmencCiphertextSize(meta.dataOffset, meta.rawSize, meta.blockSize);
+  const encEnd = Math.min(totalEnc - 1, meta.dataOffset + (lastBlock + 1) * stride - 1);
+  return { firstBlock, lastBlock, encStart, encEnd };
+}
+
+/** Decrypt an upstream stream covering `[firstBlock..lastBlock]`, slicing exact plaintext `[start..end]`. */
+export function decryptLmencRangeStream(
+  upstream: ReadableStream<Uint8Array>,
+  key: Buffer,
+  blockSize: number,
+  firstBlock: number,
+  start: number,
+  end: number
+): ReadableStream<Uint8Array> {
+  const reader = upstream.getReader();
+  const stride = blockSize + LMENC_BLOCK_OVERHEAD;
+  let pending: Buffer = Buffer.alloc(0);
+  let blockIdx = firstBlock;
+
+  const sliceBlock = (idx: number, plain: Buffer): Buffer | null => {
+    const bStart = idx * blockSize;
+    const bEnd = bStart + plain.length - 1;
+    if (bEnd < start || bStart > end) return null;
+    const s = Math.max(0, start - bStart);
+    const e = Math.min(plain.length, end - bStart + 1);
+    return e > s ? plain.subarray(s, e) : null;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (pending.length >= stride) {
+            const frame = pending.subarray(0, stride);
+            pending = pending.subarray(stride);
+            const idx = blockIdx++;
+            const out = sliceBlock(idx, decryptLmencBlock(key, idx, frame));
+            if (out) {
+              controller.enqueue(out);
+              return;
+            }
+            continue;
+          }
+          const { done, value } = await reader.read();
+          if (value && value.byteLength > 0) {
+            pending = pending.length ? Buffer.concat([pending, Buffer.from(value)]) : Buffer.from(value);
+          }
+          if (done) {
+            if (pending.length > 0) {
+              const idx = blockIdx++;
+              const out = sliceBlock(idx, decryptLmencBlock(key, idx, pending));
+              pending = Buffer.alloc(0);
+              if (out) controller.enqueue(out);
             }
             controller.close();
             return;

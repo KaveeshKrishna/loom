@@ -114,7 +114,14 @@ pub enum Message {
     OpenTransfers,
     OpenSettings,
     #[serde(rename_all = "camelCase")]
-    SetLocation { path: Option<String>, can_write: bool },
+    SetLocation {
+        path: Option<String>,
+        can_write: bool,
+        #[serde(default)]
+        drive_account_id: Option<String>,
+        #[serde(default)]
+        folder_id: Option<String>,
+    },
     SignedOut,
     Ready,
     /// A line for the app's log (the page reporting a problem)
@@ -385,7 +392,7 @@ mod tests {
         assert!(matches!(m, Message::UploadDropped { ref dest_dir, ref items } if dest_dir == "A" && items.len() == 2 && items[0].kind == "folder"));
         assert!(matches!(parse(&wire(r#"{"type":"openTransfers","id":3}"#)).unwrap(), (Some(3), Message::OpenTransfers)));
         assert!(matches!(parse(&wire(r#"{"type":"openSettings","id":4}"#)).unwrap(), (Some(4), Message::OpenSettings)));
-        assert!(matches!(parse(&wire(r#"{"type":"setLocation","path":null,"canWrite":false}"#)).unwrap(), (None, Message::SetLocation { path: None, can_write: false })));
+        assert!(matches!(parse(&wire(r#"{"type":"setLocation","path":null,"canWrite":false}"#)).unwrap(), (None, Message::SetLocation { path: None, can_write: false, .. })));
         assert!(matches!(parse(&wire(r#"{"type":"signedOut"}"#)).unwrap(), (None, Message::SignedOut)));
         assert!(matches!(parse(&wire(r#"{"type":"ready"}"#)).unwrap(), (None, Message::Ready)));
         assert!(matches!(parse(&wire(r#"{"type":"log","level":"error","message":"x"}"#)).unwrap(), (None, Message::Log { .. })));

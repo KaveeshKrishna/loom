@@ -2,9 +2,11 @@
 
 /** Settings → Google Drive Hygiene card: cache usage & unfinished upload sessions. */
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { Trash2, RefreshCw } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { toast } from "@/components/ui/Toaster";
+import { dialogs } from "@/components/ui/Dialog";
 
 export function DriveHygieneCard() {
   const [info, setInfo] = useState<{ cacheBytes: string; sessionCount: number } | null>(null);
@@ -20,6 +22,16 @@ export function DriveHygieneCard() {
   useEffect(load, [load]);
 
   const purge = async (target: "sessions" | "cache") => {
+    const ok = await dialogs.confirm({
+      title: target === "cache" ? "Clear Google Drive cache?" : "Purge stale Drive upload sessions?",
+      message:
+        target === "cache"
+          ? "Stops active Drive video transcodes and deletes cached Drive thumbnails & HLS segments (they regenerate on demand)."
+          : "Aborts FAILED, CANCELLED, and idle (>1h) upload sessions on Google Drive and clears their DB rows. Active uploads are left untouched.",
+      confirmLabel: target === "cache" ? "Clear Cache" : "Purge Sessions",
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(true);
     try {
       const r = await fetch(`/api/gdrive/hygiene?target=${target}`, { method: "DELETE" });
@@ -37,14 +49,15 @@ export function DriveHygieneCard() {
   if (!info) return null;
   return (
     <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
-      <div className="flex items-center justify-between">
+      <div className="flex items-start justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold">Drive Cache &amp; Unfinished Sessions</h3>
           <p className="text-xs text-[hsl(var(--muted-foreground))]">
-            Aborted sessions automatically call Google&apos;s <code>DELETE</code> endpoint so zero hidden buffers linger on Drive. Unfinished sessions expire automatically after 24 hours.
+            Aborted sessions automatically call Google&apos;s <code>DELETE</code> endpoint so zero hidden buffers linger on Drive. Unfinished sessions expire automatically after 24 hours.{" "}
+            <Link href="/settings?tab=storage" className="underline hover:text-[hsl(var(--foreground))]">Local SSD storage</Link>
           </p>
         </div>
-        <button onClick={load} className="p-1.5 rounded border hover:bg-[hsl(var(--accent))]" title="Refresh"><RefreshCw size={13} /></button>
+        <button onClick={load} className="p-1.5 rounded border hover:bg-[hsl(var(--accent))] shrink-0" title="Refresh" aria-label="Refresh"><RefreshCw size={13} /></button>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
         <div className="p-3 rounded-lg bg-[hsl(var(--accent)/0.4)] border flex items-center justify-between gap-2">

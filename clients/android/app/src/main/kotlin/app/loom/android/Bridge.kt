@@ -38,7 +38,12 @@ sealed interface PageRequest {
     data class Download(val items: List<Triple<String, String, Boolean>>, val zip: Boolean) : PageRequest
     data object OpenTransfers : PageRequest
     data object OpenSettings : PageRequest
-    data class SetLocation(val path: String?, val canWrite: Boolean) : PageRequest
+    data class SetLocation(
+        val path: String?,
+        val canWrite: Boolean,
+        val driveAccountId: String? = null,
+        val folderId: String? = null,
+    ) : PageRequest
     data object SignedOut : PageRequest
 }
 
@@ -125,7 +130,12 @@ class Bridge(private val web: WebView, private val origin: String, private val h
             )
             "openTransfers" -> PageRequest.OpenTransfers
             "openSettings" -> PageRequest.OpenSettings
-            "setLocation" -> PageRequest.SetLocation(o.s("path"), o["canWrite"]?.jsonPrimitive?.booleanOrNull == true)
+            "setLocation" -> PageRequest.SetLocation(
+                o.s("path"),
+                o["canWrite"]?.jsonPrimitive?.booleanOrNull == true,
+                o.s("driveAccountId"),
+                o.s("folderId"),
+            )
             "signedOut" -> PageRequest.SignedOut
             "ready" -> {
                 ready = true

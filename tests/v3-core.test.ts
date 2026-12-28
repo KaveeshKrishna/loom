@@ -13,7 +13,7 @@
  *  - Standalone bare-metal disaster recovery script round-trip check
  *
  * Run inside node:22-alpine (with built-in zstd):
- *   docker run --rm -v /srv/apps/loom:/repo -w /repo node:22-alpine /repo/scanner/node_modules/.bin/tsx tests/v3-core.test.ts
+ *   docker run --rm -v "$(pwd)":/repo -w /repo node:22-alpine /repo/scanner/node_modules/.bin/tsx tests/v3-core.test.ts
  */
 
 import assert from "node:assert/strict";

@@ -38,31 +38,39 @@ export const POST = route(async (req) => {
   if (existing) throw conflict(`Category "${name}" already exists`);
 
   const defaults = parseCategoryDefaults(body, true);
-  const category = await prisma.$transaction(async (tx) => {
-    const c = await tx.userCategory.create({
-      data: {
-        name,
-        slug,
-        color,
-        description,
-        isSystem: false,
-        defaultCanWrite: defaults.defaultCanWrite ?? true,
-        defaultCanDelete: defaults.defaultCanDelete ?? true,
-        defaultCanShare: defaults.defaultCanShare ?? false,
-        defaultCanAccessGD: defaults.defaultCanAccessGD ?? false,
-        defaultCanAddGD: defaults.defaultCanAddGD ?? false,
-        defaultQuotaBytes: defaults.defaultQuotaBytes ?? null,
-      },
+  let category;
+  try {
+    category = await prisma.$transaction(async (tx) => {
+      const c = await tx.userCategory.create({
+        data: {
+          name,
+          slug,
+          color,
+          description,
+          isSystem: false,
+          defaultCanWrite: defaults.defaultCanWrite ?? true,
+          defaultCanDelete: defaults.defaultCanDelete ?? true,
+          defaultCanShare: defaults.defaultCanShare ?? false,
+          defaultCanAccessGD: defaults.defaultCanAccessGD ?? false,
+          defaultCanAddGD: defaults.defaultCanAddGD ?? false,
+          defaultQuotaBytes: defaults.defaultQuotaBytes ?? null,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          userId: owner.id,
+          action: "USER_CATEGORY_CREATED",
+          details: { categoryId: c.id, name: c.name, slug: c.slug, color: c.color },
+        },
+      });
+      return c;
     });
-    await tx.auditLog.create({
-      data: {
-        userId: owner.id,
-        action: "USER_CATEGORY_CREATED",
-        details: { categoryId: c.id, name: c.name, slug: c.slug, color: c.color },
-      },
-    });
-    return c;
-  });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2002") {
+      throw conflict(`Category "${name}" already exists`);
+    }
+    throw err;
+  }
 
   return NextResponse.json(toJson({ category: { ...category, userCount: 0 } }), { status: 201 });
 });

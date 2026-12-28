@@ -5,6 +5,7 @@
  */
 import { NextResponse } from "next/server";
 import { route, requireUser, readJson, badRequest, forbidden, toJson } from "@/lib/http";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 import { getUserScope } from "@/lib/scope";
 import { prisma } from "@/lib/prisma";
 import { trashItem, emptyTrash } from "@/lib/file-ops";
@@ -58,6 +59,7 @@ export const GET = route(async () => {
 });
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const { paths } = await readJson<{ paths?: unknown }>(req);
   if (!Array.isArray(paths) || paths.length === 0) throw badRequest("No paths provided");
@@ -78,6 +80,7 @@ export const POST = route(async (req) => {
 });
 
 export const DELETE = route(async () => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   const result = await emptyTrash(user, scope.acl);

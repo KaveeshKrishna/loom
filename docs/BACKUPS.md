@@ -11,12 +11,13 @@ BitTorrent is built for live peer-to-peer distribution — Google Drive is passi
 3. **Smart lossless compression (`zstd`):** Compresses compressible files (text, code, logs, SQL, PDFs, Office docs, RAW/BMP/WAV) losslessly using Node 22's built-in Zstandard codec. Already-compressed media (`MP4`, `HEVC`, `JPEG`, `HEIC`, `PNG`, `ZIP`, etc.) is detected via extension + entropy sampling and stored uncompressed inside packs to avoid wasting CPU. Restores are always **100% bit-for-bit identical** (SHA-256 verified).
 4. **AEAD encryption (`AES-256-GCM`):** Enabled by default. Every chunk is encrypted with a random 12-byte nonce using a repository Data Encryption Key (DEK) wrapped by your Recovery Key (and optionally server-managed for unattended scheduled runs).
 5. **Immutable ~64 MiB pack files:** Bundles small chunks together to drastically reduce Google Drive API calls. Large files (even 50 GB+ videos exceeding any single 15 GB account) automatically span multiple packs across multiple Drive accounts.
-6. **Configurable redundancy & anti-correlation:**
-   - **None (1×):** 0% overhead, maximum usable capacity. Includes a **Loss Impact Analyzer** listing exact affected files per account.
-   - **XOR Parity (`k+1`, default):** 12.5%–25% overhead. Pure Node bitwise XOR; survives the complete loss of **any 1 account** per stripe.
-   - **Reed-Solomon (`k+m`, e.g. `4+2` or `6+2`):** 33%–50% overhead. Pure-TS Cauchy GF(2⁸) erasure coding; survives **any `m` simultaneous account losses** per stripe.
-   - **Mirror 2×:** 100% overhead. Every pack stored on 2 distinct accounts; fastest failover.
+6. **Configurable redundancy & anti-correlation (minimum Drives per vault):**
+   - **None (1× — min 1 Drive):** 0% overhead, maximum usable capacity. Includes a **Loss Impact Analyzer** listing exact affected files per account.
+   - **Mirror 2× (min 2 Drives):** 100% overhead. Every pack stored on 2 distinct accounts; fastest failover.
+   - **XOR Parity (`k+1`, default — min `k+1` Drives):** 12.5%–25% overhead. Pure Node bitwise XOR; survives the complete loss of **any 1 account** per stripe.
+   - **Reed-Solomon (`k+m`, e.g. `4+2` or `6+2` — min `k+m` Drives):** 33%–50% overhead. Pure-TS Cauchy GF(2⁸) erasure coding; survives **any `m` simultaneous account losses** per stripe.
    - No two shards/copies of the same stripe are ever placed on the same Google Drive account.
+   - Each Vault has its **own independent Recovery Key** (all policies inside that Vault share that Vault's key).
 7. **Disaster-recovery manifest quorum:** Encrypted snapshot manifests are mirrored into `.loom-backup/repo-<id>/` across up to 3 distinct Drive accounts.
 
 ## Protecting Your Everyday Gmail Space
@@ -30,12 +31,14 @@ If an account's headroom drops below the required pack size, LoomVault skips it 
 
 ## Maintenance, Draining & Safe Disconnect
 
-- **Verify:** Fast check that every pack exists on Drive with matching size and `md5Checksum`.
-- **Deep Scrub:** Downloads and verifies pack integrity.
-- **Repair:** Reconstructs missing/corrupt shards using Mirror/XOR/Reed-Solomon onto healthy accounts.
-- **Prune & GC:** Applies GFS retention (`retainLast`, daily, weekly, monthly, yearly) while preserving locked snapshots and shared chunks; sweeps unreferenced packs only.
-- **Drain:** Copies every pack off a Drive account onto healthy pool members (respecting stripe distinctness), verifies size, updates DB references, and only then removes old packs.
-- **Disconnect guard:** Disconnecting a Google Drive account holding active backup packs is blocked (`409`) until drained.
+- **Verify:** Fast check that every pack exists on Drive with matching size and `md5Checksum` (transient network/auth errors report `inconclusive` instead of falsely degrading stripes).
+- **Deep Scrub:** Downloads and verifies pack integrity, decrypting and checking chunk SHA-256 digests.
+- **Repair:** Reconstructs missing/corrupt shards using Mirror/XOR/Reed-Solomon onto healthy accounts, removing corrupt copies cleanly.
+- **Prune & GC:** Applies GFS retention (`retainLast`, daily, weekly, monthly, yearly) while preserving locked snapshots and shared chunks; stripe-aware GC sweeps unreferenced `DATA`, `PARITY`, `MIRROR`, and manifest files. Individual snapshots can also be deleted directly from the Snapshots tab.
+- **Drain & Member States (`ACTIVE` / `DRAINING` / `OFFLINE`):** Moves every pack off a Drive account onto healthy pool members (respecting stripe distinctness), verifies size, updates DB references, and removes old packs.
+- **Convert Redundancy (`CONVERT`):** Safely downgrades a vault from `MIRROR_2X`/`XOR_PARITY`/`REED_SOLOMON` to `NONE` (cleaning redundant parity/mirror shards) so spare Drives can be drained or removed without losing data, or updates stripe parameters for future backups.
+- **Restore & Auto-Indexing:** Restores either to the original path or a custom destination folder, moves replaced files to Loom Trash, preserves file permissions & directory timestamps, automatically indexes restored `FileNode`s + queues thumbnails, and shows an **Open Restored Folder** link in the Runs tab.
+- **Delete Vault & Disconnect Guard:** Disconnecting a Google Drive account holding active backup packs is blocked (`409`) until drained. Deleting a vault offers an optional checkbox (`?deleteDriveFiles=1`) to wipe `.loom-backup/repo-<id>/` from Drive.
 
 ## Bare-Metal Disaster Recovery (No Server or Database Needed)
 

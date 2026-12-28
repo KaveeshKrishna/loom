@@ -8,6 +8,7 @@ import { join } from "path";
 import {
   prisma,
   log,
+  MEDIA_ROOT,
   CACHE_ROOT,
   THUMB_DIR,
   PREVIEW_DIR,
@@ -21,6 +22,51 @@ import { abortResumableUpload, decryptGDriveSecret } from "./backup/gdrive.js";
 
 const DAY = 86_400_000;
 const AUDIT_RETENTION_DAYS = Math.max(1, parseInt(process.env.LOOM_AUDIT_RETENTION_DAYS ?? "180", 10) || 180);
+const GDRIVE_CACHE_MAX_BYTES = Math.max(1, Number(process.env.LOOM_GDRIVE_CACHE_MAX_GB ?? "10") || 10) * 1024 ** 3;
+
+async function canTouchMediaSafely(): Promise<boolean> {
+  const maint = await prisma.systemStatus.findUnique({ where: { key: "storage_maintenance" } }).catch(() => null);
+  if (maint?.value === "true") return false;
+  const entries = await readdir(MEDIA_ROOT).catch(() => null);
+  if (!entries) return false;
+  const realCount = entries.filter((n) => n !== "." && n !== ".." && n !== ".tmp-upload" && n !== ".LoomTrash").length;
+  if (realCount === 0) {
+    const indexed = await prisma.fileNode.count({ where: { inTrash: false, type: "FILE" } }).catch(() => 0);
+    if (indexed > 0) return false;
+  }
+  return true;
+}
+
+async function evictDriveCacheIfOverLimit(): Promise<void> {
+  const base = join(CACHE_ROOT, "gdrive");
+  const files: { path: string; size: number; mtimeMs: number }[] = [];
+  let total = 0;
+  const walk = async (dir: string) => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        // Never evict cached account avatars under LRU pressure (tiny 96x96 WebP).
+        if (dir === base && e.name === "avatars") continue;
+        await walk(full);
+      } else if (e.isFile()) {
+        const st = await stat(full).catch(() => null);
+        if (st) {
+          total += st.size;
+          files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+  };
+  await walk(base);
+  if (total <= GDRIVE_CACHE_MAX_BYTES) return;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (const f of files) {
+    if (total <= GDRIVE_CACHE_MAX_BYTES * 0.9) break;
+    await unlink(f.path).catch(() => {});
+    total -= f.size;
+  }
+}
 
 /** Permanently delete trash items older than their expiry (15 days by default). */
 export async function expireTrash(): Promise<number> {
@@ -176,18 +222,29 @@ export async function pruneHistory() {
           { status: "CANCELLED", updatedAt: { lt: new Date(now - 3_600_000) } },
         ],
       },
-      select: { id: true, driveAccountId: true, status: true, resumableUriEnc: true },
+      select: { id: true, driveAccountId: true, status: true, encrypted: true, resumableUriEnc: true },
     })
     .catch(() => []);
   for (const ds of staleDriveSessions) {
     if (ds.status !== "COMPLETED") {
-      const uri = decryptGDriveSecret(ds.resumableUriEnc, "gdrive-resumable-uri");
-      if (uri) await abortResumableUpload(ds.driveAccountId, uri).catch(() => {});
+      const raw = decryptGDriveSecret(ds.resumableUriEnc, "gdrive-resumable-uri");
+      if (raw) {
+        let uri: string | null = raw;
+        if (ds.encrypted) {
+          try {
+            const parsed = JSON.parse(raw) as { uri?: string };
+            uri = typeof parsed?.uri === "string" ? parsed.uri : null;
+          } catch {
+            uri = null;
+          }
+        }
+        if (uri) await abortResumableUpload(ds.driveAccountId, uri).catch(() => {});
+      }
     }
     await prisma.gDriveUploadSession.deleteMany({ where: { id: ds.id } }).catch(() => {});
   }
   await prisma.gDriveBatchArtifact.deleteMany({ where: { createdAt: { lt: new Date(now - 7 * DAY) } } }).catch(() => {});
-  // Purge /cache/gdrive/{thumbs,videos}/ folders for deleted Drive accounts
+  // Purge /cache/gdrive/{thumbs,videos,avatars}/ entries for deleted Drive accounts
   const validDriveIds = new Set((await prisma.googleDriveAccount.findMany({ select: { id: true } })).map((a) => a.id));
   for (const sub of ["thumbs", "videos"]) {
     const base = join(CACHE_ROOT, "gdrive", sub);
@@ -197,12 +254,24 @@ export async function pruneHistory() {
       }
     }
   }
+  const avatarBase = join(CACHE_ROOT, "gdrive", "avatars");
+  for (const f of await readdir(avatarBase).catch(() => [] as string[])) {
+    const accId = f.replace(/\.webp$/i, "");
+    if (!validDriveIds.has(accId)) {
+      await unlink(join(avatarBase, f)).catch(() => {});
+    }
+  }
+  await evictDriveCacheIfOverLimit().catch(() => {});
 }
 
 export async function runMaintenance() {
   try {
-    await expireTrash();
-    await purgeUploads();
+    if (await canTouchMediaSafely()) {
+      await expireTrash();
+      await purgeUploads();
+    } else {
+      log("INFO", "Skipping SSD trash/upload maintenance while maintenance mode is active or media drive is unavailable");
+    }
     await pruneHistory();
   } catch (err) {
     log("ERROR", "Maintenance failed", { error: String(err) });

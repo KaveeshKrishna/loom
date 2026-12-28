@@ -3,11 +3,67 @@
  * scheduled `backup_policies`, and monitors Drive health / Gmail reserve alerts.
  */
 
+import { Prisma } from "@prisma/client";
 import { prisma, log } from "../common.js";
 import { runBackupJob } from "./engine.js";
 
 const ACTIVE_UPLOAD_WINDOW_MS = 20_000;
 const STALE_ACCOUNT_DAYS = 150; // warn before Google's 6-month inactivity rule
+
+function computeNextRunAt(
+  scheduleMode: "MANUAL" | "INTERVAL" | "CRON",
+  opts: { intervalHours?: number | null; cronExpr?: string | null; from?: Date }
+): Date | null {
+  const base = opts.from ?? new Date();
+  if (scheduleMode === "MANUAL") return null;
+  if (scheduleMode === "INTERVAL") {
+    const hrs = Math.max(1, Math.min(24 * 365, opts.intervalHours ?? 24));
+    return new Date(base.getTime() + hrs * 3_600_000);
+  }
+  const fields = (opts.cronExpr ?? "").trim().split(/\s+/);
+  if (fields.length !== 5) return new Date(base.getTime() + 24 * 3_600_000);
+  const matchField = (field: string, value: number, min: number, max: number): boolean => {
+    if (field === "*") return true;
+    for (const part of field.split(",")) {
+      const [range, stepStr] = part.split("/");
+      const step = stepStr ? Math.max(1, parseInt(stepStr, 10) || 1) : 1;
+      if (range === "*") {
+        if ((value - min) % step === 0) return true;
+        continue;
+      }
+      const [loS, hiS] = range.split("-");
+      const lo = parseInt(loS, 10);
+      const hi = hiS !== undefined ? parseInt(hiS, 10) : lo;
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+      if (value >= Math.max(min, lo) && value <= Math.min(max, hi) && (value - lo) % step === 0) return true;
+    }
+    return false;
+  };
+  const cand = new Date(base.getTime() + 60_000);
+  cand.setUTCSeconds(0, 0);
+  const limit = base.getTime() + 366 * 86_400_000;
+  while (cand.getTime() <= limit) {
+    if (
+      matchField(fields[3], cand.getUTCMonth() + 1, 1, 12) &&
+      matchField(fields[2], cand.getUTCDate(), 1, 31) &&
+      matchField(fields[4], cand.getUTCDay(), 0, 6) &&
+      matchField(fields[1], cand.getUTCHours(), 0, 23) &&
+      matchField(fields[0], cand.getUTCMinutes(), 0, 59)
+    ) {
+      return cand;
+    }
+    cand.setUTCMinutes(cand.getUTCMinutes() + 1);
+  }
+  return new Date(base.getTime() + 24 * 3_600_000);
+}
+
+function scrubRunPayload(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== "object") return {};
+  const copy = { ...(payload as Record<string, unknown>) };
+  delete copy.passphrase;
+  delete copy.passphraseEnc;
+  return copy;
+}
 
 function isInsideQuietHours(now: Date, start?: string | null, end?: string | null): boolean {
   if (!start || !end) return false;
@@ -18,7 +74,7 @@ function isInsideQuietHours(now: Date, start?: string | null, end?: string | nul
   const a = parse(start);
   const b = parse(end);
   if (a === null || b === null || a === b) return false;
-  const cur = now.getHours() * 60 + now.getMinutes();
+  const cur = now.getUTCHours() * 60 + now.getUTCMinutes();
   return a < b ? cur >= a && cur < b : cur >= a || cur < b;
 }
 
@@ -40,12 +96,27 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
 
   try {
     await runBackupJob(run);
+    // Ensure any ephemeral passphrase material is always scrubbed after completion.
+    await prisma.backupRun
+      .update({ where: { id: run.id }, data: { payload: scrubRunPayload(run.payload) as object } })
+      .catch(() => {});
   } catch (err) {
     log("ERROR", `Backup run ${run.id} (${run.kind}) failed`, { error: String(err) });
+    const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { snapshotId: true, payload: true } }).catch(() => null);
+    if (latest?.snapshotId) {
+      await prisma.backupSnapshot
+        .updateMany({ where: { id: latest.snapshotId, status: "BUILDING" }, data: { status: "FAILED", completedAt: new Date() } })
+        .catch(() => {});
+    }
     await prisma.backupRun
       .update({
         where: { id: run.id },
-        data: { status: "FAILED", completedAt: new Date(), error: String((err as Error)?.message ?? err).slice(0, 2000) },
+        data: {
+          status: "FAILED",
+          completedAt: new Date(),
+          payload: scrubRunPayload(latest?.payload ?? run.payload) as object,
+          error: String((err as Error)?.message ?? err).slice(0, 2000),
+        },
       })
       .catch(() => {});
   }
@@ -55,7 +126,11 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
 export async function tickBackupScheduler(): Promise<void> {
   const now = new Date();
   const activeUploads = await prisma.uploadSession.count({
-    where: { updatedAt: { gt: new Date(Date.now() - ACTIVE_UPLOAD_WINDOW_MS) } },
+    where: {
+      result: { equals: Prisma.DbNull },
+      expiresAt: { gt: now },
+      updatedAt: { gt: new Date(Date.now() - ACTIVE_UPLOAD_WINDOW_MS) },
+    },
   });
 
   const due = await prisma.backupPolicy.findMany({
@@ -75,7 +150,11 @@ export async function tickBackupScheduler(): Promise<void> {
     });
     if (alreadyQueued > 0) continue;
 
-    const nextHours = policy.scheduleMode === "INTERVAL" ? Math.max(1, policy.intervalHours ?? 24) : 24;
+    const nextRunAt = computeNextRunAt(policy.scheduleMode, {
+      intervalHours: policy.intervalHours,
+      cronExpr: policy.cronExpr,
+      from: now,
+    });
     await prisma.$transaction([
       prisma.backupRun.create({
         data: {
@@ -88,7 +167,7 @@ export async function tickBackupScheduler(): Promise<void> {
       }),
       prisma.backupPolicy.update({
         where: { id: policy.id },
-        data: { lastRunAt: now, nextRunAt: new Date(now.getTime() + nextHours * 3_600_000) },
+        data: { lastRunAt: now, nextRunAt },
       }),
     ]);
     log("INFO", `Queued scheduled backup for policy "${policy.name}"`);

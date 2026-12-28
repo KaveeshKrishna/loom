@@ -9,8 +9,10 @@ import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { makeDirectory, type MkdirIfExists } from "@/lib/file-ops";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   const { parentPath, name, ifExists, batchId } = await readJson<{

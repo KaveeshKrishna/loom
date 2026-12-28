@@ -18,41 +18,67 @@ export interface SnapshotRef {
   status: string;
 }
 
-/** Match a relative POSIX path against simple glob patterns (`*`, `**`, `?`). */
+/** Match a relative POSIX path against glob patterns (`*`, `**`, `?`) without catastrophic regex backtracking. */
 export function matchesExclude(relPath: string, patterns: string[]): boolean {
-  const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const norm = relPath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
   for (const raw of patterns) {
-    const pat = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    const pat = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
     if (!pat) continue;
-    if (globToRegex(pat).test(norm)) return true;
+    if (globMatch(pat, norm)) return true;
   }
   return false;
 }
 
-function globToRegex(glob: string): RegExp {
-  let re = "^";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === "*" && glob[i + 1] === "*") {
-      if (glob[i + 2] === "/") {
-        re += "(?:.*/)?";
+/** Linear-time/polynomial O(P*S) glob matcher (ReDoS-immune, exact recursive dir boundary). */
+function globMatch(pat: string, str: string): boolean {
+  type Tok = { k: "dir" | "any" | "star" | "q" } | { k: "ch"; c: string };
+  const toks: Tok[] = [];
+  for (let i = 0; i < pat.length; i++) {
+    if (pat[i] === "*" && pat[i + 1] === "*") {
+      if (pat[i + 2] === "/") {
+        toks.push({ k: "dir" });
         i += 2;
       } else {
-        re += ".*";
+        toks.push({ k: "any" });
         i += 1;
       }
-    } else if (c === "*") {
-      re += "[^/]*";
-    } else if (c === "?") {
-      re += "[^/]";
-    } else if (".+^${}()|[]\\".includes(c)) {
-      re += "\\" + c;
+    } else if (pat[i] === "*") {
+      toks.push({ k: "star" });
+    } else if (pat[i] === "?") {
+      toks.push({ k: "q" });
     } else {
-      re += c;
+      toks.push({ k: "ch", c: pat[i] });
     }
   }
-  re += "$";
-  return new RegExp(re, "i");
+  const n = str.length;
+  const memo = new Map<number, boolean>();
+  const dp = (ti: number, si: number): boolean => {
+    if (ti === toks.length) return si === n;
+    const key = ti * (n + 1) + si;
+    const hit = memo.get(key);
+    if (hit !== undefined) return hit;
+    const t = toks[ti];
+    let ok = false;
+    if (t.k === "any") {
+      ok = dp(ti + 1, si) || (si < n && dp(ti, si + 1));
+    } else if (t.k === "star") {
+      ok = dp(ti + 1, si) || (si < n && str[si] !== "/" && dp(ti, si + 1));
+    } else if (t.k === "dir") {
+      // Matches empty (at start or after `/`) OR any sequence ending in `/`.
+      if (dp(ti + 1, si)) ok = true;
+      else {
+        const slash = str.indexOf("/", si);
+        if (slash !== -1) ok = dp(ti, slash + 1);
+      }
+    } else if (t.k === "q") {
+      ok = si < n && str[si] !== "/" && dp(ti + 1, si + 1);
+    } else if (t.k === "ch") {
+      ok = si < n && str[si] === t.c && dp(ti + 1, si + 1);
+    }
+    memo.set(key, ok);
+    return ok;
+  };
+  return dp(0, 0);
 }
 
 function bucketKey(d: Date, kind: "day" | "week" | "month" | "year"): string {

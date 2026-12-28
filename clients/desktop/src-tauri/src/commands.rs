@@ -460,7 +460,7 @@ fn pending_upload(a: State<AppRef>) -> Option<PendingUpload> {
 }
 
 #[tauri::command]
-async fn confirm_upload(a: State<'_, AppRef>, dest_dir: String, on_conflict: String) -> R<()> {
+async fn confirm_upload(a: State<'_, AppRef>, dest_dir: String, on_conflict: String, encrypt: Option<bool>) -> R<()> {
     let a = a.inner().clone();
     let paths = {
         let p = a.pending.lock().unwrap();
@@ -469,7 +469,7 @@ async fn confirm_upload(a: State<'_, AppRef>, dest_dir: String, on_conflict: Str
     let policy = OnConflict::parse(&on_conflict).unwrap_or(OnConflict::Ask);
     let n = paths.len();
     let sources = paths.into_iter().map(|p| UploadSource { path: p, relative_path: None, conflict: None }).collect();
-    crate::start_upload(&a, dest_dir.clone(), sources, policy).await?;
+    crate::start_upload(&a, dest_dir.clone(), sources, policy, encrypt.unwrap_or(false)).await?;
     {
         let mut p = a.pending.lock().unwrap();
         p.paths.clear();

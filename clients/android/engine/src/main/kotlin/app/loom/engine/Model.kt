@@ -80,6 +80,8 @@ data class UploadRequest(
     val sources: List<UploadSource>,
     val onConflict: OnConflict,
     val title: String? = null,
+    /** Optional E2E encryption (.lmenc) for direct Google Drive uploads (unchecked by default). */
+    val encrypt: Boolean = false,
 )
 
 data class RemoteEntry(

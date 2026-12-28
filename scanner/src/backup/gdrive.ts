@@ -11,16 +11,25 @@ const DRIVE_API = process.env.LOOM_GDRIVE_API_BASE?.replace(/\/+$/, "") || "http
 const DRIVE_UPLOAD_API = process.env.LOOM_GDRIVE_UPLOAD_BASE?.replace(/\/+$/, "") || "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_TOKEN_URL = process.env.LOOM_GDRIVE_TOKEN_URL || "https://oauth2.googleapis.com/token";
 const ALLOW_TEST_HOSTS = process.env.LOOM_GDRIVE_ALLOW_TEST_HOSTS === "1";
-const USER_AGENT = "LoomVault/3.0.0";
+const USER_AGENT = "LoomVault/3.2.0";
 const DAY_MS = 86_400_000;
 const CHUNK_ALIGN = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB)
 
 function deriveGDriveKey(purpose: string): Buffer {
   const dedicated = process.env.LOOM_GDRIVE_ENCRYPTION_KEY?.trim();
-  const base = dedicated && dedicated.length >= 16
-    ? dedicated
-    : process.env.BETTER_AUTH_SECRET || "development-only-secret-do-not-use-in-production-000";
-  return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(base, "utf8"), Buffer.from("loom-gdrive"), Buffer.from(purpose), 32));
+  if (dedicated && dedicated.length >= 16) {
+    return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(dedicated, "utf8"), Buffer.from("loom-gdrive"), Buffer.from(purpose), 32));
+  }
+  const authSecret = process.env.BETTER_AUTH_SECRET;
+  if (authSecret && authSecret !== "generate_a_long_random_secret_here") {
+    return Buffer.from(crypto.hkdfSync("sha256", Buffer.from(authSecret, "utf8"), Buffer.from("loom-gdrive"), Buffer.from(purpose), 32));
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("LOOM_GDRIVE_ENCRYPTION_KEY or BETTER_AUTH_SECRET must be set in production");
+  }
+  return Buffer.from(
+    crypto.hkdfSync("sha256", Buffer.from("development-only-secret-do-not-use-in-production-000", "utf8"), Buffer.from("loom-gdrive"), Buffer.from(purpose), 32)
+  );
 }
 
 export function encryptGDriveSecret(plain: string, purpose: string): string {
@@ -33,7 +42,10 @@ export function encryptGDriveSecret(plain: string, purpose: string): string {
 export function decryptGDriveSecret(blob: string | null | undefined, purpose: string): string | null {
   if (!blob) return null;
   try {
-    const [iv, tag, enc] = blob.split(".").map((p) => Buffer.from(p, "base64url"));
+    const parts = blob.split(".");
+    if (parts.length !== 3) return null;
+    const [iv, tag, enc] = parts.map((p) => Buffer.from(p, "base64url"));
+    if (iv.length !== 12 || tag.length !== 16) return null;
     const decipher = crypto.createDecipheriv("aes-256-gcm", deriveGDriveKey(purpose), iv);
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
@@ -119,12 +131,13 @@ async function sleep(ms: number) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-async function gdFetch(accountId: string, url: string, init: RequestInit = {}): Promise<Response> {
+async function gdFetch(accountId: string, url: string, init: RequestInit = {}, retry = true): Promise<Response> {
   if (!isAllowedHost(url)) throw new Error(`Blocked non-Google URL: ${url}`);
   let token = await getAccessToken(accountId);
   let refreshed = false;
+  const maxAttempts = retry ? 5 : 1;
 
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${token}`);
     headers.set("User-Agent", USER_AGENT);
@@ -132,6 +145,11 @@ async function gdFetch(accountId: string, url: string, init: RequestInit = {}): 
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
       const next = new URL(res.headers.get("location")!, url).toString();
       if (!isAllowedHost(next)) throw new Error("Blocked non-Google redirect");
+      if (new URL(next).origin !== new URL(url).origin) {
+        const nextHeaders = new Headers(init.headers);
+        nextHeaders.set("User-Agent", USER_AGENT);
+        return fetch(next, { ...init, headers: nextHeaders, redirect: "manual" });
+      }
       url = next;
       continue;
     }
@@ -140,7 +158,7 @@ async function gdFetch(accountId: string, url: string, init: RequestInit = {}): 
       token = await getAccessToken(accountId, true);
       continue;
     }
-    if (attempt < 4 && (res.status === 429 || res.status >= 500)) {
+    if (attempt < maxAttempts - 1 && (res.status === 429 || res.status >= 500)) {
       const ra = Number(res.headers.get("retry-after"));
       const delay = Number.isFinite(ra) && ra > 0 ? Math.min(30_000, ra * 1000) : Math.min(20_000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 500));
       await sleep(delay);
@@ -156,12 +174,18 @@ function escQ(s: string): string {
 }
 
 export async function refreshQuota(accountId: string): Promise<{ limit: bigint | null; usage: bigint }> {
-  const res = await gdFetch(accountId, `${DRIVE_API}/about?fields=storageQuota`);
+  const res = await gdFetch(accountId, `${DRIVE_API}/about?fields=storageQuota,user(photoLink)`);
   if (!res.ok) throw new Error(`Quota refresh failed (${res.status})`);
-  const data = (await res.json()) as { storageQuota?: { limit?: string; usage?: string; usageInDrive?: string; usageInDriveTrash?: string } };
+  const data = (await res.json()) as {
+    storageQuota?: { limit?: string; usage?: string; usageInDrive?: string; usageInDriveTrash?: string };
+    user?: { photoLink?: string };
+  };
   const q = data.storageQuota ?? {};
   const limit = q.limit ? BigInt(q.limit) : null;
   const usage = BigInt(q.usage ?? "0");
+  const photo = typeof data.user?.photoLink === "string" && /^https:\/\/[a-z0-9.-]*googleusercontent\.com\//i.test(data.user.photoLink)
+    ? data.user.photoLink
+    : undefined;
   await prisma.googleDriveAccount.update({
     where: { id: accountId },
     data: {
@@ -171,6 +195,7 @@ export async function refreshQuota(accountId: string): Promise<{ limit: bigint |
       quotaTrashBytes: BigInt(q.usageInDriveTrash ?? "0"),
       quotaUpdatedAt: new Date(),
       lastSuccessAt: new Date(),
+      ...(photo ? { avatarUrl: photo } : {}),
     },
   });
   return { limit, usage };
@@ -262,21 +287,19 @@ export async function uploadPackBuffer(
     throw new Error("Pack upload MD5 integrity mismatch");
   }
 
-  // Record 24h upload bytes and update live quota cache optimistically.
+  // Record 24h upload bytes atomically and update live quota cache.
   const now = new Date();
-  const acc = await prisma.googleDriveAccount.findUnique({ where: { id: accountId }, select: { uploadedBytes24h: true, uploadedWindowResetAt: true, quotaUsedBytes: true } });
-  if (acc) {
-    const expired = !acc.uploadedWindowResetAt || acc.uploadedWindowResetAt.getTime() <= now.getTime();
-    await prisma.googleDriveAccount.update({
-      where: { id: accountId },
-      data: {
-        uploadedBytes24h: expired ? BigInt(data.length) : acc.uploadedBytes24h + BigInt(data.length),
-        uploadedWindowResetAt: expired ? new Date(now.getTime() + DAY_MS) : acc.uploadedWindowResetAt,
-        quotaUsedBytes: (acc.quotaUsedBytes ?? BigInt(0)) + BigInt(data.length),
-        lastSuccessAt: now,
-      },
-    });
-  }
+  const nextReset = new Date(now.getTime() + DAY_MS);
+  const delta = BigInt(data.length);
+  await prisma.$executeRaw`
+    UPDATE "google_drive_accounts"
+    SET
+      "uploadedBytes24h" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${delta} ELSE "uploadedBytes24h" + ${delta} END,
+      "uploadedWindowResetAt" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${nextReset} ELSE "uploadedWindowResetAt" END,
+      "quotaUsedBytes" = CASE WHEN "quotaUsedBytes" IS NULL THEN NULL ELSE "quotaUsedBytes" + ${delta} END,
+      "lastSuccessAt" = ${now}
+    WHERE "id" = ${accountId}
+  `;
 
   return { fileId: uploadedFile.id, md5: uploadedFile.md5Checksum, size: Number(uploadedFile.size ?? data.length) };
 }
@@ -298,7 +321,7 @@ export async function statDrivePack(accountId: string, fileId: string): Promise<
 export async function abortResumableUpload(accountId: string, sessionUri: string): Promise<void> {
   if (!isAllowedHost(sessionUri)) return;
   try {
-    await gdFetch(accountId, sessionUri, { method: "DELETE", signal: AbortSignal.timeout(10_000) });
+    await gdFetch(accountId, sessionUri, { method: "DELETE", signal: AbortSignal.timeout(10_000) }, false);
   } catch {
     /* best-effort cleanup of Google's hidden upload buffer */
   }

@@ -72,7 +72,7 @@ export function Toaster() {
   }, []);
   if (!mounted) return null;
   return createPortal(
-    <div className="fixed z-[200] bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 flex flex-col gap-2 w-[calc(100%-2rem)] max-w-md pointer-events-none" aria-live="polite">
+    <div className="fixed z-[200] bottom-[max(6rem,calc(env(safe-area-inset-bottom)+5rem))] md:bottom-6 left-1/2 -translate-x-1/2 flex flex-col gap-2 w-[calc(100%-2rem)] max-w-md pointer-events-none" aria-live="polite">
       {list.map((t) => (
         <div
           key={t.id}

@@ -617,12 +617,12 @@ pub fn queue_upload_paths(a: &AppRef, paths: Vec<PathBuf>, dest: Option<String>)
     });
 }
 
-pub async fn start_upload(a: &AppRef, dest: String, sources: Vec<UploadSource>, on_conflict: OnConflict) -> Result<(), String> {
+pub async fn start_upload(a: &AppRef, dest: String, sources: Vec<UploadSource>, on_conflict: OnConflict, encrypt: bool) -> Result<(), String> {
     let Some(engine) = a.engine() else { return Err("Not signed in".into()) };
     if sources.is_empty() {
         return Ok(());
     }
-    engine.upload(UploadRequest { dest_dir: dest.clone(), sources, on_conflict, title: None }).await.map_err(|e| e.to_string())?;
+    engine.upload(UploadRequest { dest_dir: dest.clone(), sources, on_conflict, title: None, encrypt }).await.map_err(|e| e.to_string())?;
     let mut c = a.config.lock().unwrap();
     c.remember_destination(&dest);
     c.save(&a.config_path);
@@ -672,7 +672,7 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                     let a2 = a.clone();
                     tauri::async_runtime::spawn(async move {
                         let n = sources.len();
-                        match start_upload(&a2, dest_dir.clone(), sources, OnConflict::KeepBoth).await {
+                        match start_upload(&a2, dest_dir.clone(), sources, OnConflict::KeepBoth, false).await {
                             Ok(()) => page_toast(&a2, "info", &uploading_text(n, &dest_dir), true),
                             Err(e) => {
                                 tracing::warn!("upload from the page failed: {e}");
@@ -700,7 +700,7 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                 tauri::async_runtime::spawn(async move {
                     let n = paths.len();
                     let sources = paths.into_iter().map(|p| UploadSource { path: PathBuf::from(p), relative_path: None, conflict: None }).collect();
-                    match start_upload(&a2, dest_dir.clone(), sources, OnConflict::Ask).await {
+                    match start_upload(&a2, dest_dir.clone(), sources, OnConflict::Ask, false).await {
                         Ok(()) => page_toast(&a2, "info", &uploading_text(n, &dest_dir), true),
                         Err(e) => {
                             tracing::warn!("upload of dropped items failed: {e}");
@@ -718,7 +718,7 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                     tauri::async_runtime::spawn(async move {
                         let n = picked.len();
                         let sources = picked.into_iter().map(|p| UploadSource { path: p, relative_path: None, conflict: None }).collect();
-                        match start_upload(&a3, dest.clone(), sources, OnConflict::Ask).await {
+                        match start_upload(&a3, dest.clone(), sources, OnConflict::Ask, false).await {
                             Ok(()) => page_toast(&a3, "info", &uploading_text(n, &dest), true),
                             Err(e) => {
                                 tracing::warn!("upload failed: {e}");
@@ -762,11 +762,17 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                 show_transfers_async(&a, true).await;
                 Ok(serde_json::Value::Null)
             }
-            Message::SetLocation { path, can_write } => {
-                if path.is_some() {
-                    a.last_folder.lock().unwrap().clone_from(&path);
+            Message::SetLocation { path, can_write, drive_account_id, folder_id } => {
+                if let Some(acc_id) = drive_account_id.filter(|s| !s.is_empty()) {
+                    let fid = folder_id.filter(|s| !s.is_empty()).unwrap_or_else(|| "root".to_string());
+                    let uri = format!("gdrive://{acc_id}/{fid}");
+                    *a.location.lock().unwrap() = if can_write { Some(uri) } else { None };
+                } else {
+                    if path.is_some() {
+                        a.last_folder.lock().unwrap().clone_from(&path);
+                    }
+                    *a.location.lock().unwrap() = if can_write { path } else { None };
                 }
-                *a.location.lock().unwrap() = if can_write { path } else { None };
                 Ok(serde_json::Value::Null)
             }
             Message::SignedOut => {

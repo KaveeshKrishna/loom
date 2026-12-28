@@ -371,9 +371,19 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
                 when (val s = screen) {
                     Screen.Transfers -> TransfersScreen(e, wide, onBack = { screen = Screen.Loom; w.triggerRefresh() }, onShowInLoom = { screen = Screen.Loom; w.openFolder(it) })
                     Screen.Settings -> SettingsScreen(app, onBack = { screen = Screen.Loom }, onSignOut = ::signOut)
-                    is Screen.Destination -> DestinationPicker(e, app.config.lastFolder, Format.items(s.uris.size), accountCanWrite = app.config.canWrite, onCancel = { screen = Screen.Loom }) { dest ->
+                    is Screen.Destination -> DestinationPicker(
+                        e,
+                        location?.first?.takeIf { it.startsWith("gdrive://") } ?: app.config.lastFolder,
+                        Format.items(s.uris.size),
+                        accountCanWrite = app.config.canWrite,
+                        onCancel = { screen = Screen.Loom },
+                        onPickWithOptions = { dest, encrypt ->
+                            screen = Screen.Loom
+                            upload(dest, s.uris.map { UploadSource(it.toString()) }, s.uris.size, encrypt = encrypt)
+                        },
+                    ) { dest ->
                         screen = Screen.Loom
-                        upload(dest, s.uris.map { UploadSource(it.toString()) }, s.uris.size)
+                        upload(dest, s.uris.map { UploadSource(it.toString()) }, s.uris.size, encrypt = false)
                     }
                     else -> {}
                 }
@@ -422,8 +432,14 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
             PageRequest.OpenTransfers -> screen = Screen.Transfers
             PageRequest.OpenSettings -> screen = Screen.Settings
             is PageRequest.SetLocation -> {
-                location = r.path?.let { it to r.canWrite }
-                if (r.path != null && r.canWrite) app.config.lastFolder = r.path
+                val acc = r.driveAccountId?.takeIf { it.isNotBlank() }
+                if (acc != null) {
+                    val fid = r.folderId?.takeIf { it.isNotBlank() } ?: "root"
+                    location = "gdrive://$acc/$fid" to r.canWrite
+                } else {
+                    location = r.path?.let { it to r.canWrite }
+                    if (r.path != null && r.canWrite) app.config.lastFolder = r.path
+                }
             }
             PageRequest.SignedOut -> signOut()
         }
@@ -439,11 +455,11 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         }
     }
 
-    private fun upload(dest: String, sources: List<UploadSource>, files: Int?) {
+    private fun upload(dest: String, sources: List<UploadSource>, files: Int?, encrypt: Boolean = false) {
         val e = app.engine.value ?: return
-        e.upload(UploadRequest(dest, sources, OnConflict.Ask))
+        e.upload(UploadRequest(dest, sources, OnConflict.Ask, encrypt = encrypt))
         KeepAlive.ensure(this)
-        val where = dest.substringAfterLast('/').ifEmpty { "Loom" }
+        val where = if (dest.startsWith("gdrive://")) "Google Drive" else dest.substringAfterLast('/').ifEmpty { "Loom" }
         val what = if (files == null) "the folder" else Format.items(files)
         web?.bridge?.toast("Uploading $what to $where", action = "transfers") ?: toast("Uploading $what to $where")
         if (!app.config.batteryAsked) {

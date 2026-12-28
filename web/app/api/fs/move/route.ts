@@ -12,8 +12,10 @@ import { NextResponse } from "next/server";
 import { route, requireUser, readJson } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { validateTransfer, runTransfer, parseFileAction, parseDecisions } from "@/lib/transfer";
+import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
+  await assertMediaWriteAllowed();
   const user = await requireUser();
   const scope = await getUserScope(user);
   const body = await readJson<{ sourcePaths?: unknown; destDir?: unknown; decisions?: unknown; defaultAction?: unknown; action?: unknown }>(req);

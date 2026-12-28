@@ -21,13 +21,17 @@ export const POST = route<Ctx>(async (req, { params }) => {
   if (!Array.isArray(body.driveAccountIds) || body.driveAccountIds.length === 0) {
     throw badRequest("Select at least one Google Drive account");
   }
-  const keepFreeBytes = BigInt(Math.max(0, Math.round(Number(body.keepFreeGb ?? 3) * 1024 ** 3)));
-  const maxBackupBytes =
-    body.maxBackupGb !== undefined && body.maxBackupGb !== null && body.maxBackupGb !== ""
-      ? BigInt(Math.max(0, Math.round(Number(body.maxBackupGb) * 1024 ** 3)))
-      : null;
+  const keepFreeNum = Number(body.keepFreeGb ?? 3);
+  if (!Number.isFinite(keepFreeNum) || keepFreeNum < 0) throw badRequest("keepFreeGb must be a non-negative number");
+  const keepFreeBytes = BigInt(Math.round(keepFreeNum * 1024 ** 3));
+  let maxBackupBytes: bigint | null = null;
+  if (body.maxBackupGb !== undefined && body.maxBackupGb !== null && body.maxBackupGb !== "") {
+    const n = Number(body.maxBackupGb);
+    if (!Number.isFinite(n) || n < 0) throw badRequest("maxBackupGb must be a non-negative number");
+    maxBackupBytes = BigInt(Math.round(n * 1024 ** 3));
+  }
   const maxBackupPercent =
-    typeof body.maxBackupPercent === "number" && body.maxBackupPercent >= 1 && body.maxBackupPercent <= 100
+    typeof body.maxBackupPercent === "number" && Number.isFinite(body.maxBackupPercent) && body.maxBackupPercent >= 1 && body.maxBackupPercent <= 100
       ? Math.round(body.maxBackupPercent)
       : null;
 
@@ -69,16 +73,26 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
 
   const data: Record<string, unknown> = {};
   if (body.state === "ACTIVE" || body.state === "DRAINING" || body.state === "OFFLINE") data.state = body.state;
-  if (body.keepFreeGb !== undefined) data.keepFreeBytes = BigInt(Math.max(0, Math.round(Number(body.keepFreeGb) * 1024 ** 3)));
+  if (body.keepFreeGb !== undefined) {
+    const n = Number(body.keepFreeGb);
+    if (!Number.isFinite(n) || n < 0) throw badRequest("keepFreeGb must be a non-negative number");
+    data.keepFreeBytes = BigInt(Math.round(n * 1024 ** 3));
+  }
   if (body.maxBackupGb !== undefined) {
-    data.maxBackupBytes =
-      body.maxBackupGb === null || body.maxBackupGb === "" ? null : BigInt(Math.max(0, Math.round(Number(body.maxBackupGb) * 1024 ** 3)));
+    if (body.maxBackupGb === null || body.maxBackupGb === "") data.maxBackupBytes = null;
+    else {
+      const n = Number(body.maxBackupGb);
+      if (!Number.isFinite(n) || n < 0) throw badRequest("maxBackupGb must be a non-negative number");
+      data.maxBackupBytes = BigInt(Math.round(n * 1024 ** 3));
+    }
   }
   if (body.maxBackupPercent !== undefined) {
-    data.maxBackupPercent =
-      body.maxBackupPercent === null || body.maxBackupPercent === ""
-        ? null
-        : Math.max(1, Math.min(100, Math.round(Number(body.maxBackupPercent))));
+    if (body.maxBackupPercent === null || body.maxBackupPercent === "") data.maxBackupPercent = null;
+    else {
+      const n = Number(body.maxBackupPercent);
+      if (!Number.isFinite(n)) throw badRequest("maxBackupPercent must be 1–100");
+      data.maxBackupPercent = Math.max(1, Math.min(100, Math.round(n)));
+    }
   }
   if (typeof body.priority === "number") data.priority = Math.round(body.priority);
 
@@ -95,9 +109,15 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
   const body = await readJson<{ driveAccountId?: unknown }>(req);
   if (typeof body.driveAccountId !== "string") throw badRequest("driveAccountId is required");
 
+  const activeRun = await prisma.backupRun.count({
+    where: { repositoryId: id, status: { in: ["PENDING", "RUNNING"] } },
+  });
+  if (activeRun > 0) {
+    throw conflict("Wait for active backup or maintenance runs to finish before removing a pool member.");
+  }
   const packs = await prisma.backupPack.count({ where: { repositoryId: id, driveAccountId: body.driveAccountId } });
   if (packs > 0) {
-    throw conflict(`Cannot remove this Drive from the pool while it holds ${packs} backup pack(s). Set it to DRAINING and run Drain first.`);
+    throw conflict(`Cannot remove this Drive from the pool while it holds ${packs} backup pack(s). Click Drain first (or downgrade vault redundancy if no spare Drive exists).`);
   }
   await prisma.backupPoolMember.deleteMany({ where: { repositoryId: id, driveAccountId: body.driveAccountId } });
   return NextResponse.json({ success: true });

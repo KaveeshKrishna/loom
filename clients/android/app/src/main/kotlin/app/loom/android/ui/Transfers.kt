@@ -511,7 +511,7 @@ private fun ConflictDialog(engine: Engine, batch: BatchId, onDone: () -> Unit) {
     var list by remember { mutableStateOf(emptyList<ConflictView>()) }
     LaunchedEffect(batch) {
         while (true) {
-            list = withContext(Dispatchers.IO) { engine.conflicts(batch) }
+            list = withContext(Dispatchers.IO) { runCatching { engine.conflicts(batch) }.getOrDefault(emptyList()) }
             if (list.isEmpty()) {
                 onDone()
                 return@LaunchedEffect

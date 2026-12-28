@@ -10,7 +10,15 @@ import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permission
 import { getDriveFile, resolveShortcutIfNeeded, streamDriveMedia } from "@/lib/gdrive/client";
 import { contentDisposition } from "@/lib/send-file";
 import { ensureExportExtension, exportOptionFor, isGoogleWorkspaceFile } from "@/lib/gdrive/names";
-import { decryptLmencStream, isLmencName, LMENC_FIXED_PREFIX } from "@/lib/gdrive/e2e-file";
+import {
+  decryptLmencRangeStream,
+  decryptLmencStream,
+  isLmencName,
+  LMENC_ALIGNED_HEADER_BYTES,
+  LMENC_FIXED_PREFIX,
+  lmencEncryptedSpan,
+  parseLmencHeaderPrefix,
+} from "@/lib/gdrive/e2e-file";
 
 type Ctx = { params: Promise<{ id: string; fileId: string }> };
 
@@ -49,52 +57,35 @@ export const GET = route<Ctx>(async (req, { params }) => {
   const requestedExport = req.nextUrl.searchParams.get("exportMime");
   const exportOpt = isWorkspace ? exportOptionFor(file.mimeType, requestedExport || (isDownload ? undefined : "application/pdf")) : null;
 
-  // Transparently decrypt Loom `LMENC01` (.lmenc) files when requested through Loom.
+  // Transparently decrypt Loom `LMENC01` (.lmenc) files when requested through Loom (supports Range 206 seeking!).
   const isEncryptedLmenc = !exportOpt && isLmencName(file.name) && req.nextUrl.searchParams.get("raw") !== "1";
   if (isEncryptedLmenc) {
     const ctrl = new AbortController();
     req.signal.addEventListener("abort", () => ctrl.abort(), { once: true });
-    const upstream = await streamDriveMedia(id, file.id, { signal: ctrl.signal });
-    if (!upstream.ok || !upstream.body) {
-      return NextResponse.json({ error: "Could not read encrypted file from Google Drive" }, { status: 502 });
+
+    // Read only the header prefix via Range first (constant <= 256 KiB instead of fetching the whole file twice).
+    const hdrRes = await streamDriveMedia(id, file.id, {
+      range: `bytes=0-${LMENC_ALIGNED_HEADER_BYTES - 1}`,
+      signal: ctrl.signal,
+    });
+    if (!hdrRes.ok && hdrRes.status !== 206) {
+      return NextResponse.json({ error: "Could not read encrypted file header from Google Drive" }, { status: 502 });
     }
-    const { parseLmencHeaderPrefix } = await import("@/lib/gdrive/e2e-file");
-    const reader = upstream.body.getReader();
-    let head: Buffer = Buffer.alloc(0);
+    const headBuf = Buffer.from(await hdrRes.arrayBuffer());
     let parsedMeta = null;
-    while (!parsedMeta) {
-      const { done, value } = await reader.read();
-      if (value && value.byteLength > 0) head = head.length ? Buffer.concat([head, Buffer.from(value)]) : Buffer.from(value);
-      if (head.length >= LMENC_FIXED_PREFIX) {
-        try {
-          parsedMeta = parseLmencHeaderPrefix(head);
-        } catch {
-          return NextResponse.json({ error: "Unable to decrypt this .lmenc file (wrong key or corrupted header)." }, { status: 422 });
-        }
+    if (headBuf.length >= LMENC_FIXED_PREFIX) {
+      try {
+        parsedMeta = parseLmencHeaderPrefix(headBuf);
+      } catch {
+        return NextResponse.json({ error: "Unable to decrypt this .lmenc file (wrong key or corrupted header)." }, { status: 422 });
       }
-      if (done) break;
     }
     if (!parsedMeta) {
       return NextResponse.json({ error: "Invalid or truncated .lmenc file." }, { status: 422 });
     }
-    const rebuilt = new ReadableStream<Uint8Array>({
-      start(c) {
-        if (head.length > 0) c.enqueue(head);
-      },
-      async pull(c) {
-        const { done, value } = await reader.read();
-        if (done) {
-          c.close();
-          return;
-        }
-        if (value) c.enqueue(value);
-      },
-      cancel(r) {
-        void reader.cancel(r);
-      },
-    });
-    const plainStream = decryptLmencStream(rebuilt);
+
     const outName = parsedMeta.header.name;
+    const rawSize = parsedMeta.header.rawSize;
     const outMime = parsedMeta.header.mimeType || "application/octet-stream";
     let disp: "inline" | "attachment" = isDownload ? "attachment" : "inline";
     let ct = outMime;
@@ -102,19 +93,77 @@ export const GET = route<Ctx>(async (req, { params }) => {
       if (isTextLike(outMime)) ct = "text/plain; charset=utf-8";
       else disp = "attachment";
     }
-    if (disp === "attachment" && isDownload) ct = "application/octet-stream";
+    if (disp === "attachment") ct = "application/octet-stream";
+
+    if (isDownload) {
+      void prisma.auditLog
+        .create({ data: { userId: user.id, action: "GDRIVE_DOWNLOAD", details: { driveAccountId: id, fileId: file.id, name: outName, encrypted: true } } })
+        .catch(() => {});
+    }
+
+    const baseHeaders: Record<string, string> = {
+      "Content-Type": ct,
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": contentDisposition(disp, outName),
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Cache-Control": "private, no-store",
+      "X-Loom-Encrypted": "lmenc01",
+      "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+    };
+
+    if (rawSize === 0) {
+      return new Response(new Uint8Array(0), { status: 200, headers: { ...baseHeaders, "Content-Length": "0" } });
+    }
+
+    const rangeHdr = req.headers.get("range");
+    if (rangeHdr) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHdr.trim());
+      if (m && (m[1] !== "" || m[2] !== "")) {
+        const start = m[1] === "" ? Math.max(0, rawSize - Number(m[2])) : Number(m[1]);
+        const end = m[1] === "" || m[2] === "" ? rawSize - 1 : Math.min(rawSize - 1, Number(m[2]));
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= rawSize) {
+          return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${rawSize}` } });
+        }
+        const span = lmencEncryptedSpan(
+          { dataOffset: parsedMeta.dataOffset, rawSize, blockSize: parsedMeta.header.blockSize },
+          start,
+          end
+        );
+        const upstream = await streamDriveMedia(id, file.id, {
+          range: `bytes=${span.encStart}-${span.encEnd}`,
+          signal: ctrl.signal,
+        });
+        if ((!upstream.ok && upstream.status !== 206) || !upstream.body) {
+          return NextResponse.json({ error: "Could not stream encrypted file range from Google Drive" }, { status: 502 });
+        }
+        const sliced = decryptLmencRangeStream(
+          upstream.body,
+          parsedMeta.key,
+          parsedMeta.header.blockSize,
+          span.firstBlock,
+          start,
+          end
+        );
+        return new Response(sliced, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "Content-Length": String(end - start + 1),
+            "Content-Range": `bytes ${start}-${end}/${rawSize}`,
+          },
+        });
+      }
+    }
+
+    const upstream = await streamDriveMedia(id, file.id, { signal: ctrl.signal });
+    if (!upstream.ok || !upstream.body) {
+      return NextResponse.json({ error: "Could not read encrypted file from Google Drive" }, { status: 502 });
+    }
+    const plainStream = decryptLmencStream(upstream.body);
     return new Response(plainStream, {
       status: 200,
-      headers: {
-        "Content-Type": ct,
-        "Content-Length": String(parsedMeta.header.rawSize),
-        "Content-Disposition": contentDisposition(disp, outName),
-        "X-Content-Type-Options": "nosniff",
-        "Cross-Origin-Resource-Policy": "same-origin",
-        "Cache-Control": "private, no-store",
-        "X-Loom-Encrypted": "lmenc01",
-        "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
-      },
+      headers: { ...baseHeaders, "Content-Length": String(rawSize) },
     });
   }
 
@@ -127,7 +176,7 @@ export const GET = route<Ctx>(async (req, { params }) => {
     if (isTextLike(detected)) contentType = "text/plain; charset=utf-8";
     else disposition = "attachment";
   }
-  if (disposition === "attachment" && isDownload) contentType = "application/octet-stream";
+  if (disposition === "attachment") contentType = "application/octet-stream";
 
   const ctrl = new AbortController();
   req.signal.addEventListener("abort", () => ctrl.abort(), { once: true });

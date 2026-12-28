@@ -67,6 +67,29 @@ export function SharePage({ token }: { token: string }) {
       .catch(() => setChildren([]));
   }, [info, path, base]);
 
+  useEffect(() => {
+    const pauseAll = () => {
+      document.querySelectorAll("video,audio").forEach((m) => {
+        try {
+          (m as HTMLMediaElement).pause();
+        } catch {
+          /* ignore */
+        }
+      });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && open) setOpen(null);
+    };
+    window.addEventListener("loom-app-hidden", pauseAll);
+    window.addEventListener("pagehide", pauseAll);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("loom-app-hidden", pauseAll);
+      window.removeEventListener("pagehide", pauseAll);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
   const fileUrl = (p: string, download = false) => `${base}/file?path=${encodeURIComponent(p)}${download ? "&download=1" : ""}`;
 
   return (
@@ -161,7 +184,7 @@ export function SharePage({ token }: { token: string }) {
       </footer>
 
       {open && info && (
-        <div className="fixed inset-0 z-50 bg-black flex flex-col" role="dialog" aria-modal="true">
+        <div className="fixed inset-0 z-50 bg-black flex flex-col" role="dialog" aria-modal="true" aria-label={open.name}>
           <div className="flex items-center gap-3 px-4 h-14 text-white">
             <button onClick={() => setOpen(null)} className="p-2 rounded-full hover:bg-white/10" aria-label="Close">
               <X size={20} />

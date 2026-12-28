@@ -15,6 +15,7 @@
  */
 
 import fs from "fs/promises";
+import { createWriteStream } from "fs";
 import path from "path";
 import crypto from "crypto";
 import zlib from "zlib";
@@ -85,45 +86,85 @@ async function main() {
 
   const chunkMap = new Map(manifest.chunks.map((c) => [c.sha256, c]));
   const packFiles = new Map();
-  for (const f of await fs.readdir(packsDir)) {
-    for (const p of manifest.packs) {
-      if (f.includes(p.id) || f.includes(p.driveFileId) || (p.stripeId && f.includes(p.stripeId) && f.includes(`_d${p.shardIndex}.`))) {
+  const dirFiles = await fs.readdir(packsDir);
+  for (const p of manifest.packs) {
+    for (const f of dirFiles) {
+      const matched =
+        f.includes(p.id) ||
+        (p.driveFileId && f.includes(p.driveFileId)) ||
+        (p.stripeId && f.includes(p.stripeId) && (f.includes(`_d${p.shardIndex}.`) || f.includes(`_m.lmvp.${p.shardIndex}`)));
+      if (matched) {
         packFiles.set(p.id, path.join(packsDir, f));
+        break;
       }
     }
   }
+  const outRoot = path.resolve(outDir);
+  await fs.mkdir(outRoot, { recursive: true });
+  const packHandleCache = new Map();
+  const getPackHandle = async (pFile) => {
+    let fh = packHandleCache.get(pFile);
+    if (!fh) {
+      fh = await fs.open(pFile, "r");
+      packHandleCache.set(pFile, fh);
+    }
+    return fh;
+  };
 
   let restored = 0;
-  for (const entry of manifest.entries) {
-    const target = path.join(outDir, entry.relativePath);
-    if (entry.type === "DIRECTORY") {
-      await fs.mkdir(target, { recursive: true });
-      continue;
+  try {
+    for (const entry of manifest.entries) {
+      const rel = String(entry.relativePath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+      const target = path.resolve(outRoot, rel);
+      if (target !== outRoot && !target.startsWith(outRoot + path.sep)) {
+        throw new Error(`Unsafe path rejected in manifest: ${entry.relativePath}`);
+      }
+      if (entry.type === "DIRECTORY") {
+        await fs.mkdir(target, { recursive: true });
+        continue;
+      }
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const ws = createWriteStream(target, { flags: "w" });
+      const hasher = crypto.createHash("sha256");
+      try {
+        for (const ref of entry.chunkHashes || []) {
+          const ch = chunkMap.get(ref.h);
+          if (!ch || !ch.packId) throw new Error(`Missing chunk metadata: ${ref.h}`);
+          const pFile = packFiles.get(ch.packId);
+          if (!pFile) {
+            throw new Error(
+              `Missing pack file for packId ${ch.packId} (note: offline restore reads DATA or MIRROR .lmvp packs directly; download surviving copies from Google Drive first).`
+            );
+          }
+          const fh = await getPackHandle(pFile);
+          let data = Buffer.allocUnsafe(ch.packLength);
+          const { bytesRead } = await fh.read(data, 0, ch.packLength, ch.packOffset);
+          if (bytesRead !== ch.packLength) throw new Error(`Truncated chunk read for ${ref.h}`);
+          if (dek && ch.nonce) data = decryptBlob(data, dek, ch.nonce);
+          const raw = decompress(data, ch.compression);
+          hasher.update(raw);
+          if (!ws.write(raw)) await new Promise((r) => ws.once("drain", r));
+        }
+        await new Promise((resolve, reject) => {
+          ws.on("error", reject);
+          ws.end(() => resolve());
+        });
+      } catch (err) {
+        ws.destroy();
+        await fs.rm(target, { force: true }).catch(() => {});
+        throw err;
+      }
+      const digest = hasher.digest("hex");
+      if (entry.sha256 && digest !== entry.sha256) {
+        await fs.rm(target, { force: true }).catch(() => {});
+        throw new Error(`SHA-256 mismatch on ${entry.relativePath}`);
+      }
+      restored++;
     }
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    const hasher = crypto.createHash("sha256");
-    const parts = [];
-    for (const ref of entry.chunkHashes || []) {
-      const ch = chunkMap.get(ref.h);
-      if (!ch || !ch.packId) throw new Error(`Missing chunk metadata: ${ref.h}`);
-      const pFile = packFiles.get(ch.packId);
-      if (!pFile) throw new Error(`Missing pack file for packId ${ch.packId}`);
-      const pBuf = await fs.readFile(pFile);
-      let data = pBuf.subarray(ch.packOffset, ch.packOffset + ch.packLength);
-      if (dek && ch.nonce) data = decryptBlob(data, dek, ch.nonce);
-      const raw = decompress(data, ch.compression);
-      hasher.update(raw);
-      parts.push(raw);
-    }
-    const full = Buffer.concat(parts);
-    const digest = hasher.digest("hex");
-    if (entry.sha256 && digest !== entry.sha256) {
-      throw new Error(`SHA-256 mismatch on ${entry.relativePath}`);
-    }
-    await fs.writeFile(target, full);
-    restored++;
+  } finally {
+    for (const fh of packHandleCache.values()) await fh.close().catch(() => {});
   }
-  console.log(`Restored ${restored} file(s) successfully into ${outDir}`);
+  console.log(`Restored ${restored} file(s) successfully into ${outRoot}`);
 }
 
 main().catch((err) => {

@@ -26,9 +26,14 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     data.scheduleMode = body.scheduleMode;
     const intervalHours = body.intervalHours !== undefined ? Number(body.intervalHours) : existing.intervalHours;
     const cronExpr = typeof body.cronExpr === "string" ? body.cronExpr : existing.cronExpr;
-    data.intervalHours = intervalHours;
+    data.intervalHours = Number.isFinite(intervalHours) ? intervalHours : existing.intervalHours;
     data.cronExpr = cronExpr;
-    data.nextRunAt = computeNextRunAt(body.scheduleMode, { intervalHours, cronExpr });
+    data.nextRunAt = computeNextRunAt(body.scheduleMode, { intervalHours: data.intervalHours as number | null, cronExpr });
+  } else if (body.enabled === true && !existing.enabled && existing.scheduleMode !== "MANUAL") {
+    data.nextRunAt = computeNextRunAt(existing.scheduleMode, {
+      intervalHours: existing.intervalHours,
+      cronExpr: existing.cronExpr,
+    });
   }
   if (body.bandwidthLimitMbps !== undefined) {
     data.bandwidthLimitMbps = body.bandwidthLimitMbps ? Math.max(1, Number(body.bandwidthLimitMbps)) : null;

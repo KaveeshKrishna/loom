@@ -18,9 +18,10 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { formatBytes } from "@/lib/utils";
-import { dialogs } from "@/components/ui/Dialog";
+import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { toast } from "@/components/ui/Toaster";
 import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
+import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
 import { DriveHygieneCard } from "@/components/settings/DriveHygieneCard";
 
 interface OAuthClient {
@@ -36,6 +37,7 @@ interface DriveAccount {
   id: string;
   label: string;
   color: string;
+  avatarUrl?: string | null;
   email: string | null;
   scopeMode: "FULL" | "READONLY";
   status: "CONNECTED" | "NEEDS_REAUTH" | "DISABLED" | "ERROR";
@@ -74,6 +76,7 @@ const inputCls =
 
 export function GoogleDriveSettingsPanel() {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [enabled, setEnabled] = useState(true);
   const [redirectUri, setRedirectUri] = useState("");
   const [hasDedicatedKey, setHasDedicatedKey] = useState(false);
@@ -106,19 +109,22 @@ export function GoogleDriveSettingsPanel() {
   const [pickingRoot, setPickingRoot] = useState(false);
 
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
       const [sRes, aRes] = await Promise.all([fetch("/api/gdrive/settings"), fetch("/api/gdrive/accounts")]);
-      if (sRes.ok) {
-        const s = await sRes.json();
-        setEnabled(Boolean(s.enabled));
-        setRedirectUri(s.redirectUri || "");
-        setClients(s.oauthClients ?? []);
-        setHasDedicatedKey(Boolean(s.hasDedicatedEncryptionKey));
+      if (!sRes.ok || !aRes.ok) {
+        setLoadError("Could not load Google Drive settings. Please try again.");
+        return;
       }
-      if (aRes.ok) {
-        const a = await aRes.json();
-        setAccounts(a.accounts ?? []);
-      }
+      const s = await sRes.json();
+      setEnabled(Boolean(s.enabled));
+      setRedirectUri(s.redirectUri || "");
+      setClients(s.oauthClients ?? []);
+      setHasDedicatedKey(Boolean(s.hasDedicatedEncryptionKey));
+      const a = await aRes.json();
+      setAccounts(a.accounts ?? []);
+    } catch {
+      setLoadError("Network error loading Google Drive settings.");
     } finally {
       setLoading(false);
     }
@@ -138,6 +144,9 @@ export function GoogleDriveSettingsPanel() {
     if (res.ok) {
       setEnabled(next);
       toast.success(next ? "Google Drive integration enabled" : "Google Drive paused for non-Owner accounts");
+    } else {
+      const d = await res.json().catch(() => ({}));
+      toast.error(d.error ?? "Failed to update setting");
     }
   };
 
@@ -217,6 +226,30 @@ export function GoogleDriveSettingsPanel() {
       toast.success("Access revoked");
       openPermissions(permAccount);
       load();
+    } else {
+      const d = await res.json().catch(() => ({}));
+      toast.error(d.error ?? "Could not revoke access");
+    }
+  };
+
+  const copyRedirectUri = async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(redirectUri);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = redirectUri;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast.error("Could not copy automatically — please select and copy the URL.");
     }
   };
 
@@ -275,9 +308,13 @@ export function GoogleDriveSettingsPanel() {
             <Cloud size={18} className="text-[hsl(var(--primary))]" /> Google Drive
           </h2>
           <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">
-            Configure OAuth once here, then connect your Google Drive accounts from{" "}
+            Configure OAuth once here, then connect accounts from{" "}
             <Link href="/drive" className="text-[hsl(var(--primary))] hover:underline">
               Google Drive
+            </Link>{" "}
+            or pool them for encrypted backups in{" "}
+            <Link href="/backups" className="text-[hsl(var(--primary))] hover:underline">
+              LoomVault Backups
             </Link>
             . Every non-Owner starts with zero Drive access.
           </p>
@@ -294,13 +331,20 @@ export function GoogleDriveSettingsPanel() {
         </button>
       </div>
 
+      {loadError && (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button onClick={load} className="px-2.5 py-1 rounded border border-rose-500/30 hover:bg-rose-500/10 shrink-0">Retry</button>
+        </div>
+      )}
+
       {/* Callback URL & Security Note */}
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <p className="text-xs font-semibold">Authorized Redirect URI</p>
             <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
-              Add this exact URL in Google Cloud Console → Credentials → OAuth 2.0 Client IDs.
+              Add this exact URL in Google Cloud Console → Google Auth Platform → Clients → Web application.
             </p>
           </div>
           {!hasDedicatedKey && (
@@ -314,11 +358,7 @@ export function GoogleDriveSettingsPanel() {
             {redirectUri}
           </code>
           <button
-            onClick={() => {
-              navigator.clipboard.writeText(redirectUri).catch(() => {});
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1800);
-            }}
+            onClick={() => void copyRedirectUri()}
             className="px-3 py-2 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))] flex items-center gap-1.5 shrink-0"
           >
             {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
@@ -328,16 +368,16 @@ export function GoogleDriveSettingsPanel() {
 
       {/* OAuth Client Profiles */}
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold">OAuth Client Profiles</h3>
             <p className="text-xs text-[hsl(var(--muted-foreground))]">
-              One OAuth client lets you connect dozens of Gmail accounts (remember to set the Google consent screen to <strong>In Production</strong> to prevent 7-day token expiry).
+              One OAuth client lets you connect dozens of Google accounts (remember to set Google Auth Platform → Audience to <strong>In production</strong> to prevent 7-day token expiry).
             </p>
           </div>
           <button
             onClick={() => setShowAddClient((v) => !v)}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 shrink-0"
+            className="flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 shrink-0 self-start sm:self-center"
           >
             <Plus size={14} /> Add Client
           </button>
@@ -464,33 +504,40 @@ export function GoogleDriveSettingsPanel() {
               const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
               return (
                 <div key={acc.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-medium text-sm">{acc.label}</span>
-                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${acc.status === "CONNECTED" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400" : acc.status === "NEEDS_REAUTH" ? "bg-amber-500/15 text-amber-700 dark:text-amber-400" : "bg-rose-500/12 text-rose-600"}`}>
-                        {acc.status === "NEEDS_REAUTH" ? "Needs reconnect" : acc.status}
-                      </span>
-                      {acc.scopeMode === "READONLY" && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Read-only</span>}
-                      {(acc.backupPoolCount ?? 0) > 0 && <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">Backup pool ({acc.backupPoolCount})</span>}
-                    </div>
-                    <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
-                      {acc.email} {acc.addedByName ? `· Added by ${acc.addedByName}` : ""} · Shared with {acc.sharedCount ?? 0} user{acc.sharedCount === 1 ? "" : "s"}
-                    </p>
-                    {limit !== null && (
-                      <div className="flex items-center gap-2 max-w-xs">
-                        <div className="h-1.5 flex-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                          <div className={pct > 90 ? "h-full bg-red-500" : pct > 75 ? "h-full bg-amber-500" : "h-full bg-[hsl(var(--primary))]"} style={{ width: `${pct}%` }} />
-                        </div>
-                        <span className="text-[10px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                          {formatBytes(used)} / {formatBytes(limit)}
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <DriveAvatar accountId={acc.id} label={acc.label} color={acc.color} avatarUrl={acc.avatarUrl} size="lg" className="mt-0.5" />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-medium text-sm">{acc.label}</span>
+                        <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${acc.status === "CONNECTED" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400" : acc.status === "NEEDS_REAUTH" ? "bg-amber-500/15 text-amber-700 dark:text-amber-400" : "bg-rose-500/12 text-rose-600"}`}>
+                          {acc.status === "NEEDS_REAUTH" ? "Needs reconnect" : acc.status}
                         </span>
+                        {acc.scopeMode === "READONLY" && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Read-only</span>}
+                        {(acc.backupPoolCount ?? 0) > 0 && (
+                          <Link href="/backups" className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 hover:underline">
+                            Backup pool ({acc.backupPoolCount})
+                          </Link>
+                        )}
                       </div>
-                    )}
-                    {acc.lastError && (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                        <AlertTriangle size={11} /> {acc.lastError}
+                      <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
+                        {acc.email} {acc.addedByName ? `· Added by ${acc.addedByName}` : ""} · Shared with {acc.sharedCount ?? 0} user{acc.sharedCount === 1 ? "" : "s"}
                       </p>
-                    )}
+                      {limit !== null && (
+                        <div className="flex items-center gap-2 max-w-xs">
+                          <div className="h-1.5 flex-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                            <div className={pct > 90 ? "h-full bg-red-500" : pct > 75 ? "h-full bg-amber-500" : "h-full bg-[hsl(var(--primary))]"} style={{ width: `${pct}%` }} />
+                          </div>
+                          <span className="text-[10px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                            {formatBytes(used)} / {formatBytes(limit)}
+                          </span>
+                        </div>
+                      )}
+                      {acc.lastError && (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                          <AlertTriangle size={11} /> {acc.lastError}
+                        </p>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {acc.status === "NEEDS_REAUTH" && (
@@ -512,19 +559,17 @@ export function GoogleDriveSettingsPanel() {
         </div>
       </div>
 
-      {/* Permissions Modal */}
-      {permAccount && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 overflow-y-auto" onClick={(e) => e.target === e.currentTarget && setPermAccount(null)}>
-          <div className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-lg shadow-2xl space-y-4 my-auto">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold">Permissions — {permAccount.label}</h3>
-                <p className="text-[11px] text-[hsl(var(--muted-foreground))] flex items-center gap-1 mt-0.5">
-                  <Lock size={10} /> All Owner accounts have irrevocable access (cannot be disabled).
-                </p>
-              </div>
-              <button onClick={() => setPermAccount(null)} className="text-xs px-2 py-1 rounded hover:bg-[hsl(var(--accent))]">Close</button>
-            </div>
+      {/* Permissions Modal (shared Dialog — immune to drag-out backdrop close) */}
+      <Dialog
+        open={Boolean(permAccount)}
+        onClose={() => setPermAccount(null)}
+        title={permAccount ? `Permissions — ${permAccount.label}` : "Permissions"}
+      >
+        {permAccount && (
+          <div className="space-y-4">
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))] flex items-center gap-1 -mt-1">
+              <Lock size={10} /> All Owner accounts have irrevocable access (cannot be disabled).
+            </p>
 
             {/* Existing grants */}
             {grants.length > 0 && (
@@ -644,8 +689,8 @@ export function GoogleDriveSettingsPanel() {
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Dialog>
 
       <DriveHygieneCard />
 

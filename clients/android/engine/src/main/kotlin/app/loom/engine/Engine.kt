@@ -215,6 +215,7 @@ class Engine private constructor(
             })
         }
         store.setMeta("sources:$id", sources.toString())
+        if (req.encrypt) store.setMeta("encrypt:$id", "1")
         scope.launch { scanUpload(id) }
         return id
     }
@@ -306,6 +307,7 @@ class Engine private constructor(
      */
     private fun startChecking(id: BatchId, dest: String, policy: OnConflict) {
         if ((policy != OnConflict.Ask && policy != OnConflict.Skip) || !checking.add(id)) return
+        val isDrive = DriveTarget.parse(dest) != null
         scope.launch {
             var asked = 0L
             while (true) {
@@ -314,6 +316,12 @@ class Engine private constructor(
                 if (todo.isEmpty()) {
                     if (!scanning) break
                     delay(300)
+                    continue
+                }
+                if (isDrive) {
+                    // Drive conflict checks are handled server-side inside gdriveInitUpload.
+                    store.checked(todo.map { it.id })
+                    poke()
                     continue
                 }
                 val conflicts = try {
@@ -467,10 +475,20 @@ class Engine private constructor(
                 toWait.forEach { runCatching { it.job.join() } }
             }
         }
-        val wiped = wipe && item == null && store.batchInfo(batch)?.direction == Direction.Upload
+        val info = store.batchInfo(batch)
+        val driveTarget = info?.remoteDir?.let { DriveTarget.parse(it) }
+        val wiped = wipe && item == null && info?.direction == Direction.Upload
         val outcome = if (wiped) {
             val (sessions, remoteId) = store.batchSessionsAndRemoteId(batch)
-            api.wipeBatch(remoteId, sessions)
+            if (driveTarget != null) {
+                for (s in sessions) runCatching { api.gdriveAbortSession(driveTarget.accountId, s) }
+                if (remoteId != null) {
+                    runCatching { api.gdriveWipeBatch(driveTarget.accountId, remoteId) }
+                }
+                WipeOutcome()
+            } else {
+                api.wipeBatch(remoteId, sessions)
+            }
         } else {
             WipeOutcome()
         }
@@ -480,7 +498,11 @@ class Engine private constructor(
         } else {
             store.cancel(batch, item)
         }
-        for (s in sessions) runCatching { api.deleteSession(s) }
+        if (driveTarget != null) {
+            for (s in sessions) runCatching { api.gdriveAbortSession(driveTarget.accountId, s) }
+        } else {
+            for (s in sessions) runCatching { api.deleteSession(s) }
+        }
         if (store.batchInfo(batch)?.direction == Direction.Download) {
             for (it in store.items(batch, 0, Long.MAX_VALUE)) if (it.state == ItemState.Cancelled) files.partFile(it.localPath).delete()
         }
@@ -634,7 +656,8 @@ class Engine private constructor(
                     }
                 }
                 val ctx = Ctx(api, store, files, meter, limiter, stop)
-                return GDriveUploader(ctx, DriveTarget(driveTarget.accountId, folderId), remoteBatch, encrypt = false)
+                val encrypt = store.getMeta("encrypt:${item.batchId}") == "1"
+                return GDriveUploader(ctx, DriveTarget(driveTarget.accountId, folderId), remoteBatch, encrypt = encrypt)
                     .run(item) { progress.set(it) }
             }
         }

@@ -1,5 +1,6 @@
 package app.loom.engine
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -35,9 +36,16 @@ data class DriveTarget(val accountId: String, val folderId: String) {
             return DriveTarget(accountId, folderId)
         }
 
-        private fun isSafeId(s: String): Boolean = s.matches(Regex("^[A-Za-z0-9_.-]{1,128}$"))
+        private fun isSafeId(s: String): Boolean =
+            s != "." && s != ".." && s.matches(Regex("^[A-Za-z0-9_.-]{1,128}$"))
     }
 }
+
+data class DriveSessionState(
+    val status: String,
+    val received: Long,
+    val chunkSize: Long,
+)
 
 data class DriveSessionInit(
     val sessionId: String,
@@ -80,7 +88,15 @@ internal class GDriveUploader(
             if (c.stop.stopped) throw Stopped()
 
             // Source-file drift check before starting or resuming every session.
-            val now = withContext(Dispatchers.IO) { c.files.stat(item.localPath) }
+            val now = try {
+                withContext(Dispatchers.IO) { c.files.stat(item.localPath) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                sessionId?.let { runCatching { c.api.gdriveAbortSession(target.accountId, it) } }
+                c.store.setSession(item.id, null)
+                throw e
+            }
             if (now.size != item.size || now.mtimeMs != item.mtimeMs) {
                 sessionId?.let { runCatching { c.api.gdriveAbortSession(target.accountId, it) } }
                 sessionId = null
@@ -109,18 +125,32 @@ internal class GDriveUploader(
                 offset = init.received
                 c.store.setSession(item.id, sessionId)
             } else {
-                val state = runCatching { c.api.gdriveSessionOffset(target.accountId, sessionId!!) }.getOrNull()
-                if (state == null || state.first == "CANCELLED" || state.first == "FAILED") {
+                val state = try {
+                    c.api.gdriveSessionOffset(target.accountId, sessionId!!)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: LoomException.Permanent) {
+                    // Reset only when session is explicitly gone (404 / 410).
+                    if (e.message?.contains("404") == true || e.message?.contains("410") == true) {
+                        sessionId = null
+                        c.store.setSession(item.id, null)
+                        offset = 0L
+                        continue
+                    }
+                    throw e
+                }
+                if (state.status == "CANCELLED" || state.status == "FAILED") {
                     sessionId = null
                     c.store.setSession(item.id, null)
                     offset = 0L
                     continue
                 }
-                if (state.first == "COMPLETED") {
+                if (state.status == "COMPLETED") {
                     onProgress(item.size)
                     return item.remotePath
                 }
-                offset = state.second
+                offset = state.received
+                if (state.chunkSize >= 256L * 1024L) chunkSize = state.chunkSize
                 onProgress(offset)
             }
 
@@ -134,42 +164,56 @@ internal class GDriveUploader(
                 while (offset < item.size) {
                     if (c.stop.stopped) throw Stopped()
                     val take = minOf(chunkSize, item.size - offset).toInt()
-                    val buf = withContext(Dispatchers.IO) {
-                        val b = ByteArray(take)
-                        c.files.read(item.localPath, offset, b, take)
-                        b
+                    val buf = try {
+                        withContext(Dispatchers.IO) {
+                            val b = ByteArray(take)
+                            c.files.read(item.localPath, offset, b, take)
+                            b
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        runCatching { c.api.gdriveAbortSession(target.accountId, sessionId!!) }
+                        c.store.setSession(item.id, null)
+                        throw e
                     }
                     var sent = false
                     for (attempt in 0 until 5) {
+                        c.limiter.take(take)
                         try {
                             val r = c.api.gdrivePutChunk(target.accountId, sessionId, offset, buf, take)
+                            val prev = offset
                             offset = if (r.done) item.size else r.received
+                            c.meter.moved(item.batchId, (offset - prev).coerceAtLeast(0L))
                             onProgress(offset)
                             sent = true
                             break
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             if (c.stop.stopped) throw Stopped()
-                            if (e is LoomException.Permanent || attempt == 4) {
+                            if (e is LoomException.Permanent || e is LoomException.SignedOut || attempt == 4) {
                                 if (e is LoomException.Permanent) {
                                     runCatching { c.api.gdriveAbortSession(target.accountId, sessionId!!) }
+                                    c.store.setSession(item.id, null)
                                 }
                                 throw e
                             }
                             delay(700L shl attempt)
                             val probe = runCatching { c.api.gdriveSessionOffset(target.accountId, sessionId!!) }.getOrNull()
                             if (probe != null) {
-                                if (probe.first == "COMPLETED") {
+                                if (probe.status == "COMPLETED") {
                                     offset = item.size
                                     onProgress(offset)
                                     return item.remotePath
                                 }
-                                if (probe.second >= offset + take) {
-                                    offset = probe.second
+                                if (probe.received >= offset + take) {
+                                    offset = probe.received
                                     onProgress(offset)
                                     sent = true
                                     break
                                 }
-                                offset = probe.second
+                                offset = probe.received
                             }
                         }
                     }
@@ -211,11 +255,12 @@ suspend fun Api.gdriveInitUpload(
     )
 }
 
-suspend fun Api.gdriveSessionOffset(accountId: String, sessionId: String): Pair<String, Long> {
+suspend fun Api.gdriveSessionOffset(accountId: String, sessionId: String): DriveSessionState {
     val o = jsonCallPublic("GET", "/api/gdrive/accounts/$accountId/upload/sessions/$sessionId").jsonObject
     val status = o["status"]?.jsonPrimitive?.contentOrNull ?: "ACTIVE"
     val received = o["received"]?.jsonPrimitive?.longOrNull ?: 0L
-    return status to received
+    val chunkSize = o["chunkSize"]?.jsonPrimitive?.longOrNull ?: (8L shl 20)
+    return DriveSessionState(status, received, chunkSize)
 }
 
 suspend fun Api.gdrivePutChunk(accountId: String, sessionId: String, offset: Long, data: ByteArray, len: Int): DriveChunkResult {

@@ -3,7 +3,8 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, notFound } from "@/lib/http";
+import { route, requireOwner, readJson, conflict, notFound } from "@/lib/http";
+import { encryptSecret } from "@/lib/gdrive/crypto";
 import { notifyScanner } from "@/lib/jobs";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -13,6 +14,10 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const { id } = await params;
   const policy = await prisma.backupPolicy.findUnique({ where: { id } });
   if (!policy) throw notFound("Backup policy not found");
+  const active = await prisma.backupRun.count({
+    where: { repositoryId: policy.repositoryId, status: { in: ["PENDING", "RUNNING"] } },
+  });
+  if (active > 0) throw conflict("Another backup or maintenance run is already active for this vault.");
   const body = await readJson<{ note?: unknown; passphrase?: unknown }>(req).catch(() => ({} as { note?: unknown; passphrase?: unknown }));
 
   const run = await prisma.backupRun.create({
@@ -25,7 +30,9 @@ export const POST = route<Ctx>(async (req, { params }) => {
       payload: {
         trigger: "manual",
         note: typeof body.note === "string" ? body.note.slice(0, 200) : undefined,
-        ...(typeof body.passphrase === "string" && body.passphrase ? { passphrase: body.passphrase } : {}),
+        ...(typeof body.passphrase === "string" && body.passphrase
+          ? { passphraseEnc: encryptSecret(body.passphrase, "backup-run-passphrase") }
+          : {}),
       },
     },
   });
