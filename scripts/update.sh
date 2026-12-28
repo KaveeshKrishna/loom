@@ -111,6 +111,7 @@ deploy() {
   [ -z "$media_path" ] && media_path="./data/media"
   if [ -d "$media_path" ] && [ -z "$(ls -A "$media_path" 2>/dev/null)" ]; then
     local indexed_count="0"
+    # shellcheck disable=SC2016
     indexed_count="$($COMPOSE exec -T postgres sh -c 'psql -U "${POSTGRES_USER:-loom}" -d "${POSTGRES_DB:-loom}" -Atc "SELECT count(*) FROM file_nodes WHERE \"inTrash\" = false;" 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]' || echo 0)"
     if [ "${indexed_count:-0}" != "0" ]; then
       warn "Media folder '$media_path' is currently EMPTY, but the database indexes ${indexed_count} file(s). If your media lives on an external SSD, mount it before recreating containers so Loom doesn't bind an empty directory!"
