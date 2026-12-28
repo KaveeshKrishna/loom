@@ -110,11 +110,15 @@ deploy() {
   media_path="$(env_get LOOM_MEDIA_PATH)"
   [ -z "$media_path" ] && media_path="./data/media"
   if [ -d "$media_path" ] && [ -z "$(ls -A "$media_path" 2>/dev/null)" ]; then
-    warn "Media folder '$media_path' is currently EMPTY. If your media lives on an external SSD, mount it before recreating containers so Loom doesn't bind an empty directory!"
-    if [ "$ASSUME_YES" = "1" ] && [ "${ALLOW_EMPTY_MEDIA:-0}" != "1" ]; then
-      fail "Refusing to proceed automatically with an empty media folder (set ALLOW_EMPTY_MEDIA=1 to override)."
+    local indexed_count="0"
+    indexed_count="$($COMPOSE exec -T postgres sh -c 'psql -U "${POSTGRES_USER:-loom}" -d "${POSTGRES_DB:-loom}" -Atc "SELECT count(*) FROM file_nodes WHERE \"inTrash\" = false;" 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    if [ "${indexed_count:-0}" != "0" ]; then
+      warn "Media folder '$media_path' is currently EMPTY, but the database indexes ${indexed_count} file(s). If your media lives on an external SSD, mount it before recreating containers so Loom doesn't bind an empty directory!"
+      if [ "$ASSUME_YES" = "1" ] && [ "${ALLOW_EMPTY_MEDIA:-0}" != "1" ]; then
+        fail "Refusing to proceed automatically with an empty media folder (set ALLOW_EMPTY_MEDIA=1 to override)."
+      fi
+      confirm "Continue anyway?" || fail "Cancelled. Mount your media drive first and re-run."
     fi
-    confirm "Continue anyway?" || fail "Cancelled. Mount your media drive first and re-run."
   fi
 
   bold "Building the images (the running version keeps serving meanwhile)..."

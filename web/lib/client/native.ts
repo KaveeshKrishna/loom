@@ -247,15 +247,14 @@ export function useNativeLocation(path: string | null, canWrite: boolean, drive?
     const app = nativeApp();
     if (!app?.setLocation) return;
     call(() =>
-      app.setLocation!({
-        path,
-        canWrite,
-        driveAccountId: drive?.accountId ?? null,
-        folderId: drive?.folderId ?? null,
-      })
+      app.setLocation!(
+        drive
+          ? { path, canWrite, driveAccountId: drive.accountId, folderId: drive.folderId }
+          : { path, canWrite }
+      )
     );
     return () => {
-      call(() => app.setLocation?.({ path: null, canWrite: false, driveAccountId: null, folderId: null }));
+      call(() => app.setLocation?.({ path: null, canWrite: false }));
     };
   }, [path, canWrite, drive?.accountId, drive?.folderId]);
 }
