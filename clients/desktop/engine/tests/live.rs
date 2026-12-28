@@ -227,7 +227,7 @@ async fn uploads_a_folder_with_its_structure_and_dates() {
         filetime::set_file_mtime(root.join(p), filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
     }
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&root)], on_conflict: OnConflict::Ask, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&root)], on_conflict: OnConflict::Ask, title: None, encrypt: false }).await.unwrap();
     let b = wait_batch(&e, id, 120).await;
     assert_eq!(b.files_done, 4, "{b:?}");
     assert_eq!(b.files_failed, 0);
@@ -269,7 +269,7 @@ async fn app_uploads_get_thumbnails_and_show_up_in_listings_and_search() {
     std::fs::write(root.join(&photo_name), &photo).unwrap();
     std::fs::write(root.join("day 2/clip.mp4"), include_bytes!("fixtures/clip.mp4")).unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&root)], on_conflict: OnConflict::Ask, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&root)], on_conflict: OnConflict::Ask, title: None, encrypt: false }).await.unwrap();
     let b = wait_batch(&e, id, 120).await;
     assert_eq!((b.files_done, b.files_failed), (2, 0), "{b:?}");
     e.shutdown().await;
@@ -323,7 +323,7 @@ async fn name_conflicts_ask_then_replace_skip_or_keep_both() {
         std::fs::write(&p, data).unwrap();
         let e = e.clone();
         let dest = dest.clone();
-        async move { e.upload(UploadRequest { dest_dir: dest, sources: vec![file_src(&p)], on_conflict: policy, title: None }).await.unwrap() }
+        async move { e.upload(UploadRequest { dest_dir: dest, sources: vec![file_src(&p)], on_conflict: policy, title: None, encrypt: false }).await.unwrap() }
     };
     wait_batch(&e, up("a.txt", b"one", OnConflict::Ask).await, 30).await;
 
@@ -366,7 +366,7 @@ async fn resumes_after_the_app_restarts_without_sending_everything_again() {
     // Slowly (2 MiB/s), so there's something left when the app "closes".
     let slow = Settings { speed_limit: 2 * MIB as u64, ..settings() };
     let e = engine_at(&base, &token, &db, slow).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("some progress", 30, || e.batches(true).unwrap()[0].bytes_done > 3 * MIB as i64).await;
     e.shutdown().await;
     drop(e);
@@ -396,7 +396,7 @@ async fn survives_the_network_going_away() {
     // Only the (cuttable) public address: no LAN shortcut around the proxy.
     let no_lan = Settings { speed_limit: 2 * MIB as u64, use_lan: false, ..settings() };
     let e = engine_at(&proxy.url, &token, &tmp.path().join("q.db"), no_lan.clone()).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("some progress", 30, || e.batches(true).unwrap()[0].bytes_done > 2 * MIB as i64).await;
     assert_eq!(e.api().via(), Via::Internet);
 
@@ -431,7 +431,7 @@ async fn uses_the_lan_address_when_it_answers() {
     let data = random(3 * MIB);
     let src = tmp.path().join("lan.bin");
     std::fs::write(&src, &data).unwrap();
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_batch(&e, id, 60).await;
     assert_eq!(sha(&std::fs::read(media().join(&dest).join("lan.bin")).unwrap()), sha(&data));
     assert_eq!(e.api().via(), Via::Lan);
@@ -506,7 +506,7 @@ async fn downloads_a_folder_and_resumes_a_partial_file() {
     std::fs::write(up.join("inner/big.bin"), &big).unwrap();
     std::fs::write(up.join("small: name?.txt"), b"tiny").unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&up)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&up)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_batch(&e, id, 60).await;
     e.shutdown().await;
     drop(e);
@@ -548,7 +548,7 @@ async fn a_file_changed_mid_upload_is_sent_again_in_its_new_version() {
     let src = tmp.path().join("doc.bin");
     std::fs::write(&src, random(8 * MIB)).unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { speed_limit: 2 * MIB as u64, parallel_chunks: 1, ..settings() }).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("some progress", 30, || e.batches(true).unwrap()[0].bytes_done > 2 * MIB as i64).await;
     let newer = random(5 * MIB);
     std::fs::write(&src, &newer).unwrap();
@@ -571,7 +571,7 @@ async fn cancel_discards_the_server_side_upload() {
     std::fs::write(&src, random(10 * MIB)).unwrap();
     let db = tmp.path().join("q.db");
     let e = engine_at(&base, &token, &db, Settings { speed_limit: MIB as u64, ..settings() }).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("an upload session", 30, || e.batches(true).unwrap()[0].bytes_done > MIB as i64).await;
     let store = Store::open(&db).unwrap();
     let item = store.items(id, 0, 1).unwrap()[0].id;
@@ -595,7 +595,7 @@ async fn pause_all_and_resume() {
     let src = tmp.path().join("p.bin");
     std::fs::write(&src, &data).unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { speed_limit: 2 * MIB as u64, ..settings() }).await;
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("some progress", 30, || e.batches(true).unwrap()[0].bytes_done > MIB as i64).await;
     e.pause(None).unwrap();
     wait_for("everything to stop", 10, || e.snapshot().active == 0).await;
@@ -622,7 +622,7 @@ async fn a_deleted_file_fails_clearly_and_can_be_retried() {
     std::fs::write(&src, b"x").unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
     e.pause(None).unwrap();
-    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let id = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("the scan", 10, || e.items(id, 0, 1).map(|v| v.len() == 1).unwrap_or(false)).await;
     std::fs::remove_file(&src).unwrap();
     e.resume(None).unwrap();
@@ -650,7 +650,7 @@ async fn a_removed_device_stops_and_says_so() {
     tokio::time::sleep(Duration::from_secs(16)).await; // the server's 15 s token cache
     let src = tmp.path().join("x.txt");
     std::fs::write(&src, b"x").unwrap();
-    let _ = e.upload(UploadRequest { dest_dir: String::new(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let _ = e.upload(UploadRequest { dest_dir: String::new(), sources: vec![file_src(&src)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("signed out", 30, || e.snapshot().signed_out).await;
     let mut saw = false;
     while let Ok(ev) = events.try_recv() {
@@ -687,6 +687,7 @@ async fn nested_folders_reuse_without_duplicates_and_cancel_wipe_preserves_exist
             sources: vec![file_src(&pre_seed.join("Pre"))],
             on_conflict: OnConflict::KeepBoth,
             title: None,
+            encrypt: false,
         })
         .await
         .unwrap();
@@ -698,6 +699,7 @@ async fn nested_folders_reuse_without_duplicates_and_cancel_wipe_preserves_exist
             sources: vec![file_src(&up_root.join("Pre")), file_src(&up_root.join("FreshSub"))],
             on_conflict: OnConflict::KeepBoth,
             title: None,
+            encrypt: false,
         })
         .await
         .unwrap();
@@ -736,8 +738,8 @@ async fn pause_all_then_resume_single_batch_leaves_others_paused() {
     std::fs::write(&f2, random(3 * MIB)).unwrap();
 
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), Settings { speed_limit: MIB as u64, ..settings() }).await;
-    let b1 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f1)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
-    let b2 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f2)], on_conflict: OnConflict::KeepBoth, title: None }).await.unwrap();
+    let b1 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f1)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
+    let b2 = e.upload(UploadRequest { dest_dir: dest.clone(), sources: vec![file_src(&f2)], on_conflict: OnConflict::KeepBoth, title: None, encrypt: false }).await.unwrap();
     wait_for("both active", 20, || e.batches(true).unwrap().len() == 2).await;
 
     e.pause(None).unwrap();
