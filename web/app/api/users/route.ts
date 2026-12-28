@@ -43,6 +43,16 @@ export const POST = route(async (req) => {
   const canDelete = body.canDelete === undefined ? true : Boolean(body.canDelete);
   // Scoped accounts default canShare=false unless explicitly enabled; Family defaults true.
   const canShare = body.canShare === undefined ? !homeRootPath : Boolean(body.canShare);
+  // Google Drive permissions are strictly OFF by default for every non-owner account.
+  const canAccessGoogleDrive = body.canAccessGoogleDrive === undefined ? false : Boolean(body.canAccessGoogleDrive);
+  const canAddGoogleDrive = body.canAddGoogleDrive === undefined ? false : Boolean(body.canAddGoogleDrive);
+  let categoryId: string | null = null;
+  if (body.categoryId !== undefined && body.categoryId !== null && body.categoryId !== "") {
+    if (typeof body.categoryId !== "string") throw badRequest("Invalid categoryId");
+    const cat = await prisma.userCategory.findUnique({ where: { id: body.categoryId }, select: { id: true } });
+    if (!cat) throw badRequest("Selected category does not exist");
+    categoryId = cat.id;
+  }
 
   if (targetRole === "OWNER" && (homeRootPath || storageQuotaBytes !== null || !canWrite || !canDelete || !canShare)) {
     throw badRequest("Owner accounts always have unrestricted root access and full permissions");
@@ -64,6 +74,9 @@ export const POST = route(async (req) => {
         canWrite: targetRole === "OWNER" ? true : canWrite,
         canDelete: targetRole === "OWNER" ? true : canDelete,
         canShare: targetRole === "OWNER" ? true : canShare,
+        canAccessGoogleDrive: targetRole === "OWNER" ? true : canAccessGoogleDrive || canAddGoogleDrive,
+        canAddGoogleDrive: targetRole === "OWNER" ? true : canAddGoogleDrive,
+        categoryId: targetRole === "OWNER" ? null : categoryId,
       },
       select: USER_ADMIN_SELECT,
     });
@@ -77,11 +90,14 @@ export const POST = route(async (req) => {
         details: {
           targetEmail: normalizedEmail,
           role: u.role,
+          categoryId: u.categoryId,
           scoped: !!u.homeRootPath,
           homeRootPath: u.homeRootPath,
           canWrite: u.canWrite,
           canDelete: u.canDelete,
           canShare: u.canShare,
+          canAccessGoogleDrive: u.canAccessGoogleDrive,
+          canAddGoogleDrive: u.canAddGoogleDrive,
           storageQuotaBytes: u.storageQuotaBytes?.toString() ?? null,
         },
       },

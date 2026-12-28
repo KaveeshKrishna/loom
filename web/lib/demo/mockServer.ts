@@ -908,5 +908,75 @@ function route(method: string, path: string, ctx: Ctx): unknown {
     }
   }
 
+  // ── Loom 3.0.0: User Categories, Google Drive & LoomVault Backups (demo stubs) ──
+  if (p === "/user-categories" && M("GET")) {
+    return {
+      categories: [
+        { id: "cat_family", name: "Family", slug: "family", color: "slate", description: "Default household category", isSystem: true, defaultCanWrite: true, defaultCanDelete: true, defaultCanShare: true, defaultCanAccessGD: false, defaultCanAddGD: false, userCount: 2 },
+        { id: "cat_friends", name: "Friends", slug: "friends", color: "emerald", description: "Friends with curated access", isSystem: false, defaultCanWrite: false, defaultCanDelete: false, defaultCanShare: false, defaultCanAccessGD: false, defaultCanAddGD: false, userCount: 0 },
+        { id: "cat_work", name: "Work", slug: "work", color: "indigo", description: "Work collaborators", isSystem: false, defaultCanWrite: true, defaultCanDelete: false, defaultCanShare: false, defaultCanAccessGD: false, defaultCanAddGD: false, userCount: 0 },
+      ],
+    };
+  }
+  if (p === "/user-categories" && M("POST")) {
+    return { category: { id: nextId("cat"), name: String(ctx.body.name ?? "Custom"), slug: "custom", color: String(ctx.body.color ?? "emerald"), isSystem: false, userCount: 0 } };
+  }
+  if (seg[0] === "user-categories" && seg[1] && (M("PATCH") || M("DELETE"))) {
+    return { success: true };
+  }
+  if (p === "/gdrive/status" && M("GET")) {
+    return {
+      configured: true,
+      enabled: true,
+      isOwner: true,
+      canAccess: true,
+      canAdd: true,
+      accessibleCount: 2,
+      redirectUri: "https://loomdemo.kaveeshkrishna.in/api/gdrive/oauth/callback",
+      accounts: [
+        { id: "demo_gd_1", label: "Personal Gmail (Demo)", color: "sky", status: "CONNECTED", canUpload: true, canTransfer: true, scoped: false },
+        { id: "demo_gd_2", label: "Backup Archive 1 (Demo)", color: "emerald", status: "CONNECTED", canUpload: true, canTransfer: true, scoped: false },
+      ],
+    };
+  }
+  if (p === "/gdrive/settings" && M("GET")) {
+    return {
+      enabled: true,
+      redirectUri: "https://loomdemo.kaveeshkrishna.in/api/gdrive/oauth/callback",
+      hasDedicatedEncryptionKey: true,
+      oauthClients: [{ id: "demo_client", name: "Demo OAuth App", clientId: "demo-client.apps.googleusercontent.com", isDefault: true, source: "db", accountCount: 2 }],
+    };
+  }
+  if (p === "/gdrive/settings" && M("PUT")) return { enabled: Boolean(ctx.body.enabled) };
+  if (p === "/gdrive/accounts" && M("GET")) {
+    return {
+      accounts: [
+        { id: "demo_gd_1", label: "Personal Gmail (Demo)", color: "sky", email: "demo.personal@example.com", scopeMode: "FULL", status: "CONNECTED", lastError: null, quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(6 * 1024 ** 3), addedByName: "Demo Owner", sharedCount: 0, backupPoolCount: 1, scopedFolder: null, permissions: { isOwner: true, isCreator: false, canView: true, canDownload: true, canUpload: true, canEdit: true, canDelete: true, canTransfer: true, canManage: true, canShare: true } },
+        { id: "demo_gd_2", label: "Backup Archive 1 (Demo)", color: "emerald", email: "demo.archive1@example.com", scopeMode: "FULL", status: "CONNECTED", lastError: null, quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(8 * 1024 ** 3), addedByName: "Demo Owner", sharedCount: 0, backupPoolCount: 1, scopedFolder: null, permissions: { isOwner: true, isCreator: false, canView: true, canDownload: true, canUpload: true, canEdit: true, canDelete: true, canTransfer: true, canManage: true, canShare: true } },
+      ],
+    };
+  }
+  if (p === "/gdrive/search" && M("GET")) return { results: [], errors: [] };
+  if (seg[0] === "gdrive" && seg[1] === "accounts" && seg[2] && seg[3] === "files" && M("GET") && !seg[4]) {
+    return { items: [], breadcrumbs: [{ id: "root", name: "My Drive (Demo)" }], nextPageToken: null, currentFolderId: "root" };
+  }
+  if (seg[0] === "gdrive" && seg[1] === "accounts" && seg[2] && seg[3] === "permissions" && M("GET")) {
+    return { grants: [], eligibleUsers: [], canShareWithAnyUser: true };
+  }
+  if (p === "/backups/health" && M("GET")) {
+    return {
+      summary: {
+        connectedAccounts: 2, pooledAccounts: 2, snapshotCount: 3, activeRuns: 0, needsReauthCount: 0, inactivityRiskCount: 0,
+        healthyStripes: 12, degradedStripes: 0, unrecoverableStripes: 0,
+        totalLimitBytes: String(30 * 1024 ** 3), totalUsedOtherBytes: String(6 * 1024 ** 3),
+        totalBackupUsedBytes: String(8 * 1024 ** 3), totalReservedBytes: String(6 * 1024 ** 3), totalAvailableBackupBytes: String(10 * 1024 ** 3),
+      },
+    };
+  }
+  if (p === "/backups/repos" && M("GET")) return { repos: [] };
+  if (p === "/backups/policies" && M("GET")) return { policies: [] };
+  if (p === "/backups/snapshots" && M("GET")) return { snapshots: [] };
+  if (p === "/backups/runs" && M("GET")) return { runs: [] };
+
   throw fail(404, `Demo: no mock handler for ${method} ${path}`);
 }

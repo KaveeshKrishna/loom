@@ -1,10 +1,27 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff, Folder, FolderLock, Ban, HardDrive } from "lucide-react";
+import { Plus, Trash2, Loader2, UserCircle2, Pencil, X, Eye, EyeOff, Folder, FolderLock, Ban, HardDrive, Tag, Cloud } from "lucide-react";
 import { pickFolder } from "@/components/files/FolderPicker";
 import { dialogs } from "@/components/ui/Dialog";
+import { toast } from "@/components/ui/Toaster";
 import { formatBytes } from "@/lib/utils";
+import { CATEGORY_BADGE_CLASSES, CATEGORY_COLORS, type CategoryColor } from "@/lib/user-categories-shared";
+
+interface UserCategory {
+  id: string;
+  name: string;
+  slug: string;
+  color: CategoryColor;
+  description: string | null;
+  isSystem: boolean;
+  defaultCanWrite: boolean;
+  defaultCanDelete: boolean;
+  defaultCanShare: boolean;
+  defaultCanAccessGD: boolean;
+  defaultCanAddGD: boolean;
+  userCount?: number;
+}
 
 interface User {
   id: string;
@@ -17,6 +34,10 @@ interface User {
   canWrite: boolean;
   canDelete: boolean;
   canShare: boolean;
+  canAccessGoogleDrive: boolean;
+  canAddGoogleDrive: boolean;
+  categoryId: string | null;
+  category?: { id: string; name: string; slug: string; color: CategoryColor } | null;
   disabled: boolean;
   createdAt: string;
 }
@@ -96,6 +117,13 @@ function PrivilegeFields({
   onCanDeleteChange,
   canShare,
   onCanShareChange,
+  canAccessGoogleDrive,
+  onCanAccessGoogleDriveChange,
+  canAddGoogleDrive,
+  onCanAddGoogleDriveChange,
+  categoryId,
+  onCategoryIdChange,
+  categories,
   disabled,
   onDisabledChange,
   requireRoot,
@@ -112,6 +140,13 @@ function PrivilegeFields({
   onCanDeleteChange: (v: boolean) => void;
   canShare: boolean;
   onCanShareChange: (v: boolean) => void;
+  canAccessGoogleDrive: boolean;
+  onCanAccessGoogleDriveChange: (v: boolean) => void;
+  canAddGoogleDrive: boolean;
+  onCanAddGoogleDriveChange: (v: boolean) => void;
+  categoryId: string | null;
+  onCategoryIdChange: (v: string | null) => void;
+  categories: UserCategory[];
   disabled?: boolean;
   onDisabledChange?: (v: boolean) => void;
   requireRoot?: boolean;
@@ -119,6 +154,21 @@ function PrivilegeFields({
   if (isOwnerRole) return null;
   return (
     <div className="space-y-3 pt-2 border-t">
+      <div>
+        <label className="text-xs font-medium mb-1 block">Account category / title</label>
+        <select
+          value={categoryId ?? ""}
+          onChange={(e) => onCategoryIdChange(e.target.value || null)}
+          className={selectCls}
+        >
+          <option value="">Family (default)</option>
+          {categories.filter((c) => !c.isSystem).map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </div>
       <div>
         <label className="text-xs font-medium mb-1 block">
           Home folder (Virtual Root)
@@ -202,6 +252,31 @@ function PrivilegeFields({
           <input type="checkbox" checked={canShare} onChange={(e) => onCanShareChange(e.target.checked)} />
           <span>Can create public share links</span>
         </label>
+        <div className="pt-2 mt-2 border-t space-y-1.5">
+          <p className="text-xs font-medium flex items-center gap-1.5"><Cloud size={12} className="text-[hsl(var(--primary))]" /> Google Drive permissions (OFF by default)</p>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={canAccessGoogleDrive}
+              onChange={(e) => {
+                onCanAccessGoogleDriveChange(e.target.checked);
+                if (!e.target.checked) onCanAddGoogleDriveChange(false);
+              }}
+            />
+            <span>Can access Google Drives shared with them</span>
+          </label>
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={canAddGoogleDrive}
+              onChange={(e) => {
+                onCanAddGoogleDriveChange(e.target.checked);
+                if (e.target.checked) onCanAccessGoogleDriveChange(true);
+              }}
+            />
+            <span>Can connect their own Google Drive(s) and share them with eligible users</span>
+          </label>
+        </div>
         {onDisabledChange && (
           <label className="flex items-center gap-2 text-xs cursor-pointer text-rose-600 dark:text-rose-400 pt-1">
             <input type="checkbox" checked={!!disabled} onChange={(e) => onDisabledChange(e.target.checked)} />
@@ -215,6 +290,10 @@ function PrivilegeFields({
 
 export function UsersPanel() {
   const [users, setUsers] = useState<User[]>([]);
+  const [categories, setCategories] = useState<UserCategory[]>([]);
+  const [showCategories, setShowCategories] = useState(false);
+  const [catForm, setCatForm] = useState({ name: "", color: "emerald" as CategoryColor, description: "" });
+  const [savingCat, setSavingCat] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Create form
@@ -230,6 +309,9 @@ export function UsersPanel() {
     canWrite: true,
     canDelete: true,
     canShare: true,
+    canAccessGoogleDrive: false,
+    canAddGoogleDrive: false,
+    categoryId: null as string | null,
   });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -245,19 +327,66 @@ export function UsersPanel() {
     canWrite: true,
     canDelete: true,
     canShare: true,
+    canAccessGoogleDrive: false,
+    canAddGoogleDrive: false,
+    categoryId: null as string | null,
     disabled: false,
   });
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState("");
 
   const load = () => {
-    fetch("/api/users")
-      .then((r) => r.json())
-      .then((d) => { setUsers(d.users ?? []); setLoading(false); })
+    Promise.all([
+      fetch("/api/users").then((r) => r.json()),
+      fetch("/api/user-categories").then((r) => r.ok ? r.json() : { categories: [] }),
+    ])
+      .then(([u, c]) => {
+        setUsers(u.users ?? []);
+        setCategories(c.categories ?? []);
+        setLoading(false);
+      })
       .catch(() => setLoading(false));
   };
 
   useEffect(() => { load(); }, []);
+
+  const createCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!catForm.name.trim()) return;
+    setSavingCat(true);
+    try {
+      const res = await fetch("/api/user-categories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(catForm),
+      });
+      const d = await res.json();
+      if (!res.ok) toast.error(d.error ?? "Could not create category");
+      else {
+        setCatForm({ name: "", color: "emerald", description: "" });
+        toast.success(`Category "${d.category.name}" created`);
+        load();
+      }
+    } finally {
+      setSavingCat(false);
+    }
+  };
+
+  const deleteCategory = async (cat: UserCategory) => {
+    const ok = await dialogs.confirm({
+      title: `Delete category "${cat.name}"?`,
+      message: "Users in this category will fall back to the default Family label.",
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    const res = await fetch(`/api/user-categories/${cat.id}`, { method: "DELETE" });
+    if (res.ok) load();
+    else {
+      const d = await res.json().catch(() => ({}));
+      toast.error(d.error ?? "Could not delete category");
+    }
+  };
 
   const applyPreset = (p: AccountPreset) => {
     setPreset(p);
@@ -293,12 +422,15 @@ export function UsersPanel() {
         canWrite: form.canWrite,
         canDelete: form.canDelete,
         canShare: form.canShare,
+        canAccessGoogleDrive: form.canAccessGoogleDrive,
+        canAddGoogleDrive: form.canAddGoogleDrive,
+        categoryId: form.role === "OWNER" ? null : form.categoryId,
       }),
     });
     const data = await res.json();
     if (!res.ok) { setError(data.error ?? "Failed"); setSubmitting(false); return; }
     setPreset("FAMILY");
-    setForm({ name: "", email: "", password: "", role: "FAMILY", homeRootPath: null, quotaGb: "", canWrite: true, canDelete: true, canShare: true });
+    setForm({ name: "", email: "", password: "", role: "FAMILY", homeRootPath: null, quotaGb: "", canWrite: true, canDelete: true, canShare: true, canAccessGoogleDrive: false, canAddGoogleDrive: false, categoryId: null });
     setShowForm(false); setSubmitting(false); load();
   };
 
@@ -327,6 +459,9 @@ export function UsersPanel() {
       canWrite: user.canWrite,
       canDelete: user.canDelete,
       canShare: user.canShare,
+      canAccessGoogleDrive: user.canAccessGoogleDrive,
+      canAddGoogleDrive: user.canAddGoogleDrive,
+      categoryId: user.categoryId ?? null,
       disabled: user.disabled,
     });
     setEditError("");
@@ -344,6 +479,9 @@ export function UsersPanel() {
       canWrite: editForm.canWrite,
       canDelete: editForm.canDelete,
       canShare: editForm.canShare,
+      canAccessGoogleDrive: editForm.role === "OWNER" ? true : editForm.canAccessGoogleDrive,
+      canAddGoogleDrive: editForm.role === "OWNER" ? true : editForm.canAddGoogleDrive,
+      categoryId: editForm.role === "OWNER" ? null : editForm.categoryId,
       disabled: editForm.disabled,
     };
     if (editForm.password) body.password = editForm.password;
@@ -365,14 +503,67 @@ export function UsersPanel() {
           <h2 className="text-base font-semibold">Users</h2>
           <p className="text-sm text-[hsl(var(--muted-foreground))] mt-0.5">Manage accounts, scoped Home Roots, quotas, and privileges.</p>
         </div>
-        <button
-          id="settings-add-user"
-          onClick={() => setShowForm((v) => !v)}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 transition-opacity shrink-0"
-        >
-          <Plus size={15} /> Add user
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowCategories((v) => !v)}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg border hover:bg-[hsl(var(--accent))] transition-colors"
+          >
+            <Tag size={14} /> Categories
+          </button>
+          <button
+            id="settings-add-user"
+            onClick={() => setShowForm((v) => !v)}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 transition-opacity shrink-0"
+          >
+            <Plus size={15} /> Add user
+          </button>
+        </div>
       </div>
+
+      {/* Custom categories manager */}
+      {showCategories && (
+        <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold">Custom Account Categories</h3>
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">Create labels like Friends, Work, Clients, or Guests. &quot;Owner&quot; is reserved for server admins.</p>
+          </div>
+          <form onSubmit={createCategory} className="flex flex-wrap items-center gap-2">
+            <input
+              value={catForm.name}
+              onChange={(e) => setCatForm((c) => ({ ...c, name: e.target.value }))}
+              placeholder="e.g. Friends, Work, Clients"
+              required
+              className="flex-1 min-w-[160px] px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border focus:outline-none"
+            />
+            <select
+              value={catForm.color}
+              onChange={(e) => setCatForm((c) => ({ ...c, color: e.target.value as CategoryColor }))}
+              className="px-3 py-1.5 text-sm bg-[hsl(var(--accent))] rounded-lg border"
+            >
+              {CATEGORY_COLORS.map((col) => (
+                <option key={col} value={col}>{col}</option>
+              ))}
+            </select>
+            <button type="submit" disabled={savingCat} className="px-3 py-1.5 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
+              {savingCat && <Loader2 size={13} className="animate-spin" />} Add
+            </button>
+          </form>
+          <div className="flex flex-wrap gap-2">
+            {categories.map((cat) => (
+              <span key={cat.id} className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${CATEGORY_BADGE_CLASSES[cat.color] ?? CATEGORY_BADGE_CLASSES.slate}`}>
+                {cat.name}
+                <span className="opacity-65">({cat.userCount ?? 0})</span>
+                {!cat.isSystem && (
+                  <button type="button" onClick={() => deleteCategory(cat)} className="hover:opacity-100 opacity-60" aria-label={`Delete ${cat.name}`}>
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Create form */}
       {showForm && (
@@ -441,6 +632,13 @@ export function UsersPanel() {
             onCanDeleteChange={(v) => setForm((f) => ({ ...f, canDelete: v }))}
             canShare={form.canShare}
             onCanShareChange={(v) => setForm((f) => ({ ...f, canShare: v }))}
+            canAccessGoogleDrive={form.canAccessGoogleDrive}
+            onCanAccessGoogleDriveChange={(v) => setForm((f) => ({ ...f, canAccessGoogleDrive: v }))}
+            canAddGoogleDrive={form.canAddGoogleDrive}
+            onCanAddGoogleDriveChange={(v) => setForm((f) => ({ ...f, canAddGoogleDrive: v }))}
+            categoryId={form.categoryId}
+            onCategoryIdChange={(v) => setForm((f) => ({ ...f, categoryId: v }))}
+            categories={categories}
           />
 
           {error && <p className="text-xs text-[hsl(var(--destructive))]">{error}</p>}
@@ -471,9 +669,15 @@ export function UsersPanel() {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <p className="text-sm font-medium truncate">{user.name}</p>
-                      <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${user.role === "OWNER" ? "bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]" : isScoped ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400" : "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"}`}>
-                        {user.role === "OWNER" ? "Owner" : isScoped ? "Scoped" : "Family"}
+                      <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${user.role === "OWNER" ? "bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))]" : user.category ? CATEGORY_BADGE_CLASSES[user.category.color] ?? CATEGORY_BADGE_CLASSES.slate : isScoped ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400" : "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"}`}>
+                        {user.role === "OWNER" ? "Owner" : user.category?.name ?? (isScoped ? "Scoped" : "Family")}
                       </span>
+                      {user.role !== "OWNER" && user.canAddGoogleDrive && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-700 dark:text-sky-400">Can add Drive</span>
+                      )}
+                      {user.role !== "OWNER" && !user.canAddGoogleDrive && user.canAccessGoogleDrive && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/12 text-sky-700 dark:text-sky-400">Drive enabled</span>
+                      )}
                       {user.disabled && (
                         <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-rose-500/12 text-rose-600 dark:text-rose-400 font-medium">
                           <Ban size={10} /> Suspended
@@ -594,6 +798,13 @@ export function UsersPanel() {
               onCanDeleteChange={(v) => setEditForm((f) => ({ ...f, canDelete: v }))}
               canShare={editForm.canShare}
               onCanShareChange={(v) => setEditForm((f) => ({ ...f, canShare: v }))}
+              canAccessGoogleDrive={editForm.canAccessGoogleDrive}
+              onCanAccessGoogleDriveChange={(v) => setEditForm((f) => ({ ...f, canAccessGoogleDrive: v }))}
+              canAddGoogleDrive={editForm.canAddGoogleDrive}
+              onCanAddGoogleDriveChange={(v) => setEditForm((f) => ({ ...f, canAddGoogleDrive: v }))}
+              categoryId={editForm.categoryId}
+              onCategoryIdChange={(v) => setEditForm((f) => ({ ...f, categoryId: v }))}
+              categories={categories}
               disabled={editForm.disabled}
               onDisabledChange={(v) => setEditForm((f) => ({ ...f, disabled: v }))}
             />

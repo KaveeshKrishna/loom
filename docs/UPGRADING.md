@@ -70,6 +70,15 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 3.0.0
+
+No manual `.env` edits required: `./scripts/update.sh` applies the additive migration (`20261228000000_v3_gdrive_vault_categories`) automatically. Rollback to 2.4.0 remains safe.
+
+- **All existing non-Owner accounts** start with Google Drive access **OFF** (`canAccessGoogleDrive = false`, `canAddGoogleDrive = false`). Enable access per user in **Settings → Users** and per Drive account in **Settings → Google Drive**.
+- **Google Drive setup:** Open **Settings → Google Drive**, copy the Authorized Redirect URI, paste your Google Cloud OAuth Client ID and Secret once (encrypted in Postgres), then connect accounts from **Google Drive**. Set your Google OAuth consent screen to **In Production** to avoid 7-day token expiry — see [docs/GOOGLE-DRIVE.md](GOOGLE-DRIVE.md).
+- **Optional encryption keys:** To isolate Google OAuth tokens and backup DEKs from `BETTER_AUTH_SECRET`, optionally set `LOOM_GDRIVE_ENCRYPTION_KEY` / `LOOM_BACKUP_MASTER_KEY` before connecting accounts (see [docs/CONFIGURATION.md](CONFIGURATION.md)). Back up any **Recovery Key** printed when creating a LoomVault backup vault.
+- **Native apps:** Windows and Android app source trees were updated for bridge `apiVersion: 3` and Drive capability flags; existing installed apps continue to work cleanly via web fallback until you compile and release new versions.
+
 ### 2.4.0
 
 No manual steps: `./scripts/update.sh`. An additive migration (`20261214000000_scoped_roots_and_privileges`) adds optional user workspace confinement (`homeRootPath`), storage quota limits (`storageQuotaBytes`), granular capability flags (`canWrite`, `canDelete`, `canShare`, `disabled`, `scopeVersion`), and an index on `trash_items(originalPath)`. Rollback to 2.3.x remains safe. Existing accounts keep full defaults (`homeRootPath = null`, `canWrite = canDelete = canShare = true`, unlimited quota) until edited in **Settings → Users**.

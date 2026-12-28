@@ -4,6 +4,11 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.4.0
+
+- **Loom 3.0 bridge (`apiVersion: 3`) & Google Drive capabilities.** Parses and persists `canAccessGoogleDrive` and `canAddGoogleDrive` account flags from the server and accepts optional Google Drive context (`driveAccountId`, `folderId`) on `setLocation` messages.
+- **Built-in web improvements on Loom 3.0:** Automatically picks up multi-account Google Drive browsing/transfers, LoomVault backups (Owner), custom user categories, video zoom (`1×–5×`) with docked playback controls, and the fixed touchscreen zoom/pan gesture stage.
+
 ## 1.3.0
 
 - **Scoped Home Root & permission-aware UI** (needs Loom 2.4.0): shows scoped workspaces directly from **Home** without exposing parent paths, disables uploads and read-only folders when write access is off, hides **Wipe everything uploaded** when delete access is off, and blocks **Replace** on conflicts for upload-only accounts.

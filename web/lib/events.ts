@@ -166,6 +166,9 @@ export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent 
   for (const d of ev.dirs) {
     if (d === "__devices__") {
       if (!ev.userId || ev.userId === scope.userId) special.add(d);
+    } else if (d === "__gdrive__") {
+      if (scope.isOwner) special.add(d);
+      else if (!ev.userId || ev.userId === scope.userId) special.add(d);
     } else if (d === "*") {
       special.add(d);
     } else if (d === ".LoomTrash") {

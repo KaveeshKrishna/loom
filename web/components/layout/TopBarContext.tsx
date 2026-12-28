@@ -65,6 +65,8 @@ export interface UserCapabilities {
   canWrite: boolean;
   canDelete: boolean;
   canShare: boolean;
+  canAccessGoogleDrive: boolean;
+  canAddGoogleDrive: boolean;
   scopeVersion: number;
 }
 
@@ -74,6 +76,8 @@ const DEFAULT_USER_CAPS: UserCapabilities = {
   canWrite: true,
   canDelete: true,
   canShare: true,
+  canAccessGoogleDrive: false,
+  canAddGoogleDrive: false,
   scopeVersion: 1,
 };
 

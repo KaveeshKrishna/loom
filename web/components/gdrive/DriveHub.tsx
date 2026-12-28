@@ -1,0 +1,515 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  Cloud,
+  Plus,
+  Search,
+  Loader2,
+  RefreshCw,
+  AlertTriangle,
+  Settings,
+  Shield,
+  FolderLock,
+  Trash2,
+  ExternalLink,
+  X,
+} from "lucide-react";
+import { formatBytes } from "@/lib/utils";
+import { useNav, useUserCaps } from "@/components/layout/TopBarContext";
+import { toast } from "@/components/ui/Toaster";
+import { dialogs } from "@/components/ui/Dialog";
+import { FileIcon } from "@/components/files/FileIcon";
+import { DriveFolderPicker } from "./DriveFolderPicker";
+
+interface DriveAccountCard {
+  id: string;
+  label: string;
+  color: string;
+  email: string | null;
+  scopeMode: "FULL" | "READONLY";
+  status: "CONNECTED" | "NEEDS_REAUTH" | "DISABLED" | "ERROR";
+  quotaLimitBytes: string | null;
+  quotaUsedBytes: string | null;
+  scopedFolder: { id: string; name: string } | null;
+  permissions: {
+    isOwner: boolean;
+    isCreator: boolean;
+    canView: boolean;
+    canDownload: boolean;
+    canUpload: boolean;
+    canEdit: boolean;
+    canDelete: boolean;
+    canTransfer: boolean;
+    canManage: boolean;
+    canShare: boolean;
+  };
+}
+
+interface SearchResult {
+  id: string;
+  driveAccountId: string;
+  driveAccountLabel?: string;
+  name: string;
+  type: "FILE" | "DIRECTORY";
+  mimeType: string;
+  size: string | null;
+}
+
+const ACCENT_DOT: Record<string, string> = {
+  sky: "bg-sky-500",
+  indigo: "bg-indigo-500",
+  emerald: "bg-emerald-500",
+  amber: "bg-amber-500",
+  rose: "bg-rose-500",
+  violet: "bg-violet-500",
+  slate: "bg-slate-500",
+};
+
+export function DriveHub() {
+  const router = useRouter();
+  const caps = useUserCaps();
+  const { setBreadcrumbs } = useNav();
+  const [accounts, setAccounts] = useState<DriveAccountCard[]>([]);
+  const [configured, setConfigured] = useState(true);
+  const [canAdd, setCanAdd] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [searchQ, setSearchQ] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchResult[] | null>(null);
+  const [searching, setSearching] = useState(false);
+
+  // Connect modal
+  const [showConnect, setShowConnect] = useState(false);
+  const [connectForm, setConnectForm] = useState({ label: "", color: "sky", scopeMode: "FULL" as "FULL" | "READONLY" });
+  const [connecting, setConnecting] = useState(false);
+
+  // Creator/Owner quick share modal
+  const [shareAcc, setShareAcc] = useState<DriveAccountCard | null>(null);
+  const [shareEligible, setShareEligible] = useState<{ id: string; name: string; email: string }[]>([]);
+  const [shareGrants, setShareGrants] = useState<{ id: string; userId: string; rootFolderName: string | null; user: { name: string; email: string }; canView: boolean; canDownload: boolean; canUpload: boolean; canEdit: boolean; canDelete: boolean; canTransfer: boolean }[]>([]);
+  const [shareTargetId, setShareTargetId] = useState("");
+  const [shareDraft, setShareDraft] = useState({ canView: true, canDownload: true, canUpload: false, canEdit: false, canDelete: false, canTransfer: false, rootFolderId: null as string | null, rootFolderName: null as string | null });
+  const [pickingFolder, setPickingFolder] = useState(false);
+
+  useEffect(() => {
+    setBreadcrumbs([{ label: "Google Drive", href: "/drive" }]);
+  }, [setBreadcrumbs]);
+
+  const load = useCallback(async () => {
+    try {
+      const [stRes, accRes] = await Promise.all([fetch("/api/gdrive/status"), fetch("/api/gdrive/accounts")]);
+      if (stRes.ok) {
+        const s = await stRes.json();
+        setConfigured(Boolean(s.configured));
+        setCanAdd(Boolean(s.canAdd));
+      }
+      if (accRes.ok) {
+        const a = await accRes.json();
+        setAccounts(a.accounts ?? []);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("gdSuccess")) toast.success(sp.get("gdSuccess") === "reconnected" ? "Google Drive reconnected" : "Google Drive connected!");
+    if (sp.get("gdError")) toast.error(sp.get("gdError")!);
+  }, [load]);
+
+  const startConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnecting(true);
+    try {
+      const res = await fetch("/api/gdrive/oauth/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...connectForm, returnTo: "/drive" }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        toast.error(d.error ?? "Failed to start Google sign-in");
+        setConnecting(false);
+        return;
+      }
+      window.location.href = d.url;
+    } catch {
+      setConnecting(false);
+    }
+  };
+
+  const runSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!searchQ.trim()) {
+      setSearchResults(null);
+      return;
+    }
+    setSearching(true);
+    try {
+      const res = await fetch(`/api/gdrive/search?q=${encodeURIComponent(searchQ.trim())}`);
+      if (res.ok) {
+        const d = await res.json();
+        setSearchResults(d.results ?? []);
+      }
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const openShare = async (acc: DriveAccountCard) => {
+    setShareAcc(acc);
+    setShareTargetId("");
+    const res = await fetch(`/api/gdrive/accounts/${acc.id}/permissions`);
+    if (res.ok) {
+      const d = await res.json();
+      setShareEligible(d.eligibleUsers ?? []);
+      setShareGrants(d.grants ?? []);
+    }
+  };
+
+  const saveShare = async () => {
+    if (!shareAcc || !shareTargetId) return;
+    const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: shareTargetId, ...shareDraft }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) toast.error(d.error ?? "Could not share Drive");
+    else {
+      toast.success("Sharing updated");
+      openShare(shareAcc);
+    }
+  };
+
+  const removeShare = async (userId: string) => {
+    if (!shareAcc) return;
+    const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId }),
+    });
+    if (res.ok) openShare(shareAcc);
+  };
+
+  const disconnect = async (acc: DriveAccountCard) => {
+    const ok = await dialogs.confirm({
+      title: `Disconnect "${acc.label}"?`,
+      message: "Access token will be revoked and cached previews removed.",
+      confirmLabel: "Disconnect",
+      danger: true,
+    });
+    if (!ok) return;
+    const res = await fetch(`/api/gdrive/accounts/${acc.id}`, { method: "DELETE" });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) toast.error(d.error ?? "Could not disconnect");
+    else load();
+  };
+
+  const reconnect = async (acc: DriveAccountCard) => {
+    const res = await fetch("/api/gdrive/oauth/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reconnectAccountId: acc.id, returnTo: "/drive" }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.url) window.location.href = d.url;
+  };
+
+  if (loading) {
+    return (
+      <div className="flex justify-center py-20">
+        <Loader2 size={24} className="animate-spin text-[hsl(var(--muted-foreground))]" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold flex items-center gap-2">
+            <Cloud size={22} className="text-[hsl(var(--primary))]" /> Google Drive
+          </h1>
+          <p className="text-sm text-[hsl(var(--muted-foreground))]">
+            Browse, stream, edit, upload, and transfer across all authorized Google Drive accounts in one place.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {caps.isOwner && (
+            <Link href="/settings?tab=gdrive" className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))]">
+              <Settings size={14} /> Settings
+            </Link>
+          )}
+          {canAdd && configured && (
+            <button onClick={() => setShowConnect(true)} className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90">
+              <Plus size={14} /> Connect Google Drive
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!configured && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-medium">Google OAuth is not configured yet</p>
+              <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                {caps.isOwner
+                  ? "Add your Google Cloud OAuth Client ID and Secret once in Settings → Google Drive to connect your Gmail accounts."
+                  : "Ask the server Owner to configure Google Drive OAuth credentials."}
+              </p>
+            </div>
+          </div>
+          {caps.isOwner && (
+            <Link href="/settings?tab=gdrive" className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg shrink-0">
+              Configure now
+            </Link>
+          )}
+        </div>
+      )}
+
+      {/* Unified Cross-Drive Search */}
+      {accounts.length > 0 && (
+        <form onSubmit={runSearch} className="flex gap-2">
+          <div className="relative flex-1">
+            <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
+            <input
+              value={searchQ}
+              onChange={(e) => {
+                setSearchQ(e.target.value);
+                if (!e.target.value) setSearchResults(null);
+              }}
+              placeholder="Search across all authorized Google Drives…"
+              className="w-full pl-9 pr-3 py-2 text-sm bg-[hsl(var(--card))] border rounded-xl focus:outline-none focus:border-[hsl(var(--primary)/0.5)]"
+            />
+          </div>
+          <button type="submit" disabled={searching} className="px-4 py-2 text-sm font-medium bg-[hsl(var(--primary))] text-white rounded-xl hover:opacity-90">
+            {searching ? <Loader2 size={15} className="animate-spin" /> : "Search"}
+          </button>
+        </form>
+      )}
+
+      {/* Search Results */}
+      {searchResults !== null && (
+        <div className="bg-[hsl(var(--card))] border rounded-xl overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-2.5 border-b bg-[hsl(var(--accent)/0.4)]">
+            <span className="text-xs font-medium">{searchResults.length} result{searchResults.length === 1 ? "" : "s"} across your Drives</span>
+            <button onClick={() => setSearchResults(null)} className="text-xs text-[hsl(var(--muted-foreground))] hover:underline">Clear</button>
+          </div>
+          {searchResults.length === 0 ? (
+            <p className="py-8 text-center text-sm text-[hsl(var(--muted-foreground))]">No matching files found.</p>
+          ) : (
+            <div className="divide-y">
+              {searchResults.map((r) => (
+                <button
+                  key={`${r.driveAccountId}:${r.id}`}
+                  onClick={() => router.push(r.type === "DIRECTORY" ? `/drive/${r.driveAccountId}?folder=${encodeURIComponent(r.id)}` : `/drive/${r.driveAccountId}?highlight=${encodeURIComponent(r.id)}`)}
+                  className="w-full flex items-center gap-3 px-4 py-2.5 hover:bg-[hsl(var(--accent))] text-left"
+                >
+                  <FileIcon mimeType={r.mimeType} type={r.type} size={18} name={r.name} />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-medium truncate">{r.name}</p>
+                    <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+                      {r.driveAccountLabel} {r.size ? `· ${formatBytes(Number(r.size))}` : ""}
+                    </p>
+                  </div>
+                  <ExternalLink size={14} className="text-[hsl(var(--muted-foreground))] shrink-0" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Account Cards */}
+      {accounts.length === 0 ? (
+        <div className="border rounded-2xl py-16 px-4 text-center space-y-2 bg-[hsl(var(--card))]">
+          <Cloud size={36} className="mx-auto text-[hsl(var(--muted-foreground))] opacity-60" />
+          <p className="font-medium">No Google Drive accounts available</p>
+          <p className="text-xs text-[hsl(var(--muted-foreground))]">
+            {canAdd && configured ? "Click \"Connect Google Drive\" above to link your first Gmail account." : "No Google Drive accounts have been shared with you yet."}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {accounts.map((acc) => {
+            const used = Number(acc.quotaUsedBytes ?? 0);
+            const limit = acc.quotaLimitBytes ? Number(acc.quotaLimitBytes) : null;
+            const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+            return (
+              <div key={acc.id} className="bg-[hsl(var(--card))] border rounded-2xl p-4 flex flex-col gap-3 hover:border-[hsl(var(--primary)/0.4)] transition-colors">
+                <div className="flex items-start justify-between gap-2">
+                  <Link href={`/drive/${acc.id}`} className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <span className={`w-3 h-3 rounded-full shrink-0 ${ACCENT_DOT[acc.color] ?? ACCENT_DOT.sky}`} />
+                    <div className="min-w-0">
+                      <p className="font-semibold text-sm truncate">{acc.label}</p>
+                      <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
+                        {acc.scopedFolder ? (
+                          <span className="inline-flex items-center gap-1"><FolderLock size={11} /> {acc.scopedFolder.name}</span>
+                        ) : (
+                          acc.email
+                        )}
+                      </p>
+                    </div>
+                  </Link>
+                  <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium shrink-0 ${acc.status === "CONNECTED" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400" : "bg-amber-500/15 text-amber-700 dark:text-amber-400"}`}>
+                    {acc.status === "NEEDS_REAUTH" ? "Reconnect" : acc.status}
+                  </span>
+                </div>
+
+                {limit !== null && (
+                  <div className="space-y-1">
+                    <div className="h-2 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                      <div className={pct > 90 ? "h-full bg-red-500" : pct > 75 ? "h-full bg-amber-500" : "h-full bg-[hsl(var(--primary))]"} style={{ width: `${pct}%` }} />
+                    </div>
+                    <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                      {formatBytes(used)} of {formatBytes(limit)} used ({pct}%)
+                    </p>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-1 mt-auto">
+                  {acc.permissions.canUpload && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Upload</span>}
+                  {acc.permissions.canEdit && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Edit</span>}
+                  {acc.permissions.canDelete && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Delete</span>}
+                  {acc.permissions.canTransfer && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))]">Transfer</span>}
+                  {acc.scopeMode === "READONLY" && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-400">Read-only</span>}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t">
+                  <Link href={`/drive/${acc.id}`} className="text-xs font-medium text-[hsl(var(--primary))] hover:underline">
+                    Browse files →
+                  </Link>
+                  <div className="flex items-center gap-1">
+                    {acc.status === "NEEDS_REAUTH" && acc.permissions.canManage && (
+                      <button onClick={() => reconnect(acc)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-amber-500" title="Reconnect">
+                        <RefreshCw size={14} />
+                      </button>
+                    )}
+                    {acc.permissions.canShare && (
+                      <button onClick={() => openShare(acc)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]" title="Share with Loom users">
+                        <Shield size={14} />
+                      </button>
+                    )}
+                    {acc.permissions.canManage && (
+                      <button onClick={() => disconnect(acc)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]" title="Disconnect">
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Connect Modal */}
+      {showConnect && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onClick={(e) => e.target === e.currentTarget && setShowConnect(false)}>
+          <form onSubmit={startConnect} className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Connect Google Drive</h3>
+              <button type="button" onClick={() => setShowConnect(false)} className="p-1 rounded hover:bg-[hsl(var(--accent))]"><X size={16} /></button>
+            </div>
+            <div>
+              <label className="text-xs font-medium mb-1 block">Friendly name</label>
+              <input value={connectForm.label} onChange={(e) => setConnectForm((f) => ({ ...f, label: e.target.value }))} required placeholder="e.g. Personal Gmail, Archive 1" className="w-full px-3 py-2 text-sm bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium mb-1 block">Color badge</label>
+                <select value={connectForm.color} onChange={(e) => setConnectForm((f) => ({ ...f, color: e.target.value }))} className="w-full px-3 py-2 text-sm bg-[hsl(var(--accent))] border rounded-lg">
+                  {Object.keys(ACCENT_DOT).map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium mb-1 block">Access scope</label>
+                <select value={connectForm.scopeMode} onChange={(e) => setConnectForm((f) => ({ ...f, scopeMode: e.target.value as "FULL" | "READONLY" }))} className="w-full px-3 py-2 text-sm bg-[hsl(var(--accent))] border rounded-lg">
+                  <option value="FULL">Full (read &amp; write)</option>
+                  <option value="READONLY">Read-only</option>
+                </select>
+              </div>
+            </div>
+            {!caps.isOwner && (
+              <p className="text-[11px] text-[hsl(var(--muted-foreground))] bg-[hsl(var(--accent)/0.6)] p-2.5 rounded-lg border">
+                By connecting this Google Drive account, you acknowledge that the Loom server Owner has permanent oversight and can view, manage permissions for, or disconnect any connected Drive.
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowConnect(false)} className="px-3 py-2 text-xs rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button type="submit" disabled={connecting} className="px-4 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
+                {connecting && <Loader2 size={13} className="animate-spin" />} Continue to Google
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Peer Share Modal (for creator or Owner) */}
+      {shareAcc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onClick={(e) => e.target === e.currentTarget && setShareAcc(null)}>
+          <div className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Share &quot;{shareAcc.label}&quot;</h3>
+              <button onClick={() => setShareAcc(null)} className="p-1 rounded hover:bg-[hsl(var(--accent))]"><X size={16} /></button>
+            </div>
+            {shareGrants.length > 0 && (
+              <div className="divide-y border rounded-lg">
+                {shareGrants.map((g) => (
+                  <div key={g.id} className="px-3 py-2 flex items-center justify-between text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">{g.user.name}</p>
+                      <p className="text-[11px] text-[hsl(var(--muted-foreground))]">{g.rootFolderName ? `Folder: ${g.rootFolderName}` : "Whole Drive"}</p>
+                    </div>
+                    <button onClick={() => removeShare(g.userId)} className="p-1 hover:text-[hsl(var(--destructive))]"><Trash2 size={13} /></button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="space-y-2 border-t pt-3">
+              <p className="text-xs font-medium">Share with eligible Loom user</p>
+              <select value={shareTargetId} onChange={(e) => setShareTargetId(e.target.value)} className="w-full px-3 py-2 text-xs bg-[hsl(var(--accent))] border rounded-lg">
+                <option value="">Select user…</option>
+                {shareEligible.map((u) => <option key={u.id} value={u.id}>{u.name} ({u.email})</option>)}
+              </select>
+              {shareTargetId && (
+                <>
+                  <div className="grid grid-cols-2 gap-1.5 text-xs">
+                    {(["canView", "canDownload", "canUpload", "canEdit", "canDelete", "canTransfer"] as const).map((k) => (
+                      <label key={k} className="flex items-center gap-1.5">
+                        <input type="checkbox" checked={shareDraft[k]} onChange={(e) => setShareDraft((d) => ({ ...d, [k]: e.target.checked }))} />
+                        {k.replace(/^can/, "")}
+                      </label>
+                    ))}
+                  </div>
+                  <button type="button" onClick={() => setPickingFolder(true)} className="w-full py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]">
+                    {shareDraft.rootFolderName ? `Restricted to: ${shareDraft.rootFolderName}` : "Scope to specific folder (optional)"}
+                  </button>
+                  <button onClick={saveShare} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg">Save Share</button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pickingFolder && shareAcc && (
+        <DriveFolderPicker
+          accountId={shareAcc.id}
+          onCancel={() => setPickingFolder(false)}
+          onPick={(fid, name) => {
+            setShareDraft((d) => ({ ...d, rootFolderId: fid === "root" ? null : fid, rootFolderName: fid === "root" ? null : name }));
+            setPickingFolder(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}

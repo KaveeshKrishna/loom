@@ -83,6 +83,8 @@ export interface AppUser {
   canWrite?: boolean;
   canDelete?: boolean;
   canShare?: boolean;
+  canAccessGoogleDrive?: boolean;
+  canAddGoogleDrive?: boolean;
   storageQuotaBytes?: string | null;
   scopeVersion?: number;
 }

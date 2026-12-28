@@ -33,6 +33,11 @@ interface Props {
   startEditing?: boolean;
   /** Parent registers a guard so it can ask before closing with unsaved changes. */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Optional remote source overrides (used for Google Drive files). */
+  contentUrl?: string;
+  saveUrl?: string;
+  allowEdit?: boolean;
+  isRemote?: boolean;
 }
 
 const isMarkdown = (name: string) => /\.(md|markdown|mdx)$/i.test(name);
@@ -50,7 +55,7 @@ function useIsDark() {
   return dark;
 }
 
-export default function TextViewer({ relativePath, name, startEditing, onDirtyChange }: Props) {
+export default function TextViewer({ relativePath, name, startEditing, onDirtyChange, contentUrl, saveUrl, allowEdit = true, isRemote = false }: Props) {
   const [content, setContent] = useState<string>("");
   const [original, setOriginal] = useState<string>("");
   const [version, setVersion] = useState<string | null>(null);
@@ -73,12 +78,13 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
     setLoading(true);
     setError(null);
     try {
-      const d = await api<{ content: string; version: string; editable: boolean }>(`/api/files/content?path=${encodeURIComponent(relativePath)}`);
+      const url = contentUrl ?? `/api/files/content?path=${encodeURIComponent(relativePath)}`;
+      const d = await api<{ content: string; version: string; editable: boolean }>(url);
       setContent(d.content);
       setOriginal(d.content);
       setVersion(d.version);
-      setEditable(d.editable);
-      if (startEditing && d.editable) {
+      setEditable(allowEdit && d.editable);
+      if (startEditing && allowEdit && d.editable) {
         setEditing(true);
         setMode("source");
       }
@@ -87,7 +93,7 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
     } finally {
       setLoading(false);
     }
-  }, [relativePath, startEditing]);
+  }, [relativePath, startEditing, contentUrl, allowEdit]);
 
   useEffect(() => {
     load();
@@ -109,14 +115,14 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
       if (saving) return;
       setSaving(true);
       try {
-        const r = await api<{ version: string }>("/api/files/content", {
+        const r = await api<{ version: string }>(saveUrl ?? "/api/files/content", {
           method: "PUT",
           json: { path: relativePath, content, baseVersion: force ? undefined : version },
         });
         setVersion(r.version);
         setOriginal(content);
-        emitDirChange([parentOf(relativePath)]);
-        toast.success("Saved — the previous version is in Trash for 15 days");
+        if (!isRemote) emitDirChange([parentOf(relativePath)]);
+        toast.success(isRemote ? "Saved to Google Drive" : "Saved — the previous version is in Trash for 15 days");
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
           const overwrite = await dialogs.confirm({
@@ -137,7 +143,7 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
         setSaving(false);
       }
     },
-    [saving, relativePath, content, version]
+    [saving, relativePath, content, version, saveUrl, isRemote]
   );
   saveRef.current = () => save();
 

@@ -23,8 +23,9 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Download, FolderInput, Copy, Star, Trash2, X, CheckSquare, Edit2, Scissors, ClipboardPaste, Info, Pin, PinOff,
   FolderOpen, ExternalLink, UploadCloud, FolderUp, FolderPlus, FilePlus, Plus, ArrowUpDown, SlidersHorizontal, Folder,
-  AlertTriangle, Search, Share2, FileArchive,
+  AlertTriangle, Search, Share2, FileArchive, CloudUpload,
 } from "lucide-react";
+import { SendToDriveDialog } from "./SendToDriveDialog";
 import { cn, formatBytes, sortNodes, matchesTypeFilter } from "@/lib/utils";
 import { filesHref, parentOf } from "@/lib/client/api";
 import type { LNode } from "@/lib/client/types";
@@ -156,6 +157,7 @@ export function FileBrowser({
   // ── menus ──
   const [menu, setMenu] = useState<{ x: number; y: number; node: LNode | null } | null>(null);
   const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
+  const [driveSendTargets, setDriveSendTargets] = useState<LNode[] | null>(null);
   const [sortMenu, setSortMenu] = useState<{ x: number; y: number } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
@@ -285,6 +287,9 @@ export function FileBrowser({
       if (caps.canWrite && allowDownload) {
         items.push({ label: "Copy to…", icon: <Copy size={15} />, onClick: () => doMoveTo(targets, true) });
       }
+      if ((caps.isOwner || caps.canAccessGoogleDrive || caps.canAddGoogleDrive) && allowDownload) {
+        items.push({ label: "Send to Google Drive…", icon: <CloudUpload size={15} />, onClick: () => setDriveSendTargets(targets) });
+      }
       if (allowEdit) {
         items.push({ label: "Cut", icon: <Scissors size={15} />, onClick: () => cutToClipboard(targets.map((t) => t.relativePath)), shortcut: "Ctrl+X", separatorBefore: true });
       }
@@ -315,7 +320,7 @@ export function FileBrowser({
       }
       return items;
     },
-    [isFolder, effectiveCanWrite, caps.canWrite, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder, canDownloadNode, canEditNode, canDeleteNode, canShareNode, canInspectNode]
+    [isFolder, effectiveCanWrite, caps.canWrite, caps.isOwner, caps.canAccessGoogleDrive, caps.canAddGoogleDrive, folderPath, clipboard, paste, display, targetsFor, favoriteIds, pins, open, showPath, router, doMoveTo, cutToClipboard, copyToClipboard, toggleFav, togglePin, showDetailsFor, chooseUploadFiles, chooseUploadFolder, canDownloadNode, canEditNode, canDeleteNode, canShareNode, canInspectNode]
   );
 
   // ── drag & drop ──
@@ -744,6 +749,9 @@ export function FileBrowser({
                 {caps.canWrite && selectedNodes.every(canDownloadNode) && (
                   <BarBtn icon={<Copy size={16} />} label="Copy to" onClick={() => doMoveTo(selectedNodes, true)} />
                 )}
+                {(caps.isOwner || caps.canAccessGoogleDrive || caps.canAddGoogleDrive) && selectedNodes.every(canDownloadNode) && (
+                  <BarBtn icon={<CloudUpload size={16} />} label="To Drive" onClick={() => setDriveSendTargets(selectedNodes)} />
+                )}
                 {selectedNodes.every(canInspectNode) && (
                   <BarBtn icon={<Star size={16} />} label="Star" onClick={() => toggleFav(selectedNodes)} />
                 )}
@@ -872,6 +880,14 @@ export function FileBrowser({
             { label: "Ascending", checked: sortDir === "asc", separatorBefore: true, onClick: () => { setUserSorted(true); setSort(sortKey, "asc"); } },
             { label: "Descending", checked: sortDir === "desc", onClick: () => { setUserSorted(true); setSort(sortKey, "desc"); } },
           ]}
+        />
+      )}
+
+      {driveSendTargets && (
+        <SendToDriveDialog
+          localPaths={driveSendTargets.map((n) => n.relativePath)}
+          allowMove={driveSendTargets.every(canDeleteNode)}
+          onClose={() => setDriveSendTargets(null)}
         />
       )}
 

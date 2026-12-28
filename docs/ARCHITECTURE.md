@@ -259,6 +259,15 @@ Files are served from Loom's own origin, so a malicious file must not be able to
 - thumbnails and previews are only served to users allowed to see at least one file with that content (`web/lib/cache-access.ts`);
 - the app itself sends `frame-ancestors`, `Referrer-Policy` and `Permissions-Policy` headers on every page.
 
+## Google Drive, Custom Categories & LoomVault Backups (3.0+)
+
+- **Custom Categories (`UserCategory`)**: `Role` stays strictly `OWNER | FAMILY` so authorization never relies on user-chosen display titles. Custom labels (e.g., *Friends*, *Work*, *Clients*) live in `user_categories` with reserved-name guards blocking `"owner"`/`"admin"`.
+- **Google Drive Proxy (`web/lib/gdrive/`)**: Pure `fetch` REST v3 wrapper with per-account token-refresh mutexes, polite concurrency caps (`LOOM_GDRIVE_MAX_CONCURRENT`), jittered exponential backoff honoring `Retry-After`, HTTPS Google-domain redirect allowlists, and `supportsAllDrives=true`. Tokens, client secrets, and resumable session URIs are encrypted at rest (HKDF-SHA256 + AES-256-GCM) and never sent to clients.
+- **Google Drive Permissions (`web/lib/gdrive/permissions.ts`)**: Strict default-deny (`canAccessGoogleDrive`, `canAddGoogleDrive`, and all `GoogleDrivePermission` flags default `false`). Supports optional `rootFolderId` virtual-root confinement checked via cached ancestor traversal. Creators with `canAddGoogleDrive` may share *their own* linked Drive with users who have `canAccessGoogleDrive = true`. Every `OWNER` always has irrevocable full oversight across all Drive accounts.
+- **Drive Video Playback (`web/lib/gdrive/hls-bridge.ts`)**: Browser-compatible formats stream via range-aware proxy (`206`). Non-compatible formats transcode via an ephemeral `127.0.0.1:0` token-gated loopback Range proxy (`-protocol_whitelist http,tcp -max_redirects 0`) caching under `/cache/gdrive/videos/`.
+- **Viewer Zoom/Pan (`ZoomPanStage.tsx`)**: Unified pointer-event state machine with `touch-action: none`, seamless 2→1 finger pinch handoff, focal-point zoom, rotation-aware bounds clamping, double-tap/wheel zoom, and video zoom (`1×–5×`) with a docked external playback bar while zoomed.
+- **LoomVault Backups (`scanner/src/backup/`)**: Runs in `loom-scanner` (`backup_runs` via `SKIP LOCKED`) so long backups survive web restarts. Pipeline: idle-drive `size+mtime` diff → FastCDC rolling chunks (1–8 MiB) → smart lossless `zstd` (Node 22 built-in) → `AES-256-GCM` → ~64 MiB packs → weighted multi-account striping (`NONE`, `XOR_PARITY k+1`, Cauchy GF(2⁸) `REED_SOLOMON k+m`, `MIRROR_2X`) honoring live Google `storageQuota` + Gmail reserve + 750 GB/day limits + encrypted manifest quorum across ≥ 3 Drive accounts. See [GOOGLE-DRIVE.md](GOOGLE-DRIVE.md) and [BACKUPS.md](BACKUPS.md).
+
 ## Schema and migrations
 
 The schema lives in `web/prisma/schema.prisma`. A byte-identical copy lives in `scanner/prisma/schema.prisma` so the scanner's Docker image can generate a matching Prisma client at build time; `scripts/sync-schema.sh` checks that the two match (run it with `--fix` if you edit one by hand), and CI enforces it.

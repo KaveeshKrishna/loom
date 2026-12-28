@@ -65,6 +65,10 @@ pub struct UserInfo {
     pub can_delete: bool,
     #[serde(default = "default_true")]
     pub can_share: bool,
+    #[serde(default)]
+    pub can_access_google_drive: bool,
+    #[serde(default)]
+    pub can_add_google_drive: bool,
     pub storage_quota_bytes: Option<String>,
     #[serde(default = "default_scope_version")]
     pub scope_version: i64,
@@ -127,6 +131,8 @@ impl Config {
             can_write: v["canWrite"].as_bool().unwrap_or(true),
             can_delete: v["canDelete"].as_bool().unwrap_or(true),
             can_share: v["canShare"].as_bool().unwrap_or(true),
+            can_access_google_drive: v["canAccessGoogleDrive"].as_bool().unwrap_or(false),
+            can_add_google_drive: v["canAddGoogleDrive"].as_bool().unwrap_or(false),
             storage_quota_bytes: v["storageQuotaBytes"].as_str().map(String::from),
             scope_version,
         });
@@ -149,6 +155,8 @@ impl Config {
             can_write: u.can_write,
             can_delete: u.can_delete,
             can_share: u.can_share,
+            can_access_google_drive: u.can_access_google_drive,
+            can_add_google_drive: u.can_add_google_drive,
             storage_quota_bytes: u.storage_quota_bytes.clone(),
             scope_version: u.scope_version,
         });

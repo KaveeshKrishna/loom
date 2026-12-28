@@ -82,6 +82,8 @@ data class UserInfo(
     val canWrite: Boolean = true,
     val canDelete: Boolean = true,
     val canShare: Boolean = true,
+    val canAccessGoogleDrive: Boolean = false,
+    val canAddGoogleDrive: Boolean = false,
     val storageQuotaBytes: String? = null,
     val scopeVersion: Long = 1L,
 )
@@ -629,6 +631,8 @@ class Api(config: ServerConfig, private val userAgent: String) {
                     canWrite = u["canWrite"].bool() ?: true,
                     canDelete = u["canDelete"].bool() ?: true,
                     canShare = u["canShare"].bool() ?: true,
+                    canAccessGoogleDrive = u["canAccessGoogleDrive"].bool() ?: false,
+                    canAddGoogleDrive = u["canAddGoogleDrive"].bool() ?: false,
                     storageQuotaBytes = u["storageQuotaBytes"].str(),
                     scopeVersion = u["scopeVersion"].long() ?: 1L,
                 )

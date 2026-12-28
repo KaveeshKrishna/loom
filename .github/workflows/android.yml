@@ -2,7 +2,7 @@ name: Loom for Android
 
 on:
   push:
-    branches: [main, dev, next]
+    branches: [main, dev]
     paths: ["clients/android/**", "brand/**", ".github/workflows/android.yml"]
     tags: ["android-v*"]
   pull_request:

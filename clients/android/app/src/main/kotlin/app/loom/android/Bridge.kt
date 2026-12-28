@@ -75,7 +75,7 @@ class Bridge(private val web: WebView, private val origin: String, private val h
   Object.defineProperty(window, "LoomApp", {
     configurable: false,
     value: Object.freeze({
-      apiVersion: 2,
+      apiVersion: 3,
       platform: "android",
       appVersion: ${JsonPrimitive(BuildConfig.VERSION_NAME)},
       capabilities: ["uploads.picker", "downloads", "downloads.zip", "transfers", "settings"],
@@ -83,7 +83,7 @@ class Bridge(private val web: WebView, private val origin: String, private val h
       download: (req) => request({ type: "download", items: req.items, zip: !!req.zip }),
       openTransfers: () => request({ type: "openTransfers" }),
       openSettings: () => request({ type: "openSettings" }),
-      setLocation: (loc) => send({ type: "setLocation", path: loc.path, canWrite: !!loc.canWrite }),
+      setLocation: (loc) => send({ type: "setLocation", path: loc.path, canWrite: !!loc.canWrite, driveAccountId: loc.driveAccountId || null, folderId: loc.folderId || null }),
       signedOut: () => send({ type: "signedOut" }),
       ready: () => send({ type: "ready" }),
       log: (level, message) => send({ type: "log", level: String(level), message: String(message).slice(0, 2000) }),

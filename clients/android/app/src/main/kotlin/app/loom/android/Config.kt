@@ -72,6 +72,14 @@ class Config(context: Context) {
         get() = prefs.getBoolean("canShare", true)
         set(v) = prefs.edit().putBoolean("canShare", v).apply()
 
+    var canAccessGoogleDrive: Boolean
+        get() = prefs.getBoolean("canAccessGoogleDrive", false)
+        set(v) = prefs.edit().putBoolean("canAccessGoogleDrive", v).apply()
+
+    var canAddGoogleDrive: Boolean
+        get() = prefs.getBoolean("canAddGoogleDrive", false)
+        set(v) = prefs.edit().putBoolean("canAddGoogleDrive", v).apply()
+
     var storageQuotaBytes: Long?
         get() = if (prefs.contains("storageQuotaBytes")) prefs.getLong("storageQuotaBytes", 0L) else null
         set(v) = prefs.edit().apply {
@@ -95,6 +103,8 @@ class Config(context: Context) {
             putBoolean("canWrite", u.canWrite)
             putBoolean("canDelete", u.canDelete)
             putBoolean("canShare", u.canShare)
+            putBoolean("canAccessGoogleDrive", u.canAccessGoogleDrive)
+            putBoolean("canAddGoogleDrive", u.canAddGoogleDrive)
             putLong("scopeVersion", u.scopeVersion)
             val q = u.storageQuotaBytes?.toLongOrNull()
             if (q == null) remove("storageQuotaBytes") else putLong("storageQuotaBytes", q)
@@ -173,6 +183,8 @@ class Config(context: Context) {
             .remove("canWrite")
             .remove("canDelete")
             .remove("canShare")
+            .remove("canAccessGoogleDrive")
+            .remove("canAddGoogleDrive")
             .remove("storageQuotaBytes")
             .remove("scopeVersion")
             .remove("instanceId")

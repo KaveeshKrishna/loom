@@ -1,0 +1,47 @@
+/**
+ * PATCH  /api/backups/policies/:id — update schedule/retention/folders (Owner only)
+ * DELETE /api/backups/policies/:id — delete policy (snapshots stay intact)
+ */
+import { NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { route, requireOwner, readJson, notFound, toJson } from "@/lib/http";
+import { computeNextRunAt } from "@/lib/backup/policy";
+
+type Ctx = { params: Promise<{ id: string }> };
+
+export const PATCH = route<Ctx>(async (req, { params }) => {
+  await requireOwner();
+  const { id } = await params;
+  const existing = await prisma.backupPolicy.findUnique({ where: { id } });
+  if (!existing) throw notFound("Backup policy not found");
+  const body = await readJson<Record<string, unknown>>(req);
+  const data: Record<string, unknown> = {};
+
+  if (typeof body.name === "string" && body.name.trim()) data.name = body.name.trim().slice(0, 80);
+  if (typeof body.enabled === "boolean") data.enabled = body.enabled;
+  if (body.scopeMode === "FULL_LIBRARY" || body.scopeMode === "SELECTED_FOLDERS") data.scopeMode = body.scopeMode;
+  if (Array.isArray(body.includePaths)) data.includePaths = body.includePaths.filter((x): x is string => typeof x === "string");
+  if (Array.isArray(body.excludePatterns)) data.excludePatterns = body.excludePatterns.filter((x): x is string => typeof x === "string");
+  if (body.scheduleMode === "MANUAL" || body.scheduleMode === "INTERVAL" || body.scheduleMode === "CRON") {
+    data.scheduleMode = body.scheduleMode;
+    const intervalHours = body.intervalHours !== undefined ? Number(body.intervalHours) : existing.intervalHours;
+    const cronExpr = typeof body.cronExpr === "string" ? body.cronExpr : existing.cronExpr;
+    data.intervalHours = intervalHours;
+    data.cronExpr = cronExpr;
+    data.nextRunAt = computeNextRunAt(body.scheduleMode, { intervalHours, cronExpr });
+  }
+  if (body.bandwidthLimitMbps !== undefined) {
+    data.bandwidthLimitMbps = body.bandwidthLimitMbps ? Math.max(1, Number(body.bandwidthLimitMbps)) : null;
+  }
+  if (typeof body.deferDuringUploads === "boolean") data.deferDuringUploads = body.deferDuringUploads;
+
+  const updated = await prisma.backupPolicy.update({ where: { id }, data });
+  return NextResponse.json(toJson({ policy: updated }));
+});
+
+export const DELETE = route<Ctx>(async (_req, { params }) => {
+  await requireOwner();
+  const { id } = await params;
+  await prisma.backupPolicy.delete({ where: { id } });
+  return NextResponse.json({ success: true });
+});

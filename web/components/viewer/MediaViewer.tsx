@@ -2,12 +2,15 @@
 "use client";
 
 /**
- * Full-screen viewer for everything in a folder/collection.
+ * Full-screen viewer for everything in a folder/collection (local SSD & Google Drive).
  *
  *  - Photos: fast 1920px preview first, "Original" loads the full file;
- *    wheel / pinch / double-click zoom, drag to pan, rotate, slideshow.
- *  - Videos: played straight from disk when the browser supports the codec,
- *    otherwise through on-demand HLS (hls.js is only loaded when needed).
+ *    ZoomPanStage provides smooth 1-finger touch panning, focal-point pinch/wheel,
+ *    double-tap/double-click zoom, rotation, bounds clamping, and slideshow.
+ *  - Videos: direct range streaming when browser-compatible, otherwise on-demand
+ *    HLS (hls.js loaded lazily). Now supports ZoomPanStage zoom (1×–5×), pan,
+ *    and rotate with a docked external playback bar when zoomed so controls never
+ *    clip off-screen!
  *  - Audio: player with auto-advance to the next track.
  *  - PDFs: the browser's own PDF viewer.
  *  - Text, code and Markdown: highlighted viewer with an editor.
@@ -20,7 +23,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import dynamic from "next/dynamic";
-import { X, Download, RotateCw, ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Play, Pause, Info, Loader2, AlertTriangle, Maximize2, FileQuestion, Music } from "lucide-react";
+import {
+  X,
+  Download,
+  RotateCw,
+  ChevronLeft,
+  ChevronRight,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Play,
+  Pause,
+  Volume2,
+  VolumeX,
+  Info,
+  Loader2,
+  AlertTriangle,
+  Maximize2,
+  FileQuestion,
+  Music,
+  ExternalLink,
+} from "lucide-react";
 import type { ErrorData } from "hls.js";
 import { getFileCategory, formatBytes, cn } from "@/lib/utils";
 import type { LNode } from "@/lib/client/types";
@@ -28,6 +51,7 @@ import { thumbUrl, previewUrl, serveUrl } from "@/lib/client/types";
 import { isEditableName } from "@/lib/text-files";
 import { dialogs } from "@/components/ui/Dialog";
 import { FileIcon } from "@/components/files/FileIcon";
+import { ZoomPanStage, type ZoomPanHandle } from "./ZoomPanStage";
 
 const TextViewer = dynamic(() => import("./TextViewer"), {
   ssr: false,
@@ -46,6 +70,21 @@ export interface MediaSibling {
   cachePath?: string | null;
 }
 
+/** Optional adapter allowing MediaViewer to seamlessly display Google Drive files too. */
+export interface MediaSourceAdapter {
+  thumbUrl: (node: LNode) => string | null;
+  previewUrl: (node: LNode) => string | null;
+  serveUrl: (node: LNode, download?: boolean) => string;
+  hlsProbeUrl: (node: LNode) => string;
+  hlsManifestUrl: (node: LNode) => string;
+  textContentUrl: (node: LNode) => string;
+  textSaveUrl?: (node: LNode) => string;
+  canDownload?: (node: LNode) => boolean;
+  canEdit?: (node: LNode) => boolean;
+  externalUrl?: (node: LNode) => string | null;
+  sourceLabel?: string;
+}
+
 interface Props {
   nodes: LNode[];
   index: number;
@@ -53,6 +92,7 @@ interface Props {
   onClose: () => void;
   onShowDetails?: (node: LNode) => void;
   startEditing?: boolean;
+  adapter?: MediaSourceAdapter;
 }
 
 type Kind = "image" | "video" | "audio" | "pdf" | "text" | "other";
@@ -67,7 +107,29 @@ function kindOf(n: LNode): Kind {
   return "other";
 }
 
-export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetails, startEditing }: Props) {
+function formatTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+}
+
+const DEFAULT_ADAPTER: MediaSourceAdapter = {
+  thumbUrl: (n) => thumbUrl(n),
+  previewUrl: (n) => previewUrl(n),
+  serveUrl: (n, download) => serveUrl(n.relativePath, download),
+  hlsProbeUrl: (n) => `/api/files/hls/${n.id}`,
+  hlsManifestUrl: (n) => `/api/files/hls/${n.id}/manifest.m3u8`,
+  textContentUrl: (n) => `/api/files/content?path=${encodeURIComponent(n.relativePath)}`,
+  textSaveUrl: () => `/api/files/content`,
+  canDownload: (n) => n.permissions?.canDownload !== false,
+  canEdit: (n) => n.permissions?.canEdit !== false,
+};
+
+export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetails, startEditing, adapter }: Props) {
+  const src = adapter ?? DEFAULT_ADAPTER;
   const node = nodes[index];
   const kind = node ? kindOf(node) : "other";
   const [slideshow, setSlideshow] = useState(false);
@@ -97,7 +159,6 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
     if (await guard()) onClose();
   }, [guard, onClose]);
 
-  // Keyboard
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest("input, textarea, .cm-editor, [role=dialog]")) return;
@@ -110,7 +171,6 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
     return () => document.removeEventListener("keydown", onKey);
   }, [go, close, onShowDetails, node]);
 
-  // Slideshow (images only, 4 s per photo)
   useEffect(() => {
     if (!slideshow) return;
     const t = setTimeout(() => {
@@ -121,7 +181,6 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
     return () => clearTimeout(t);
   }, [slideshow, index, nodes, onIndexChange]);
 
-  // Lock page scroll while open
   useEffect(() => {
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -130,9 +189,9 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
     };
   }, []);
 
-  // Swipe between items on touch screens (when not zoomed)
-  const touch = useRef<{ x: number; y: number; t: number } | null>(null);
-  const zoomedRef = useRef(false);
+  const swipeHandler = nodes.length > 1 ? (delta: -1 | 1) => void go(delta) : undefined;
+  const allowDownload = node ? (src.canDownload ? src.canDownload(node) : true) : false;
+  const extUrl = node ? src.externalUrl?.(node) ?? null : null;
 
   if (!mounted || !node) return null;
 
@@ -142,17 +201,6 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
       role="dialog"
       aria-modal="true"
       aria-label={node.name}
-      onTouchStart={(e) => {
-        if (e.touches.length === 1) touch.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
-      }}
-      onTouchEnd={(e) => {
-        const s = touch.current;
-        touch.current = null;
-        if (!s || zoomedRef.current || kind === "text" || kind === "pdf") return;
-        const dx = e.changedTouches[0].clientX - s.x;
-        const dy = e.changedTouches[0].clientY - s.y;
-        if (Date.now() - s.t < 600 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) go(dx < 0 ? 1 : -1);
-      }}
     >
       {/* Top bar */}
       <div className="flex items-center gap-2 px-3 sm:px-4 h-14 shrink-0 text-white bg-gradient-to-b from-black/60 to-transparent">
@@ -161,9 +209,10 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
         </button>
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium truncate">{node.name}</p>
-          <p className="text-[11px] text-white/60">
+          <p className="text-[11px] text-white/60 truncate">
             {index + 1} / {nodes.length}
             {node.size != null && ` · ${formatBytes(Number(node.size))}`}
+            {src.sourceLabel ? ` · ${src.sourceLabel}` : ""}
           </p>
         </div>
         {kind === "image" && (
@@ -171,26 +220,40 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
             {slideshow ? <Pause size={18} /> : <Play size={18} />}
           </button>
         )}
+        {extUrl && (
+          <a href={extUrl} target="_blank" rel="noopener noreferrer" className="p-2 rounded-full hover:bg-white/10" aria-label="Open in Google Drive" title="Open in Google Drive">
+            <ExternalLink size={18} />
+          </a>
+        )}
         {onShowDetails && (
           <button onClick={() => onShowDetails(node)} className="p-2 rounded-full hover:bg-white/10" aria-label="Details (i)" title="Details (i)">
             <Info size={18} />
           </button>
         )}
-        <a href={serveUrl(node.relativePath, true)} className="p-2 rounded-full hover:bg-white/10" aria-label="Download" title="Download">
-          <Download size={18} />
-        </a>
+        {allowDownload && (
+          <a href={src.serveUrl(node, true)} className="p-2 rounded-full hover:bg-white/10" aria-label="Download" title="Download">
+            <Download size={18} />
+          </a>
+        )}
       </div>
 
       {/* Stage */}
       <div className="flex-1 min-h-0 relative flex items-center justify-center px-2 sm:px-14 pb-2">
-        {kind === "image" && <ImageStage key={node.id} node={node} onZoomChange={(z) => (zoomedRef.current = z > 1)} />}
-        {kind === "video" && <VideoStage key={node.id} node={node} />}
-        {kind === "audio" && <AudioStage key={node.id} node={node} onEnded={() => {
-          const next = nodes.findIndex((n, i) => i > index && kindOf(n) === "audio");
-          if (next !== -1) onIndexChange(next);
-        }} />}
+        {kind === "image" && <ImageStage key={node.id} node={node} adapter={src} onSwipe={swipeHandler} />}
+        {kind === "video" && <VideoStage key={node.id} node={node} adapter={src} onSwipe={swipeHandler} allowDownload={allowDownload} />}
+        {kind === "audio" && (
+          <AudioStage
+            key={node.id}
+            node={node}
+            adapter={src}
+            onEnded={() => {
+              const next = nodes.findIndex((n, i) => i > index && kindOf(n) === "audio");
+              if (next !== -1) onIndexChange(next);
+            }}
+          />
+        )}
         {kind === "pdf" && (
-          <iframe key={node.id} src={serveUrl(node.relativePath)} title={node.name} className="w-full h-full max-w-5xl bg-white rounded-lg border-0" />
+          <iframe key={node.id} src={src.serveUrl(node)} title={node.name} className="w-full h-full max-w-5xl bg-white rounded-lg border-0" />
         )}
         {kind === "text" && (
           <div className="w-full h-full max-w-5xl">
@@ -200,25 +263,29 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
               name={node.name}
               startEditing={startEditing}
               onDirtyChange={(d) => (dirtyRef.current = d)}
+              contentUrl={src.textContentUrl(node)}
+              saveUrl={src.textSaveUrl?.(node)}
+              allowEdit={src.canEdit ? src.canEdit(node) : true}
+              isRemote={Boolean(adapter)}
             />
           </div>
         )}
-        {kind === "other" && <OtherStage node={node} />}
+        {kind === "other" && <OtherStage node={node} adapter={src} allowDownload={allowDownload} extUrl={extUrl} />}
 
         {index > 0 && (
-          <button onClick={() => go(-1)} className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white" aria-label="Previous (←)">
+          <button onClick={() => go(-1)} className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white z-10" aria-label="Previous (←)">
             <ChevronLeft size={22} />
           </button>
         )}
         {index < nodes.length - 1 && (
-          <button onClick={() => go(1)} className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white" aria-label="Next (→)">
+          <button onClick={() => go(1)} className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white z-10" aria-label="Next (→)">
             <ChevronRight size={22} />
           </button>
         )}
       </div>
 
-      {/* Filmstrip (windowed: only nearby thumbnails are rendered) */}
-      {nodes.length > 1 && kind !== "text" && <Filmstrip nodes={nodes} index={index} onPick={(i) => go(i - index)} />}
+      {/* Filmstrip */}
+      {nodes.length > 1 && kind !== "text" && <Filmstrip nodes={nodes} index={index} adapter={src} onPick={(i) => go(i - index)} />}
     </div>,
     document.body
   );
@@ -226,109 +293,62 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
 
 // ─── Images ──────────────────────────────────────────────────────────────────
 
-function ImageStage({ node, onZoomChange }: { node: LNode; onZoomChange: (z: number) => void }) {
-  const preview = previewUrl(node);
+function ImageStage({ node, adapter, onSwipe }: { node: LNode; adapter: MediaSourceAdapter; onSwipe?: (d: -1 | 1) => void }) {
+  const preview = adapter.previewUrl(node);
   const [original, setOriginal] = useState(!preview);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [zoom, setZoom] = useState(1);
-  const [rot, setRot] = useState(0);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const boxRef = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
-  const pinch = useRef<{ d: number; z: number } | null>(null);
-  const src = original ? serveUrl(node.relativePath) : preview!;
-
-  useEffect(() => {
-    onZoomChange(zoom);
-  }, [zoom, onZoomChange]);
-  const setZ = (z: number) => {
-    const c = Math.min(8, Math.max(1, z));
-    setZoom(c);
-    if (c === 1) setPan({ x: 0, y: 0 });
-  };
-
-  // Non-passive wheel + pinch listeners (React's are passive and can't preventDefault).
-  useEffect(() => {
-    const el = boxRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      setZoom((z) => {
-        const c = Math.min(8, Math.max(1, z * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
-        if (c === 1) setPan({ x: 0, y: 0 });
-        return c;
-      });
-    };
-    const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-    const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length === 2) pinch.current = { d: dist(e.touches), z: zoomRef.current };
-    };
-    const onTouchMove = (e: TouchEvent) => {
-      if (e.touches.length === 2 && pinch.current) {
-        e.preventDefault();
-        const c = Math.min(8, Math.max(1, pinch.current.z * (dist(e.touches) / pinch.current.d)));
-        setZoom(c);
-        if (c === 1) setPan({ x: 0, y: 0 });
-      }
-    };
-    const onTouchEnd = () => (pinch.current = null);
-    el.addEventListener("wheel", onWheel, { passive: false });
-    el.addEventListener("touchstart", onTouchStart, { passive: true });
-    el.addEventListener("touchmove", onTouchMove, { passive: false });
-    el.addEventListener("touchend", onTouchEnd);
-    return () => {
-      el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-    };
-  }, []);
-  const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
+  const [mediaSize, setMediaSize] = useState<{ width: number; height: number } | null>(null);
+  const stageRef = useRef<ZoomPanHandle>(null);
+  const src = original ? adapter.serveUrl(node) : preview!;
 
   return (
     <div className="w-full h-full flex flex-col">
-      <div
-        ref={boxRef}
-        className={cn("flex-1 min-h-0 flex items-center justify-center overflow-hidden", zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in")}
-        onDoubleClick={() => setZ(zoom > 1 ? 1 : 2.5)}
-        onPointerDown={(e) => {
-          if (zoom <= 1 || e.pointerType === "touch" && pinch.current) return;
-          (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-          drag.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
-        }}
-        onPointerMove={(e) => {
-          if (!drag.current) return;
-          setPan({ x: drag.current.px + (e.clientX - drag.current.x) / zoom, y: drag.current.py + (e.clientY - drag.current.y) / zoom });
-        }}
-        onPointerUp={() => (drag.current = null)}
+      <ZoomPanStage
+        ref={stageRef}
+        minZoom={1}
+        maxZoom={8}
+        doubleTapZoom={2.5}
+        mediaSize={mediaSize}
+        onSwipe={onSwipe}
+        onZoomChange={setZoom}
       >
-        {!loaded && !failed && preview && !original && <img src={thumbUrl(node) ?? preview} alt="" className="absolute max-w-full max-h-full object-contain blur-md opacity-60" />}
+        {!loaded && !failed && preview && !original && (
+          <img src={adapter.thumbUrl(node) ?? preview} alt="" className="absolute max-w-full max-h-full object-contain blur-md opacity-60 pointer-events-none" />
+        )}
         {failed ? (
-          <div className="text-white/70 flex flex-col items-center gap-2 text-center px-6">
+          <div className="text-white/70 flex flex-col items-center gap-2 text-center px-6" data-zoom-ignore>
             <AlertTriangle size={30} className="text-amber-400" />
             <p>This image can&apos;t be shown in the browser.</p>
-            <a href={serveUrl(node.relativePath, true)} className="underline text-sm">Download it instead</a>
+            <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download it instead</a>
           </div>
         ) : (
           <img
             src={src}
             alt={node.name}
             draggable={false}
-            onLoad={() => setLoaded(true)}
+            onLoad={(e) => {
+              const img = e.currentTarget;
+              if (img.naturalWidth && img.naturalHeight) {
+                setMediaSize({ width: img.naturalWidth, height: img.naturalHeight });
+              }
+              setLoaded(true);
+            }}
             onError={() => (original ? setFailed(true) : setOriginal(true))}
-            className={cn("max-w-full max-h-full object-contain transition-opacity", loaded ? "opacity-100" : "opacity-0")}
-            style={{ transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px) rotate(${rot}deg)`, transition: drag.current ? "none" : "transform 0.12s ease-out" }}
+            className={cn("max-w-full max-h-full object-contain transition-opacity pointer-events-none", loaded ? "opacity-100" : "opacity-0")}
           />
         )}
-        {!loaded && !failed && <Loader2 className="absolute animate-spin text-white/50" />}
-      </div>
-      <div className="flex items-center justify-center gap-1 pt-2 text-white">
-        <button onClick={() => setZ(zoom / 1.5)} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom out"><ZoomOut size={17} /></button>
-        <span className="text-xs w-12 text-center text-white/70">{Math.round(zoom * 100)}%</span>
-        <button onClick={() => setZ(zoom * 1.5)} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom in"><ZoomIn size={17} /></button>
-        <button onClick={() => setRot((r) => (r + 90) % 360)} className="p-2 rounded-full hover:bg-white/10" aria-label="Rotate"><RotateCw size={17} /></button>
+        {!loaded && !failed && <Loader2 className="absolute animate-spin text-white/50 pointer-events-none" />}
+      </ZoomPanStage>
+      <div className="flex items-center justify-center gap-1 pt-2 text-white shrink-0" data-zoom-ignore>
+        <button onClick={() => stageRef.current?.zoomOut()} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom out"><ZoomOut size={17} /></button>
+        <span className="text-xs w-12 text-center text-white/70 tabular-nums">{Math.round(zoom * 100)}%</span>
+        <button onClick={() => stageRef.current?.zoomIn()} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom in"><ZoomIn size={17} /></button>
+        {zoom > 1.01 && (
+          <button onClick={() => stageRef.current?.reset()} className="p-2 rounded-full hover:bg-white/10" aria-label="Reset zoom" title="Reset zoom"><RotateCcw size={16} /></button>
+        )}
+        <button onClick={() => stageRef.current?.rotate()} className="p-2 rounded-full hover:bg-white/10" aria-label="Rotate"><RotateCw size={17} /></button>
         {!original && preview && (
           <button onClick={() => { setLoaded(false); setOriginal(true); }} className="ml-2 flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-white/10 hover:bg-white/20" title="Load the full-resolution original">
             <Maximize2 size={13} /> Original
@@ -339,52 +359,197 @@ function ImageStage({ node, onZoomChange }: { node: LNode; onZoomChange: (z: num
   );
 }
 
-// ─── Video ───────────────────────────────────────────────────────────────────
+// ─── Video (with Zoom, Pan, Rotate & external controls while zoomed) ──────────
 
-function VideoStage({ node }: { node: LNode }) {
+function VideoStage({
+  node,
+  adapter,
+  onSwipe,
+  allowDownload,
+}: {
+  node: LNode;
+  adapter: MediaSourceAdapter;
+  onSwipe?: (d: -1 | 1) => void;
+  allowDownload: boolean;
+}) {
   const [probe, setProbe] = useState<{ compatible: boolean; durationSeconds: number | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [mediaSize, setMediaSize] = useState<{ width: number; height: number } | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const stageRef = useRef<ZoomPanHandle>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     const ctrl = new AbortController();
-    fetch(`/api/files/hls/${node.id}`, { signal: ctrl.signal })
+    fetch(adapter.hlsProbeUrl(node), { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : r.json().then((d) => Promise.reject(new Error(d.error || "Can't play this video")))))
-      .then((d) => setProbe({ compatible: d.compatible, durationSeconds: d.durationSeconds }))
+      .then((d) => {
+        setProbe({ compatible: d.compatible, durationSeconds: d.durationSeconds });
+        if (d.durationSeconds) setDuration(d.durationSeconds);
+      })
       .catch((e) => e.name !== "AbortError" && setError(e.message));
     return () => ctrl.abort();
-  }, [node.id]);
+  }, [adapter, node]);
 
-  const poster = previewUrl(node) ?? undefined;
-  if (error) return <PlaybackError node={node} message={error} />;
+  const bindVideo = useCallback((el: HTMLVideoElement | null) => {
+    videoElRef.current = el;
+    if (!el) return;
+    const syncMeta = () => {
+      if (el.videoWidth && el.videoHeight) setMediaSize({ width: el.videoWidth, height: el.videoHeight });
+      if (Number.isFinite(el.duration) && el.duration > 0) setDuration(el.duration);
+      setMuted(el.muted);
+    };
+    const syncTime = () => setCurrentTime(el.currentTime);
+    const onPlay = () => setPlaying(true);
+    const onPause = () => setPlaying(false);
+    el.addEventListener("loadedmetadata", syncMeta);
+    el.addEventListener("durationchange", syncMeta);
+    el.addEventListener("timeupdate", syncTime);
+    el.addEventListener("play", onPlay);
+    el.addEventListener("pause", onPause);
+    el.addEventListener("volumechange", syncMeta);
+    syncMeta();
+  }, []);
+
+  const togglePlay = () => {
+    const v = videoElRef.current;
+    if (!v) return;
+    if (v.paused) v.play().catch(() => {});
+    else v.pause();
+  };
+  const toggleMute = () => {
+    const v = videoElRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setMuted(v.muted);
+  };
+  const seekTo = (t: number) => {
+    const v = videoElRef.current;
+    if (!v) return;
+    v.currentTime = t;
+    setCurrentTime(t);
+  };
+  const enterFullscreen = () => {
+    const v = videoElRef.current;
+    if (!v) return;
+    if (v.requestFullscreen) v.requestFullscreen().catch(() => {});
+  };
+
+  const poster = adapter.previewUrl(node) ?? undefined;
+  const isZoomed = zoom > 1.01;
+
+  if (error) return <PlaybackError node={node} adapter={adapter} message={error} allowDownload={allowDownload} />;
   if (!probe) return <Loader2 className="animate-spin text-white/60" />;
-  if (probe.compatible) {
-    return (
-      <video
-        key={node.id}
-        src={serveUrl(node.relativePath)}
-        poster={poster}
-        controls
-        autoPlay
-        playsInline
-        className="max-w-full max-h-full rounded-lg bg-black"
-        onError={() => setError("The browser couldn't play this video.")}
-      />
-    );
-  }
-  return <HlsPlayer fileNodeId={node.id} poster={poster} onFatal={setError} />;
+
+  return (
+    <div className="w-full h-full flex flex-col">
+      <ZoomPanStage
+        ref={stageRef}
+        minZoom={1}
+        maxZoom={5}
+        doubleTapZoom={2}
+        mediaSize={mediaSize}
+        onSwipe={onSwipe}
+        onZoomChange={setZoom}
+      >
+        {probe.compatible ? (
+          <video
+            key={node.id}
+            ref={bindVideo}
+            src={adapter.serveUrl(node)}
+            poster={poster}
+            controls={!isZoomed}
+            autoPlay
+            playsInline
+            className="max-w-full max-h-full rounded-lg bg-black"
+            onError={() => setError("The browser couldn't play this video.")}
+          />
+        ) : (
+          <HlsPlayer
+            manifestUrl={adapter.hlsManifestUrl(node)}
+            poster={poster}
+            showNativeControls={!isZoomed}
+            onVideoRef={bindVideo}
+            onFatal={setError}
+          />
+        )}
+      </ZoomPanStage>
+
+      {/* External playback bar shown when zoomed so native <video controls> never clip off-screen */}
+      {isZoomed && (
+        <div className="shrink-0 max-w-2xl w-full mx-auto px-3 pt-2 flex items-center gap-2.5 text-white" data-zoom-ignore>
+          <button onClick={togglePlay} className="p-1.5 rounded-full hover:bg-white/10" aria-label={playing ? "Pause" : "Play"}>
+            {playing ? <Pause size={16} /> : <Play size={16} />}
+          </button>
+          <span className="text-[11px] tabular-nums text-white/75 shrink-0">{formatTime(currentTime)}</span>
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0.1, duration || 0)}
+            step={0.1}
+            value={Math.min(currentTime, duration || 0)}
+            onChange={(e) => seekTo(Number(e.target.value))}
+            aria-label="Seek video"
+            className="flex-1 accent-[hsl(var(--primary))] h-1.5 cursor-pointer"
+          />
+          <span className="text-[11px] tabular-nums text-white/75 shrink-0">{formatTime(duration)}</span>
+          <button onClick={toggleMute} className="p-1.5 rounded-full hover:bg-white/10" aria-label={muted ? "Unmute" : "Mute"}>
+            {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+          </button>
+          <button onClick={enterFullscreen} className="p-1.5 rounded-full hover:bg-white/10" aria-label="Fullscreen">
+            <Maximize2 size={15} />
+          </button>
+        </div>
+      )}
+
+      {/* Video zoom & rotate toolbar */}
+      <div className="flex items-center justify-center gap-1 pt-2 text-white shrink-0" data-zoom-ignore>
+        <button onClick={() => stageRef.current?.zoomOut()} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom out video"><ZoomOut size={17} /></button>
+        <span className="text-xs w-12 text-center text-white/70 tabular-nums">{Math.round(zoom * 100)}%</span>
+        <button onClick={() => stageRef.current?.zoomIn()} className="p-2 rounded-full hover:bg-white/10" aria-label="Zoom in video"><ZoomIn size={17} /></button>
+        {isZoomed && (
+          <button onClick={() => stageRef.current?.reset()} className="p-2 rounded-full hover:bg-white/10" aria-label="Reset zoom" title="Reset zoom"><RotateCcw size={16} /></button>
+        )}
+        <button onClick={() => stageRef.current?.rotate()} className="p-2 rounded-full hover:bg-white/10" aria-label="Rotate video"><RotateCw size={17} /></button>
+      </div>
+    </div>
+  );
 }
 
-function HlsPlayer({ fileNodeId, poster, onFatal }: { fileNodeId: string; poster?: string; onFatal: (msg: string) => void }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
+function HlsPlayer({
+  manifestUrl,
+  poster,
+  showNativeControls,
+  onVideoRef,
+  onFatal,
+}: {
+  manifestUrl: string;
+  poster?: string;
+  showNativeControls: boolean;
+  onVideoRef: (el: HTMLVideoElement | null) => void;
+  onFatal: (msg: string) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const [preparing, setPreparing] = useState(true);
   const [buffering, setBuffering] = useState(false);
   const onFatalRef = useRef(onFatal);
   onFatalRef.current = onFatal;
 
+  const setRefs = useCallback(
+    (el: HTMLVideoElement | null) => {
+      videoRef.current = el;
+      onVideoRef(el);
+    },
+    [onVideoRef]
+  );
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    const src = `/api/files/hls/${fileNodeId}/manifest.m3u8`;
     let destroyed = false;
     let hlsInstance: { destroy: () => void } | null = null;
 
@@ -398,12 +563,12 @@ function HlsPlayer({ fileNodeId, poster, onFatal }: { fileNodeId: string; poster
     video.addEventListener("loadeddata", onPlaying);
 
     if (video.canPlayType("application/vnd.apple.mpegurl") && !("MediaSource" in window)) {
-      video.src = src; // Safari on iOS: native HLS
+      video.src = manifestUrl;
     } else {
       import("hls.js").then(({ default: Hls }) => {
         if (destroyed) return;
         if (!Hls.isSupported()) {
-          video.src = src;
+          video.src = manifestUrl;
           return;
         }
         let mediaErrors = 0;
@@ -421,7 +586,7 @@ function HlsPlayer({ fileNodeId, poster, onFatal }: { fileNodeId: string; poster
           else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaErrors++ < 2) hls.recoverMediaError();
           else onFatalRef.current("This video couldn't be converted for playback.");
         });
-        hls.loadSource(src);
+        hls.loadSource(manifestUrl);
         hls.attachMedia(video);
         video.play().catch(() => {});
       });
@@ -433,11 +598,11 @@ function HlsPlayer({ fileNodeId, poster, onFatal }: { fileNodeId: string; poster
       video.removeEventListener("loadeddata", onPlaying);
       hlsInstance?.destroy();
     };
-  }, [fileNodeId]);
+  }, [manifestUrl]);
 
   return (
     <div className="relative max-w-full max-h-full flex items-center justify-center">
-      <video ref={videoRef} poster={poster} controls playsInline autoPlay className="max-w-full max-h-[calc(100svh-10rem)] rounded-lg bg-black" />
+      <video ref={setRefs} poster={poster} controls={showNativeControls} playsInline autoPlay className="max-w-full max-h-[calc(100svh-12rem)] rounded-lg bg-black" />
       {(preparing || buffering) && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/80 pointer-events-none">
           <Loader2 className="animate-spin" />
@@ -448,34 +613,34 @@ function HlsPlayer({ fileNodeId, poster, onFatal }: { fileNodeId: string; poster
   );
 }
 
-function PlaybackError({ node, message }: { node: LNode; message: string }) {
+function PlaybackError({ node, adapter, message, allowDownload }: { node: LNode; adapter: MediaSourceAdapter; message: string; allowDownload: boolean }) {
   return (
     <div className="text-white/80 flex flex-col items-center gap-2 text-center px-6">
       <AlertTriangle size={30} className="text-amber-400" />
       <p>{message}</p>
-      <a href={serveUrl(node.relativePath, true)} className="underline text-sm">Download the file</a>
+      {allowDownload && <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download the file</a>}
     </div>
   );
 }
 
 // ─── Audio ───────────────────────────────────────────────────────────────────
 
-function AudioStage({ node, onEnded }: { node: LNode; onEnded: () => void }) {
-  const cover = previewUrl(node);
+function AudioStage({ node, adapter, onEnded }: { node: LNode; adapter: MediaSourceAdapter; onEnded: () => void }) {
+  const cover = adapter.previewUrl(node);
   return (
     <div className="flex flex-col items-center gap-6 w-full max-w-md text-white">
       <div className="w-56 h-56 rounded-2xl bg-white/10 flex items-center justify-center overflow-hidden shadow-2xl">
         {cover ? <img src={cover} alt="" className="w-full h-full object-cover" /> : <Music size={72} strokeWidth={1.2} className="text-white/60" />}
       </div>
       <p className="text-base font-medium text-center break-all">{node.name}</p>
-      <audio key={node.id} src={serveUrl(node.relativePath)} controls autoPlay className="w-full" onEnded={onEnded} />
+      <audio key={node.id} src={adapter.serveUrl(node)} controls autoPlay className="w-full" onEnded={onEnded} />
     </div>
   );
 }
 
 // ─── Other ───────────────────────────────────────────────────────────────────
 
-function OtherStage({ node }: { node: LNode }) {
+function OtherStage({ node, adapter, allowDownload, extUrl }: { node: LNode; adapter: MediaSourceAdapter; allowDownload: boolean; extUrl: string | null }) {
   return (
     <div className="bg-[hsl(var(--card))] text-[hsl(var(--foreground))] rounded-2xl p-8 flex flex-col items-center gap-3 max-w-sm text-center shadow-2xl">
       <div className="w-20 h-20 rounded-2xl bg-[hsl(var(--accent))] flex items-center justify-center">
@@ -485,16 +650,25 @@ function OtherStage({ node }: { node: LNode }) {
       <p className="text-sm text-[hsl(var(--muted-foreground))] flex items-center gap-1.5">
         <FileQuestion size={14} /> No preview for this type of file
       </p>
-      <a href={serveUrl(node.relativePath, true)} className="mt-2 px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
-        <Download size={15} /> Download{node.size != null ? ` (${formatBytes(Number(node.size))})` : ""}
-      </a>
+      <div className="mt-2 flex flex-wrap justify-center gap-2">
+        {allowDownload && (
+          <a href={adapter.serveUrl(node, true)} className="px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
+            <Download size={15} /> Download{node.size != null ? ` (${formatBytes(Number(node.size))})` : ""}
+          </a>
+        )}
+        {extUrl && (
+          <a href={extUrl} target="_blank" rel="noopener noreferrer" className="px-4 py-2 rounded-lg border text-sm font-medium flex items-center gap-2 hover:bg-[hsl(var(--accent))]">
+            <ExternalLink size={15} /> Open in Drive
+          </a>
+        )}
+      </div>
     </div>
   );
 }
 
 // ─── Filmstrip ───────────────────────────────────────────────────────────────
 
-function Filmstrip({ nodes, index, onPick }: { nodes: LNode[]; index: number; onPick: (i: number) => void }) {
+function Filmstrip({ nodes, index, adapter, onPick }: { nodes: LNode[]; index: number; adapter: MediaSourceAdapter; onPick: (i: number) => void }) {
   const WINDOW = 40;
   const start = Math.max(0, index - WINDOW);
   const end = Math.min(nodes.length, index + WINDOW + 1);
@@ -507,7 +681,7 @@ function Filmstrip({ nodes, index, onPick }: { nodes: LNode[]; index: number; on
     <div className="shrink-0 h-20 flex items-center gap-1.5 px-4 overflow-x-auto no-scrollbar bg-black/60">
       {items.map((n, k) => {
         const i = start + k;
-        const t = thumbUrl(n);
+        const t = adapter.thumbUrl(n);
         const active = i === index;
         return (
           <button

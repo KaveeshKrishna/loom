@@ -59,7 +59,7 @@ pub fn init_script(origin: &str, version: &str) -> String {
   Object.defineProperty(window, "LoomApp", {{
     configurable: false,
     value: Object.freeze({{
-      apiVersion: 2,
+      apiVersion: 3,
       platform: "windows",
       appVersion: {version:?},
       capabilities: ["uploads.files", "uploads.dropped", "uploads.picker", "downloads", "transfers", "settings"],
@@ -69,7 +69,7 @@ pub fn init_script(origin: &str, version: &str) -> String {
       download: (req) => request({{ type: "download", items: req.items }}),
       openTransfers: () => request({{ type: "openTransfers" }}),
       openSettings: () => request({{ type: "openSettings" }}),
-      setLocation: (loc) => send({{ type: "setLocation", path: loc.path, canWrite: !!loc.canWrite }}),
+      setLocation: (loc) => send({{ type: "setLocation", path: loc.path, canWrite: !!loc.canWrite, driveAccountId: loc.driveAccountId || null, folderId: loc.folderId || null }}),
       signedOut: () => send({{ type: "signedOut" }}),
       ready: () => send({{ type: "ready" }}),
       log: (level, message) => send({{ type: "log", level: String(level), message: String(message).slice(0, 2000) }}),

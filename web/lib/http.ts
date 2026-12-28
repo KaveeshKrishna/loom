@@ -34,6 +34,9 @@ export interface SessionUser {
   canWrite: boolean;
   canDelete: boolean;
   canShare: boolean;
+  canAccessGoogleDrive: boolean;
+  canAddGoogleDrive: boolean;
+  categoryId: string | null;
   disabled: boolean;
   scopeVersion: number;
   /** Set when the caller is a paired app using its device token (lib/devices.ts). */
@@ -50,6 +53,9 @@ export const SESSION_USER_SELECT = {
   canWrite: true,
   canDelete: true,
   canShare: true,
+  canAccessGoogleDrive: true,
+  canAddGoogleDrive: true,
+  categoryId: true,
   disabled: true,
   scopeVersion: true,
 } as const;

@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Star, FolderOpen, Image, Video, FileText, Settings, ChevronRight, X, Trash2, ShieldAlert, Clock, Music, PinOff, MoreVertical, Folder, Link2, MonitorSmartphone, ArrowDownUp, SlidersHorizontal } from "lucide-react";
+import { Star, FolderOpen, Image, Video, FileText, Settings, ChevronRight, X, Trash2, ShieldAlert, Clock, Music, PinOff, MoreVertical, Folder, Link2, MonitorSmartphone, ArrowDownUp, SlidersHorizontal, Cloud, ArchiveRestore } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useNav, useUserCaps } from "./TopBarContext";
 import { Menu } from "@/components/files/Menu";
@@ -271,6 +271,31 @@ export function Sidebar({ isOwner, userName, userEmail, onClose, isMobile, colla
         )}
 
         <AppSection collapsed={collapsed} onClose={onClose} />
+
+        {(isOwner || caps.canAccessGoogleDrive || caps.canAddGoogleDrive) && (
+          <>
+            <div className="my-2 mx-3 border-t border-[hsl(var(--sidebar-border))]" />
+            <NavLink
+              href="/drive"
+              label="Google Drive"
+              icon={Cloud}
+              collapsed={collapsed}
+              onClick={onClose}
+              active={pathname === "/drive" || pathname.startsWith("/drive/")}
+            />
+          </>
+        )}
+
+        {isOwner && (
+          <NavLink
+            href="/backups"
+            label="Backups"
+            icon={ArchiveRestore}
+            collapsed={collapsed}
+            onClick={onClose}
+            active={pathname === "/backups" || pathname.startsWith("/backups/")}
+          />
+        )}
 
         <div className="my-2 mx-3 border-t border-[hsl(var(--sidebar-border))]" />
         <NavLink href="/devices" label="Devices" icon={MonitorSmartphone} collapsed={collapsed} onClick={onClose} active={pathname === "/devices"} />

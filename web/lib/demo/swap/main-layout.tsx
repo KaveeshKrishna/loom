@@ -33,7 +33,21 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
 
   return (
     <>
-      <MainShell userName="Demo Owner" userEmail={DEMO_OWNER_EMAIL} isOwner>
+      <MainShell
+        userName="Demo Owner"
+        userEmail={DEMO_OWNER_EMAIL}
+        isOwner
+        capabilities={{
+          isOwner: true,
+          scoped: false,
+          canWrite: true,
+          canDelete: true,
+          canShare: true,
+          canAccessGoogleDrive: true,
+          canAddGoogleDrive: true,
+          scopeVersion: 1,
+        }}
+      >
         {children}
       </MainShell>
       <div className="fixed bottom-4 right-4 z-40">

@@ -33,7 +33,8 @@ export type NativeCapability =
   | "downloads" // download(): the app's download manager
   | "downloads.zip" // download({ zip: true }): the app makes the ZIP download too (a WebView can't do the page's form-post one)
   | "transfers" // openTransfers() + "loomapp:transfers" events
-  | "settings"; // openSettings(): the app's own settings
+  | "settings" // openSettings(): the app's own settings
+  | "gdrive.transfers"; // v3: optional Drive transfer hints & Drive download awareness
 
 export interface NativeUploadItem {
   /** Path inside the destination folder (folder uploads include sub-folders) */
@@ -59,7 +60,7 @@ export interface LoomAppBridge {
   openTransfers?(): BridgeResult;
   openSettings?(): BridgeResult;
   /** The folder on screen (null when not in a folder), for "upload here" from the app */
-  setLocation?(location: { path: string | null; canWrite: boolean }): void;
+  setLocation?(location: { path: string | null; canWrite: boolean; driveAccountId?: string | null; folderId?: string | null }): void;
   /** The user signed out in the page: the app should unpair */
   signedOut?(): void;
   /** The page is listening for "loomapp:*" events (sent after every page load) */
@@ -72,6 +73,10 @@ export interface NativeDownloadItem {
   path: string;
   name: string;
   type: "FILE" | "DIRECTORY";
+  source?: "local" | "gdrive";
+  driveAccountId?: string;
+  fileId?: string;
+  exportMime?: string;
 }
 
 export interface NativeTransfers {

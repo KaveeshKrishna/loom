@@ -21,29 +21,39 @@ model User {
   role              Role      @default(FAMILY)
   homeRootPath      String?
   storageQuotaBytes BigInt?
-  canWrite          Boolean   @default(true)
-  canDelete         Boolean   @default(true)
-  canShare          Boolean   @default(true)
-  disabled          Boolean   @default(false)
-  scopeVersion      Int       @default(1)
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  canWrite              Boolean   @default(true)
+  canDelete             Boolean   @default(true)
+  canShare              Boolean   @default(true)
+  canAccessGoogleDrive  Boolean   @default(false)
+  canAddGoogleDrive     Boolean   @default(false)
+  categoryId            String?
+  category              UserCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  disabled              Boolean   @default(false)
+  scopeVersion          Int       @default(1)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
-  sessions       Session[]
-  accounts       Account[]
-  aclRules       AclRule[]
-  favorites      Favorite[]
-  auditLogs      AuditLog[]
-  scanJobs       ScanJob[]
-  trashItems     TrashItem[]
-  backgroundJobs BackgroundJob[]
-  notifications        Notification[]
-  uploadSessions       UploadSession[]
-  uploadBatchArtifacts UploadBatchArtifact[]
-  shareLinks           ShareLink[]
-  devices              Device[]
-  devicePairings       DevicePairing[]
+  sessions              Session[]
+  accounts              Account[]
+  aclRules              AclRule[]
+  favorites             Favorite[]
+  auditLogs             AuditLog[]
+  scanJobs              ScanJob[]
+  trashItems            TrashItem[]
+  backgroundJobs        BackgroundJob[]
+  notifications         Notification[]
+  uploadSessions        UploadSession[]
+  uploadBatchArtifacts  UploadBatchArtifact[]
+  shareLinks            ShareLink[]
+  devices               Device[]
+  devicePairings        DevicePairing[]
+  addedDriveAccounts    GoogleDriveAccount[]    @relation("GDriveAddedBy")
+  drivePermissions      GoogleDrivePermission[] @relation("GDrivePermUser")
+  grantedDrivePerms     GoogleDrivePermission[] @relation("GDrivePermGranter")
+  driveOAuthStates      GDriveOAuthState[]
+  driveUploadSessions   GDriveUploadSession[]
 
+  @@index([categoryId])
   @@map("users")
 }
 
@@ -660,4 +670,532 @@ model DevicePairing {
 
   @@index([expiresAt])
   @@map("device_pairings")
+}
+
+// ─────────────────────────────────────────────
+// USER CATEGORIES (custom non-owner account titles / presets)
+// Keeps Role enum strictly OWNER | FAMILY for unambiguous authorization while
+// allowing the Owner to define labels such as Family, Friends, Work, Clients.
+// ─────────────────────────────────────────────
+
+model UserCategory {
+  id                  String   @id @default(cuid())
+  name                String
+  slug                String   @unique
+  color               String   @default("slate")
+  description         String?
+  isSystem            Boolean  @default(false)
+  defaultCanWrite     Boolean  @default(true)
+  defaultCanDelete    Boolean  @default(true)
+  defaultCanShare     Boolean  @default(false)
+  defaultCanAccessGD  Boolean  @default(false)
+  defaultCanAddGD     Boolean  @default(false)
+  defaultQuotaBytes   BigInt?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  users               User[]
+
+  @@map("user_categories")
+}
+
+// ─────────────────────────────────────────────
+// GOOGLE DRIVE MULTI-ACCOUNT INTEGRATION
+// Strict default-deny: non-owner accounts have zero access unless explicitly
+// granted canAccessGoogleDrive / canAddGoogleDrive / GoogleDrivePermission rows.
+// Every OWNER account always has irrevocable full oversight of all accounts.
+// ─────────────────────────────────────────────
+
+enum GDriveStatus {
+  CONNECTED
+  NEEDS_REAUTH
+  DISABLED
+  ERROR
+}
+
+enum GDriveScopeMode {
+  FULL
+  READONLY
+}
+
+model GDriveOAuthClient {
+  id              String               @id @default(cuid())
+  name            String
+  clientId        String               @unique
+  clientSecretEnc String
+  isDefault       Boolean              @default(false)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  accounts        GoogleDriveAccount[]
+  oauthStates     GDriveOAuthState[]
+
+  @@map("gdrive_oauth_clients")
+}
+
+model GoogleDriveAccount {
+  id                    String                  @id @default(cuid())
+  label                 String
+  color                 String                  @default("sky")
+  oauthClientId         String?
+  googleUserId          String
+  email                 String
+  avatarUrl             String?
+  scopeMode             GDriveScopeMode         @default(FULL)
+  grantedScopes         String
+  accessTokenEnc        String
+  refreshTokenEnc       String
+  tokenExpiresAt        DateTime?
+  status                GDriveStatus            @default(CONNECTED)
+  lastError             String?
+  lastSuccessAt         DateTime?
+  quotaLimitBytes       BigInt?
+  quotaUsedBytes        BigInt?
+  quotaDriveUsedBytes   BigInt?
+  quotaTrashBytes       BigInt?
+  quotaUpdatedAt        DateTime?
+  uploadedBytes24h      BigInt                  @default(0)
+  uploadedWindowResetAt DateTime?
+  addedByUserId         String?
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+
+  oauthClient           GDriveOAuthClient?      @relation(fields: [oauthClientId], references: [id], onDelete: SetNull)
+  addedBy               User?                   @relation("GDriveAddedBy", fields: [addedByUserId], references: [id], onDelete: SetNull)
+  permissions           GoogleDrivePermission[]
+  uploadSessions        GDriveUploadSession[]
+  mediaMeta             GDriveMediaMeta[]
+  backupPoolMemberships BackupPoolMember[]
+  backupPacks           BackupPack[]
+
+  @@index([googleUserId])
+  @@index([status])
+  @@index([addedByUserId])
+  @@map("google_drive_accounts")
+}
+
+model GoogleDrivePermission {
+  id              String             @id @default(cuid())
+  driveAccountId  String
+  userId          String
+  grantedByUserId String?
+  canView         Boolean            @default(false)
+  canDownload     Boolean            @default(false)
+  canUpload       Boolean            @default(false)
+  canEdit         Boolean            @default(false)
+  canDelete       Boolean            @default(false)
+  canTransfer     Boolean            @default(false)
+  rootFolderId    String?
+  rootFolderName  String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  driveAccount    GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
+  user            User               @relation("GDrivePermUser", fields: [userId], references: [id], onDelete: Cascade)
+  grantedBy       User?              @relation("GDrivePermGranter", fields: [grantedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([driveAccountId, userId])
+  @@index([userId])
+  @@map("google_drive_permissions")
+}
+
+model GDriveOAuthState {
+  id                 String             @id @default(cuid())
+  stateHash          String             @unique
+  codeVerifierEnc    String
+  userId             String
+  sessionId          String?
+  oauthClientId      String?
+  label              String
+  color              String             @default("sky")
+  scopeMode          GDriveScopeMode    @default(FULL)
+  reconnectAccountId String?
+  returnTo           String             @default("/drive")
+  expiresAt          DateTime
+  consumedAt         DateTime?
+  createdAt          DateTime           @default(now())
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  oauthClient        GDriveOAuthClient? @relation(fields: [oauthClientId], references: [id], onDelete: SetNull)
+
+  @@index([expiresAt])
+  @@map("gdrive_oauth_states")
+}
+
+model GDriveUploadSession {
+  id              String             @id @default(cuid())
+  driveAccountId  String
+  userId          String
+  parentFolderId  String
+  name            String
+  mimeType        String
+  size            BigInt
+  received        BigInt             @default(0)
+  resumableUriEnc String
+  conflictAction  String             @default("keep")
+  existingFileId  String?
+  lastModified    BigInt?
+  batchId         String?
+  status          String             @default("ACTIVE")
+  resultFileId    String?
+  expiresAt       DateTime
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  driveAccount    GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([driveAccountId, userId])
+  @@index([expiresAt])
+  @@map("gdrive_upload_sessions")
+}
+
+model GDriveMediaMeta {
+  id                String             @id @default(cuid())
+  driveAccountId    String
+  fileId            String
+  versionKey        String
+  browserCompatible Boolean?
+  durationSeconds   Float?
+  width             Int?
+  height            Int?
+  videoCodec        String?
+  audioCodec        String?
+  hlsCacheDir       String?
+  thumbCachePath    String?
+  lastAccessedAt    DateTime           @default(now())
+  createdAt         DateTime           @default(now())
+
+  driveAccount      GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([driveAccountId, fileId])
+  @@index([lastAccessedAt])
+  @@map("gdrive_media_meta")
+}
+
+// ─────────────────────────────────────────────
+// LOOMVAULT: MULTI-ACCOUNT BACKUP ENGINE (Owner-only)
+// FastCDC chunking + smart lossless zstd + AES-256-GCM + 64 MiB packs +
+// multi-drive striping with NONE / XOR_PARITY / REED_SOLOMON / MIRROR_2X.
+// ─────────────────────────────────────────────
+
+enum BackupRedundancyMode {
+  NONE
+  XOR_PARITY
+  REED_SOLOMON
+  MIRROR_2X
+}
+
+enum BackupKeyMode {
+  SERVER_MANAGED_WRAPPED
+  PASSPHRASE_ONLY
+}
+
+enum BackupPoolMemberState {
+  ACTIVE
+  DRAINING
+  OFFLINE
+}
+
+enum BackupPlacementStrategy {
+  WEIGHTED_HEADROOM
+  BALANCED
+  SEQUENTIAL
+}
+
+enum BackupSnapshotStatus {
+  BUILDING
+  COMPLETE
+  DEGRADED
+  PRUNED
+  FAILED
+}
+
+enum BackupPackRole {
+  DATA
+  PARITY
+  MIRROR
+}
+
+enum BackupPackStatus {
+  HEALTHY
+  MISSING
+  CORRUPT
+  DRAINING
+}
+
+enum BackupStripeStatus {
+  HEALTHY
+  DEGRADED
+  UNRECOVERABLE
+}
+
+enum BackupScopeMode {
+  FULL_LIBRARY
+  SELECTED_FOLDERS
+}
+
+enum BackupScheduleMode {
+  MANUAL
+  INTERVAL
+  CRON
+}
+
+enum BackupRunKind {
+  BACKUP
+  RESTORE
+  VERIFY
+  SCRUB
+  REPAIR
+  GC
+  DRAIN
+  IMPORT
+}
+
+enum BackupRunStatus {
+  PENDING
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+model BackupRepository {
+  id                      String                  @id @default(cuid())
+  name                    String
+  description             String?
+  encryptionEnabled       Boolean                 @default(true)
+  encryptionKeyMode       BackupKeyMode           @default(SERVER_MANAGED_WRAPPED)
+  salt                    String?
+  wrappedDekPassphraseEnc String?
+  wrappedDekServerEnc     String?
+  recoveryKeyHash         String?
+  chunkMinBytes           Int                     @default(1048576)
+  chunkAvgBytes           Int                     @default(4194304)
+  chunkMaxBytes           Int                     @default(8388608)
+  compressionCodec        String                  @default("zstd")
+  compressionLevel        Int                     @default(3)
+  packTargetBytes         Int                     @default(67108864)
+  redundancyMode          BackupRedundancyMode    @default(XOR_PARITY)
+  dataShards              Int                     @default(4)
+  parityShards            Int                     @default(1)
+  placementStrategy       BackupPlacementStrategy @default(WEIGHTED_HEADROOM)
+  manifestFolderName      String                  @default(".loom-backup")
+  manifestQuorum          Int                     @default(3)
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+
+  poolMembers             BackupPoolMember[]
+  policies                BackupPolicy[]
+  snapshots               BackupSnapshot[]
+  chunks                  BackupChunk[]
+  stripes                 BackupStripe[]
+  packs                   BackupPack[]
+  runs                    BackupRun[]
+
+  @@map("backup_repositories")
+}
+
+model BackupPoolMember {
+  id                  String                @id @default(cuid())
+  repositoryId        String
+  driveAccountId      String
+  state               BackupPoolMemberState @default(ACTIVE)
+  keepFreeBytes       BigInt                @default(3221225472)
+  maxBackupBytes      BigInt?
+  maxBackupPercent    Int?
+  usedByBackupBytes   BigInt                @default(0)
+  priority            Int                   @default(0)
+  driveBackupFolderId String?
+  lastVerifiedAt      DateTime?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+
+  repository          BackupRepository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  driveAccount        GoogleDriveAccount    @relation(fields: [driveAccountId], references: [id], onDelete: Restrict)
+
+  @@unique([repositoryId, driveAccountId])
+  @@index([driveAccountId])
+  @@map("backup_pool_members")
+}
+
+model BackupPolicy {
+  id                 String             @id @default(cuid())
+  repositoryId       String
+  name               String
+  scopeMode          BackupScopeMode    @default(FULL_LIBRARY)
+  includePaths       Json               @default("[]")
+  excludePatterns    Json               @default("[\".LoomTrash/**\",\".tmp-upload/**\",\"**/.loom-tmp-*\"]")
+  scheduleMode       BackupScheduleMode @default(MANUAL)
+  intervalHours      Int?
+  cronExpr           String?
+  quietHoursStart    String?
+  quietHoursEnd      String?
+  bandwidthLimitMbps Int?
+  deferDuringUploads Boolean            @default(true)
+  retainLast         Int?               @default(10)
+  retainDaily        Int?               @default(7)
+  retainWeekly       Int?               @default(4)
+  retainMonthly      Int?               @default(6)
+  retainYearly       Int?               @default(2)
+  enabled            Boolean            @default(true)
+  nextRunAt          DateTime?
+  lastRunAt          DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  repository         BackupRepository   @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  snapshots          BackupSnapshot[]
+  runs               BackupRun[]
+
+  @@index([repositoryId])
+  @@index([enabled, nextRunAt])
+  @@map("backup_policies")
+}
+
+model BackupSnapshot {
+  id               String                @id @default(cuid())
+  repositoryId     String
+  policyId         String?
+  parentSnapshotId String?
+  status           BackupSnapshotStatus  @default(BUILDING)
+  fileCount        Int                   @default(0)
+  dirCount         Int                   @default(0)
+  rawBytes         BigInt                @default(0)
+  dedupedBytes     BigInt                @default(0)
+  compressedBytes  BigInt                @default(0)
+  uploadedBytes    BigInt                @default(0)
+  addedCount       Int                   @default(0)
+  modifiedCount    Int                   @default(0)
+  unchangedCount   Int                   @default(0)
+  deletedCount     Int                   @default(0)
+  durationMs       Int?
+  manifestDriveIds Json                  @default("[]")
+  isLocked         Boolean               @default(false)
+  note             String?
+  createdAt        DateTime              @default(now())
+  completedAt      DateTime?
+
+  repository       BackupRepository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  policy           BackupPolicy?         @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  entries          BackupSnapshotEntry[]
+  runs             BackupRun[]
+
+  @@index([repositoryId, createdAt])
+  @@index([policyId])
+  @@map("backup_snapshots")
+}
+
+model BackupStripe {
+  id             String               @id @default(cuid())
+  repositoryId   String
+  redundancyMode BackupRedundancyMode
+  dataShards     Int
+  parityShards   Int
+  shardSizeBytes BigInt               @default(0)
+  status         BackupStripeStatus   @default(HEALTHY)
+  createdAt      DateTime             @default(now())
+
+  repository     BackupRepository     @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  packs          BackupPack[]
+
+  @@index([repositoryId, status])
+  @@map("backup_stripes")
+}
+
+model BackupPack {
+  id             String             @id @default(cuid())
+  repositoryId   String
+  stripeId       String?
+  role           BackupPackRole     @default(DATA)
+  shardIndex     Int                @default(0)
+  driveAccountId String
+  driveFileId    String
+  driveMd5       String?
+  rawSize        BigInt             @default(0)
+  storedSize     BigInt             @default(0)
+  chunkCount     Int                @default(0)
+  status         BackupPackStatus   @default(HEALTHY)
+  lastVerifiedAt DateTime?
+  createdAt      DateTime           @default(now())
+
+  repository     BackupRepository   @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  stripe         BackupStripe?      @relation(fields: [stripeId], references: [id], onDelete: SetNull)
+  driveAccount   GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Restrict)
+  chunks         BackupChunk[]
+
+  @@index([repositoryId, status])
+  @@index([driveAccountId])
+  @@index([stripeId])
+  @@map("backup_packs")
+}
+
+model BackupChunk {
+  id           String           @id @default(cuid())
+  repositoryId String
+  sha256       String
+  rawSize      Int
+  storedSize   Int
+  compression  String           @default("none")
+  packId       String?
+  packOffset   Int              @default(0)
+  packLength   Int              @default(0)
+  nonce        String?
+  createdAt    DateTime         @default(now())
+
+  repository   BackupRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  pack         BackupPack?      @relation(fields: [packId], references: [id], onDelete: SetNull)
+
+  @@unique([repositoryId, sha256])
+  @@index([packId])
+  @@map("backup_chunks")
+}
+
+model BackupSnapshotEntry {
+  id            String         @id @default(cuid())
+  snapshotId    String
+  relativePath  String
+  parentPath    String         @default("")
+  name          String
+  type          NodeType
+  size          BigInt         @default(0)
+  modifiedAt    DateTime?
+  sourceVersion String?
+  sha256        String?
+  chunkHashes   Json           @default("[]")
+  changeKind    String         @default("UNCHANGED")
+
+  snapshot      BackupSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+
+  @@unique([snapshotId, relativePath])
+  @@index([snapshotId, parentPath])
+  @@index([snapshotId, relativePath])
+  @@map("backup_snapshot_entries")
+}
+
+model BackupRun {
+  id           String          @id @default(cuid())
+  repositoryId String
+  policyId     String?
+  snapshotId   String?
+  kind         BackupRunKind
+  status       BackupRunStatus @default(PENDING)
+  payload      Json            @default("{}")
+  progress     Int             @default(0)
+  stats        Json            @default("{}")
+  error        String?
+  requestedBy  String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  heartbeatAt  DateTime?
+  createdAt    DateTime        @default(now())
+
+  repository   BackupRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  policy       BackupPolicy?    @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  snapshot     BackupSnapshot?  @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([repositoryId, createdAt])
+  @@map("backup_runs")
 }

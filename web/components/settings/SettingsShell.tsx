@@ -2,7 +2,7 @@
 
 import { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Users, ShieldCheck, ScanLine, ScrollText, HardDrive, Link2, Wifi } from "lucide-react";
+import { Users, ShieldCheck, ScanLine, ScrollText, HardDrive, Link2, Wifi, Cloud } from "lucide-react";
 import { StoragePanel } from "./StoragePanel";
 import { SharingPanel } from "./SharingPanel";
 import { UsersPanel } from "./UsersPanel";
@@ -10,12 +10,14 @@ import { AclPanel } from "./AclPanel";
 import { ScanPanel } from "./ScanPanel";
 import { AuditPanel } from "./AuditPanel";
 import { NetworkPanel } from "./NetworkPanel";
+import { GoogleDriveSettingsPanel } from "./GoogleDriveSettingsPanel";
 import { cn } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
 
 const tabs = [
   { id: "users", label: "Users", icon: Users },
   { id: "acl", label: "Permissions", icon: ShieldCheck },
+  { id: "gdrive", label: "Google Drive", icon: Cloud },
   { id: "scan", label: "Scanner", icon: ScanLine },
   { id: "network", label: "Network", icon: Wifi },
   { id: "sharing", label: "Sharing", icon: Link2 },
@@ -82,6 +84,7 @@ function SettingsInner() {
       <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         {activeTab === "users" && <UsersPanel />}
         {activeTab === "acl" && <AclPanel />}
+        {activeTab === "gdrive" && <GoogleDriveSettingsPanel />}
         {activeTab === "scan" && <ScanPanel />}
         {activeTab === "network" && <NetworkPanel />}
         {activeTab === "sharing" && <SharingPanel />}

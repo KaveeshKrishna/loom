@@ -97,6 +97,21 @@ These are read by the scripts in `scripts/`, not by the containers.
 | `NODE_ENV` | `production` | Standard Node environment flag. Leave it as `production`. |
 | `NEXT_TELEMETRY_DISABLED` | `1` | Disables Next.js's anonymous telemetry. |
 
+## Google Drive & LoomVault Backups (optional)
+
+Google OAuth credentials are normally configured once in **Settings → Google Drive** (stored AES-256-GCM encrypted in PostgreSQL). These environment variables are all optional:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GOOGLE_CLIENT_ID` | unset | Fallback read-only OAuth Client ID (if not using Settings UI). |
+| `GOOGLE_CLIENT_SECRET` | unset | Fallback read-only OAuth Client Secret. |
+| `GOOGLE_REDIRECT_URI` | `${BETTER_AUTH_URL}/api/gdrive/oauth/callback` | Explicit OAuth redirect URI override. |
+| `LOOM_GDRIVE_ENCRYPTION_KEY` | derived from `BETTER_AUTH_SECRET` | Dedicated key for encrypting Google OAuth tokens & client secrets. |
+| `LOOM_BACKUP_MASTER_KEY` | `LOOM_GDRIVE_ENCRYPTION_KEY` or `BETTER_AUTH_SECRET` | Dedicated key for server-managed LoomVault backup DEK wrapping. |
+| `LOOM_GDRIVE_UPLOAD_CHUNK_MB` | `8` | Chunk size (MB) for resumable Drive uploads (rounded down to a multiple of 256 KiB; 1–32). |
+| `LOOM_GDRIVE_MAX_CONCURRENT` | `3` | Polite max concurrent API calls per Google Drive account (1–6). |
+| `LOOM_GDRIVE_CACHE_MAX_GB` | `10` | Max disk cache under `/cache/gdrive/` for thumbnails and HLS segments. |
+
 ## Advanced: in-container path overrides
 
 These are read inside the containers and exist for anyone running Loom outside Docker Compose. Leave them unset in a normal setup.

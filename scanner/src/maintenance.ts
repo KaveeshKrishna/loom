@@ -165,6 +165,19 @@ export async function pruneHistory() {
   await prisma.notification.deleteMany({ where: { read: true, createdAt: { lt: new Date(now - 30 * DAY) } } });
   // App pairing requests are valid for minutes (web/lib/devices.ts).
   await prisma.devicePairing.deleteMany({ where: { expiresAt: { lt: new Date(now - 3_600_000) } } });
+  // Google Drive OAuth states & expired resumable upload sessions
+  await prisma.gDriveOAuthState.deleteMany({ where: { expiresAt: { lt: new Date(now - 3_600_000) } } }).catch(() => {});
+  await prisma.gDriveUploadSession.deleteMany({ where: { expiresAt: { lt: new Date(now - DAY) } } }).catch(() => {});
+  // Purge /cache/gdrive/{thumbs,videos}/ folders for deleted Drive accounts
+  const validDriveIds = new Set((await prisma.googleDriveAccount.findMany({ select: { id: true } })).map((a) => a.id));
+  for (const sub of ["thumbs", "videos"]) {
+    const base = join(CACHE_ROOT, "gdrive", sub);
+    for (const accDir of await readdir(base).catch(() => [] as string[])) {
+      if (!validDriveIds.has(accDir)) {
+        await rm(join(base, accDir), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
 }
 
 export async function runMaintenance() {

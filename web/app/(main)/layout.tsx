@@ -18,6 +18,8 @@ export default async function MainLayout({ children }: { children: React.ReactNo
       canWrite: true,
       canDelete: true,
       canShare: true,
+      canAccessGoogleDrive: true,
+      canAddGoogleDrive: true,
       disabled: true,
       scopeVersion: true,
     },
@@ -26,6 +28,11 @@ export default async function MainLayout({ children }: { children: React.ReactNo
   if (user.disabled) redirect("/login?disabled=1");
 
   const isOwner = user.role === "OWNER";
+  const hasDriveGrant = isOwner
+    ? true
+    : user.canAccessGoogleDrive || user.canAddGoogleDrive
+      ? true
+      : (await prisma.googleDrivePermission.count({ where: { userId: session.user.id, canView: true } })) > 0;
   return (
     <MainShell
       userName={user.name}
@@ -37,6 +44,8 @@ export default async function MainLayout({ children }: { children: React.ReactNo
         canWrite: isOwner || user.canWrite,
         canDelete: isOwner || user.canDelete,
         canShare: isOwner || user.canShare,
+        canAccessGoogleDrive: isOwner || user.canAccessGoogleDrive || hasDriveGrant,
+        canAddGoogleDrive: isOwner || user.canAddGoogleDrive,
         scopeVersion: user.scopeVersion,
       }}
     >

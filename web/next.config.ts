@@ -61,7 +61,7 @@ const nextConfig: NextConfig = {
               // App pages may only be framed by Loom itself (its own PDF/text
               // viewers). File-serving routes set their own, stricter
               // sandboxing CSP (lib/send-file.ts), so they're excluded here.
-              source: "/((?!api/files/serve|api/cache|api/share).*)",
+              source: "/((?!api/files/serve|api/cache|api/share|api/gdrive/accounts/[^/]+/files/[^/]+/serve).*)",
               headers: [
                 {
                   key: "Content-Security-Policy",

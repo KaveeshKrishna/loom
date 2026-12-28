@@ -59,6 +59,8 @@ cp lib/demo/swap/login-page.tsx "app/(auth)/login/page.tsx"
 cp lib/demo/swap/LoginForm.tsx "app/(auth)/login/LoginForm.tsx"
 cp lib/demo/swap/main-layout.tsx "app/(main)/layout.tsx"
 cp lib/demo/swap/settings-page.tsx "app/(main)/settings/page.tsx"
+cp lib/demo/swap/backups-page.tsx "app/(main)/backups/page.tsx"
+cp lib/demo/swap/drive-account-page.tsx "app/(main)/drive/[accountId]/page.tsx"
 cp lib/demo/swap/root-layout.tsx app/layout.tsx
 
 # app/(main)/files/[...path]/page.tsx is "use client" — a static export

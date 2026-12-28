@@ -22,6 +22,7 @@ import { processNodeById, indexAndProcessPath } from "./process.js";
 import { applyMediaHardware } from "./media.js";
 import { getScannerHardwareConfig } from "./hardware.js";
 import { runMaintenance } from "./maintenance.js";
+import { claimAndRunNextBackup, runBackupHealthWatchdog, tickBackupScheduler } from "./backup/scheduler.js";
 
 const MAX_PROCESS_WORKERS = 4;
 const POLL_MS = 15_000;
@@ -269,6 +270,8 @@ async function main() {
   // Jobs left RUNNING by a crash or restart go back to the queue.
   const recovered = await prisma.scanJob.updateMany({ where: { status: "RUNNING" }, data: { status: "PENDING" } });
   if (recovered.count) log("INFO", `Re-queued ${recovered.count} interrupted job(s)`);
+  const recoveredBackups = await prisma.backupRun.updateMany({ where: { status: "RUNNING" }, data: { status: "PENDING" } });
+  if (recoveredBackups.count) log("INFO", `Re-queued ${recoveredBackups.count} interrupted backup run(s)`);
   await setStatus("scanner_status", "idle");
 
   const beat = () => setStatus("scanner_heartbeat", new Date().toISOString());
@@ -279,7 +282,23 @@ async function main() {
   await runMaintenance();
   setInterval(() => runMaintenance(), MAINTENANCE_MS).unref();
 
-  const workers = [laneWorker("rescan", 0)];
+  const backupSchedulerTick = () => tickBackupScheduler().catch((e) => log("WARN", "Backup scheduler tick failed", { error: String(e) }));
+  setInterval(backupSchedulerTick, 60_000).unref();
+  setInterval(() => runBackupHealthWatchdog().catch(() => {}), 6 * 60 * 60 * 1000).unref();
+
+  const backupWorker = async () => {
+    while (!stopping) {
+      try {
+        const ran = await claimAndRunNextBackup();
+        if (ran) continue;
+      } catch (err) {
+        log("ERROR", "Backup worker loop error", { error: String(err) });
+      }
+      await sleepUntilWoken(POLL_MS);
+    }
+  };
+
+  const workers = [laneWorker("rescan", 0), backupWorker()];
   for (let i = 0; i < MAX_PROCESS_WORKERS; i++) workers.push(laneWorker("process", i + 1));
   await Promise.all(workers);
 }

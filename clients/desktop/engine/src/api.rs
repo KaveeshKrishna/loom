@@ -125,6 +125,10 @@ pub struct UserInfo {
     #[serde(default = "default_true")]
     pub can_share: bool,
     #[serde(default)]
+    pub can_access_google_drive: bool,
+    #[serde(default)]
+    pub can_add_google_drive: bool,
+    #[serde(default)]
     pub storage_quota_bytes: Option<String>,
     #[serde(default = "default_scope_version")]
     pub scope_version: i64,

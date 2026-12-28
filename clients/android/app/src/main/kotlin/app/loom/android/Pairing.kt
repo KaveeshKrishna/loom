@@ -96,6 +96,8 @@ object Pairing {
             canWrite = u["canWrite"]?.jsonPrimitive?.booleanOrNull ?: true,
             canDelete = u["canDelete"]?.jsonPrimitive?.booleanOrNull ?: true,
             canShare = u["canShare"]?.jsonPrimitive?.booleanOrNull ?: true,
+            canAccessGoogleDrive = u["canAccessGoogleDrive"]?.jsonPrimitive?.booleanOrNull ?: false,
+            canAddGoogleDrive = u["canAddGoogleDrive"]?.jsonPrimitive?.booleanOrNull ?: false,
             storageQuotaBytes = u["storageQuotaBytes"]?.jsonPrimitive?.contentOrNull,
             scopeVersion = u["scopeVersion"]?.jsonPrimitive?.longOrNull ?: 1L,
         )

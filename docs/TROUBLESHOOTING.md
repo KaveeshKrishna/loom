@@ -140,6 +140,14 @@ If `web/prisma/schema.prisma` was edited without updating `scanner/prisma/schema
 ./scripts/sync-schema.sh --fix    # copies web's schema over scanner's
 ```
 
+## Google Drive & Backups
+
+- **`redirect_uri_mismatch` on Google sign-in:** Copy the exact Authorized Redirect URI displayed in **Settings → Google Drive** and add it verbatim under Google Cloud Console → Credentials → OAuth client → Authorized redirect URIs.
+- **Google Drive disconnects every 7 days (`invalid_grant`):** Your Google Cloud OAuth consent screen is still in **Testing** mode. Switch Publishing status to **In Production** (no verification needed for < 100 accounts), then click **Reconnect** in Loom.
+- **Google Docs export fails with 413 / too large:** Google Drive limits `files.export` to **10 MB** per document. Open large Workspace files directly in Google Drive.
+- **Backup run reports not enough eligible accounts:** One or more pooled accounts hit their **Keep free for Gmail** reserve, **Max backup % / GB** cap, or 750 GB/day upload window. Adjust reserves or add pool storage in **Backups → Vaults**.
+- **Cannot disconnect a Google Drive account (`409`):** The account still holds active LoomVault backup packs. Run **Drain** from **Backups → Vaults** first so packs safely migrate to healthy accounts.
+
 ## Still stuck?
 
 Open an issue with:

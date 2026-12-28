@@ -38,15 +38,21 @@ It is built around one rule: **your files stay exactly where they are, organized
 - Big copies run in the background with progress and Cancel.
 
 **Viewing and editing**
-- Full-screen viewer with a filmstrip: photos (zoom, pan, slideshow), video, audio (auto-advance), and PDF.
+- Full-screen viewer with a filmstrip: photos (smooth touch zoom, 1-finger pan, pinch, rotate, slideshow), **videos (zoom 1×–5×, pan, rotate with docked controls when zoomed)**, audio (auto-advance), and PDF.
 - Text, code (syntax highlighted) and Markdown (rendered).
 - Edit text files in the browser. Saving detects changes made on disk in the meantime, and the previous version is kept in Trash.
 - Video streaming for any format. Browser-compatible videos play directly. Everything else (HEVC, 10-bit, MOV, MKV, AVI, AC3 audio…) is converted on the fly, only the part you are watching, and you can seek anywhere instantly.
 - Download any selection of files and folders as one ZIP, streamed with no size limit.
 
+**Google Drive & LoomVault Backups (3.0+)**
+- Connect and browse **multiple Google Drive accounts** in one place (Shared Drives, Shared with me, Starred, Recent, Trash, shortcuts) with **one** OAuth Client configured right in **Settings → Google Drive** (AES-256-GCM encrypted; `.env` optional).
+- Drag-and-drop chunked resumable uploads, in-browser editing, Docs/Sheets/Slides export, streaming ZIP64 downloads, live range/HLS video playback, and background `Local SSD ↔ Google Drive` / `Drive ↔ Drive` transfers.
+- **Strict default-deny permissions:** All Google Drive access is **OFF by default** for non-Owners. Owners control per-account rights (`View`, `Download`, `Upload`, `Edit`, `Delete`, `Transfer`) and optional **per-folder virtual-root scoping** (`rootFolderId`). Users allowed to link their own Drives can share them with other eligible users, while **every Owner always retains irrevocable oversight**.
+- **LoomVault Backups (`/backups`, Owner-only):** Pool Google Drive accounts into encrypted, deduplicated (FastCDC), losslessly compressed (`zstd`), versioned backup vaults with **per-account Gmail free-space reserves**, `None` / `XOR Parity` / `Reed-Solomon` / `Mirror 2×` redundancy, verify/scrub/repair/drain, and bare-metal recovery (`scripts/loom-backup-restore.mjs`). See [docs/GOOGLE-DRIVE.md](docs/GOOGLE-DRIVE.md) and [docs/BACKUPS.md](docs/BACKUPS.md).
+
 **Sharing and users**
 - Share links to a file or folder for people without an account, with optional password, expiry and view-only mode. Revocable at any time. Off until the Owner turns it on, and controlled per account (`canShare`).
-- Multi-user accounts with **Owner**, **Family**, and **Scoped Workspace** setups:
+- Multi-user accounts with **Owner**, **Family**, **custom categories** (e.g., *Friends*, *Work*, *Clients*), and **Scoped Workspace** setups:
   - Lock external collaborators or partners to a dedicated **Home folder (Virtual Root)** such as `Projects/PartnerA` so they treat that folder as `/`, with zero visibility into parent or sibling folders and no host disk size leakage.
   - Configure optional per-user storage quotas (enforced atomically across uploads, copies, and Trash restores), independent **Write**, **Delete**, and **Share** permissions, folder-level Allow/Deny ACL rules, and instant account suspension (terminating active sessions, paired apps, and public share links immediately).
 - Public sign-up is disabled; all operations are recorded in the audit log.
@@ -122,6 +128,8 @@ It shows the new version and its changes and asks before doing anything. Then it
 | Document | What's in it |
 |---|---|
 | [Using Loom](docs/USING.md) | A tour of the features, keyboard shortcuts, sharing, Trash, Owner settings |
+| [Google Drive](docs/GOOGLE-DRIVE.md) | Multi-account OAuth setup, default-deny permissions, folder scoping, playback & transfers |
+| [LoomVault Backups](docs/BACKUPS.md) | Deduplicated encrypted multi-account backups, Gmail reserves, redundancy & disaster recovery |
 | [The apps](docs/APPS.md) | Loom for Windows and Android: install, pairing, transfers, File Explorer, Share, updates; LAN access |
 | [Installation](docs/INSTALLATION.md) | The installer, manual setup, file permissions, first login |
 | [Configuration](docs/CONFIGURATION.md) | Every environment variable |

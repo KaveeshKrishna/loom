@@ -7,6 +7,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, notFound } from "@/lib/http";
 import { cancelCopyJob } from "@/lib/copy-jobs";
+import { cancelDriveTransferJob } from "@/lib/gdrive/transfers";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -24,5 +25,5 @@ export const GET = route<Ctx>(async (_req, { params }) => {
 
 export const DELETE = route<Ctx>(async (_req, { params }) => {
   const job = await ownJob((await params).id);
-  return NextResponse.json({ cancelled: cancelCopyJob(job.id) });
+  return NextResponse.json({ cancelled: cancelCopyJob(job.id) || cancelDriveTransferJob(job.id) });
 });

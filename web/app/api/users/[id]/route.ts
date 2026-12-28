@@ -35,6 +35,9 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     canWrite?: boolean;
     canDelete?: boolean;
     canShare?: boolean;
+    canAccessGoogleDrive?: boolean;
+    canAddGoogleDrive?: boolean;
+    categoryId?: string | null;
     disabled?: boolean;
     scopeVersion?: { increment: number };
   } = {};
@@ -88,6 +91,32 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     if (body.canShare !== target.canShare) scopeChanged = true;
     data.canShare = nextRole === "OWNER" ? true : body.canShare;
   }
+  if (body.canAccessGoogleDrive !== undefined) {
+    if (typeof body.canAccessGoogleDrive !== "boolean") throw badRequest("canAccessGoogleDrive must be boolean");
+    if (nextRole === "OWNER" && !body.canAccessGoogleDrive) throw badRequest("Owner accounts always have Google Drive access");
+    if (body.canAccessGoogleDrive !== target.canAccessGoogleDrive) scopeChanged = true;
+    data.canAccessGoogleDrive = nextRole === "OWNER" ? true : body.canAccessGoogleDrive;
+  }
+  if (body.canAddGoogleDrive !== undefined) {
+    if (typeof body.canAddGoogleDrive !== "boolean") throw badRequest("canAddGoogleDrive must be boolean");
+    if (nextRole === "OWNER" && !body.canAddGoogleDrive) throw badRequest("Owner accounts always have permission to add Google Drives");
+    if (body.canAddGoogleDrive !== target.canAddGoogleDrive) scopeChanged = true;
+    data.canAddGoogleDrive = nextRole === "OWNER" ? true : body.canAddGoogleDrive;
+    if (body.canAddGoogleDrive && nextRole !== "OWNER" && data.canAccessGoogleDrive === undefined) {
+      data.canAccessGoogleDrive = true;
+    }
+  }
+  if (body.categoryId !== undefined) {
+    if (body.categoryId === null || body.categoryId === "") {
+      data.categoryId = null;
+    } else if (typeof body.categoryId === "string") {
+      const cat = await prisma.userCategory.findUnique({ where: { id: body.categoryId }, select: { id: true } });
+      if (!cat) throw badRequest("Selected category does not exist");
+      data.categoryId = nextRole === "OWNER" ? null : cat.id;
+    } else {
+      throw badRequest("categoryId must be a string or null");
+    }
+  }
   if (body.disabled !== undefined) {
     if (typeof body.disabled !== "boolean") throw badRequest("disabled must be boolean");
     if (nextRole === "OWNER" && body.disabled) throw badRequest("Owner accounts cannot be disabled");
@@ -102,6 +131,9 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     data.canWrite = true;
     data.canDelete = true;
     data.canShare = true;
+    data.canAccessGoogleDrive = true;
+    data.canAddGoogleDrive = true;
+    data.categoryId = null;
     data.disabled = false;
   }
   if (scopeChanged) data.scopeVersion = { increment: 1 };

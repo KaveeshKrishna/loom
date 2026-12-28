@@ -1,5 +1,10 @@
 # Loom for Android: changes
 
+## 1.3.0
+
+- **Loom 3.0 bridge (`apiVersion: 3`) & Google Drive capabilities.** Parses and persists `canAccessGoogleDrive` and `canAddGoogleDrive` account flags from the server and accepts optional Google Drive context (`driveAccountId`, `folderId`) on `setLocation` messages.
+- **Built-in web improvements on Loom 3.0:** Automatically picks up multi-account Google Drive browsing/transfers, LoomVault backups (Owner), custom user categories, video zoom (`1×–5×`) with docked playback controls, and the fixed touchscreen 1-finger panning after zooming in.
+
 ## 1.2.0
 
 - **Scoped Home Root & permission-aware UI** (needs Loom 2.4.0): shows scoped accounts cleanly as **Home** with no parent paths exposed, displays workspace/permission status and quota in Settings, blocks uploads into read-only folders with detailed errors, and hides **Wipe everything uploaded** unless delete permission is enabled.

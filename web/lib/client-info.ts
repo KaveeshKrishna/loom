@@ -100,6 +100,9 @@ export async function clientInfo(user: SessionUser | null) {
       "network.speedtest.v1",
       "lan.v1",
       "scope.v1",
+      "gdrive.v1",
+      "user-categories.v1",
+      "backup-vault.v1",
     ],
     upload: UPLOAD_LIMITS,
     // Only for signed-in active callers: who they are, their capability flags,
@@ -114,6 +117,8 @@ export async function clientInfo(user: SessionUser | null) {
           canWrite: activeUser.role === "OWNER" || activeUser.canWrite,
           canDelete: activeUser.role === "OWNER" || activeUser.canDelete,
           canShare: activeUser.role === "OWNER" || activeUser.canShare,
+          canAccessGoogleDrive: activeUser.role === "OWNER" || activeUser.canAccessGoogleDrive,
+          canAddGoogleDrive: activeUser.role === "OWNER" || activeUser.canAddGoogleDrive,
           storageQuotaBytes: activeUser.storageQuotaBytes?.toString() ?? null,
           scopeVersion: activeUser.scopeVersion,
         }
