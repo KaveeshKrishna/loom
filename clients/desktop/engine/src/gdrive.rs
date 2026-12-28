@@ -89,26 +89,30 @@ pub struct DriveChunkResult {
     pub received: u64,
 }
 
+pub struct DriveInitParams<'a> {
+    pub name: &'a str,
+    pub size: u64,
+    pub last_modified: i64,
+    pub conflict: &'a str,
+    pub batch_id: Option<&'a str>,
+    pub encrypt: bool,
+}
+
 impl Api {
     pub async fn gdrive_init_upload(
         &self,
         target: &DriveTarget,
-        name: &str,
-        size: u64,
-        last_modified: i64,
-        conflict: &str,
-        batch_id: Option<&str>,
-        encrypt: bool,
+        params: &DriveInitParams<'_>,
     ) -> Result<DriveSessionInit> {
         let mut body = serde_json::json!({
             "parentId": target.folder_id,
-            "name": name,
-            "size": size,
-            "lastModified": last_modified,
-            "conflictAction": conflict,
-            "encrypt": encrypt,
+            "name": params.name,
+            "size": params.size,
+            "lastModified": params.last_modified,
+            "conflictAction": params.conflict,
+            "encrypt": params.encrypt,
         });
-        if let Some(bid) = batch_id {
+        if let Some(bid) = params.batch_id {
             body["batchId"] = serde_json::json!(bid);
         }
         self.json(
@@ -236,15 +240,19 @@ fn read_slice(path: &str, offset: u64, len: usize) -> Result<Bytes> {
     Ok(Bytes::from(buf))
 }
 
+pub struct DriveUploadOpts<'a> {
+    pub batch_id: Option<&'a str>,
+    pub encrypt: bool,
+    pub cancel: &'a CancelFlag,
+}
+
 /// Upload one queued item directly to a Google Drive folder via Loom's resumable proxy.
 pub async fn upload_gdrive_item(
     api: &Api,
     store: &Store,
     target: &DriveTarget,
     start: &Item,
-    batch_id: Option<&str>,
-    encrypt: bool,
-    cancel: &CancelFlag,
+    opts: &DriveUploadOpts<'_>,
     on_progress: impl Fn(u64),
 ) -> Result<String> {
     let conflict = match start.conflict.as_deref().unwrap_or(start.policy.as_str()) {
@@ -257,7 +265,7 @@ pub async fn upload_gdrive_item(
     let mut session_id = start.session_id.clone();
 
     loop {
-        if cancel.is_cancelled() {
+        if opts.cancel.is_cancelled() {
             return Err(Error::Transient("Cancelled".into()));
         }
         let (cur_size, cur_mtime) = stat_local(&start.local_path)?;
@@ -277,7 +285,17 @@ pub async fn upload_gdrive_item(
         let (sid, chunk_size, mut offset) = match session_id.clone() {
             None => {
                 let init = api
-                    .gdrive_init_upload(target, name, size, mtime_ms, conflict, batch_id, encrypt)
+                    .gdrive_init_upload(
+                        target,
+                        &DriveInitParams {
+                            name,
+                            size,
+                            last_modified: mtime_ms,
+                            conflict,
+                            batch_id: opts.batch_id,
+                            encrypt: opts.encrypt,
+                        },
+                    )
                     .await?;
                 if init.skipped {
                     return Ok(start.remote_path.clone());
@@ -311,7 +329,7 @@ pub async fn upload_gdrive_item(
             }
         } else {
             while offset < size {
-                if cancel.is_cancelled() {
+                if opts.cancel.is_cancelled() {
                     return Err(Error::Transient("Cancelled".into()));
                 }
                 let take = (size - offset).min(chunk_size) as usize;
@@ -326,7 +344,7 @@ pub async fn upload_gdrive_item(
                             break;
                         }
                         Err(e) => {
-                            if cancel.is_cancelled() {
+                            if opts.cancel.is_cancelled() {
                                 return Err(Error::Transient("Cancelled".into()));
                             }
                             if matches!(e, Error::Permanent(_) | Error::SignedOut) || attempt == 4 {

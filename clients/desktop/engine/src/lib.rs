@@ -799,9 +799,11 @@ impl Engine {
                     &self.s.store,
                     &target,
                     item,
-                    remote_batch_id.as_deref(),
-                    false,
-                    &cancel,
+                    &gdrive::DriveUploadOpts {
+                        batch_id: remote_batch_id.as_deref(),
+                        encrypt: false,
+                        cancel: &cancel,
+                    },
                     |bytes| {
                         progress.store(bytes as i64, Ordering::Relaxed);
                     },
