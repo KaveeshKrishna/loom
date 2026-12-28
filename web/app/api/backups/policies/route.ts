@@ -53,6 +53,7 @@ export const POST = route(async (req) => {
       retainWeekly: body.retainWeekly !== undefined ? Number(body.retainWeekly) : 4,
       retainMonthly: body.retainMonthly !== undefined ? Number(body.retainMonthly) : 6,
       retainYearly: body.retainYearly !== undefined ? Number(body.retainYearly) : 2,
+      autoPruneAfterBackup: body.autoPruneAfterBackup !== false,
       enabled: body.enabled !== false,
       nextRunAt,
     },

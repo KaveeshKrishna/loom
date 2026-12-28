@@ -2,6 +2,26 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.1.0
+
+- **Google Drive Upload/Transfer Resilience, Hygiene & Optional E2E Encryption.**
+  - Resumable browser upload queue (`DriveUploadPanel`) with Pause/Resume/Pause All/Resume All, automatic exponential-backoff retry from Google's exact `308` byte offset, `online`/`offline` auto-pause & auto-resume, live MB/s + ETA, folder uploads (`ifExists: "reuse"`), pre-upload **Keep both / Skip / Replace** conflict picker, and Pause-first batch cancel (**Keep uploaded** vs **Wipe batch** via `POST /api/gdrive/accounts/:id/upload/wipe`).
+  - Optional per-upload **"Encrypt on Drive (`.lmenc`)"** toggle (unchecked by default!) using standalone 256 KiB/4 MiB-aligned AES-256-GCM framing (`LMENC01`, domain-separated HKDF key) hiding both contents and filenames from Google, decrypted transparently by Loom or `scripts/loom-decrypt-file.mjs`.
+  - Clean abort (`DELETE sessionUri`) on cancel, wipe, transfer failure, and hourly maintenance so zero hidden upload buffers linger on Google's servers; Owner hygiene card (**Drive Cache & Unfinished Sessions**) in **Settings → Google Drive**.
+  - Cross-storage transfer fixes: fixed `move` + `skip` never trashing skipped sources, added MD5 checksum verification on downloads/uploads, `308` chunk retries, cooperative Pause/Resume, and live SSE Transfers drawer.
+- **LoomVault Backup Fixes, Visual Folder Picker & Auto-Prune Disclaimers.**
+  - Fail-closed guards reject missing `includePaths` folders or unmounted/empty `/media` before creating any snapshot or uploading any manifest (never silently producing a `0`-file `COMPLETE` snapshot).
+  - Visual **Folder Picker** (`Browse & add folder…`) + **Preview (Dry Run)** (`POST /api/backups/preview`) inside Backup Policies, alongside manual path entry.
+  - Full Policy edit/delete/enable-disable, Vault pool management (add/remove drained Drives, edit Gmail reserves, delete Vault), **Lock / Unlock snapshot** (`PATCH /api/backups/snapshots/:id`), configurable `autoPruneAfterBackup` toggle with retention math disclaimers, cooperative Pause/Resume inside backup/restore/verify/scrub/repair/drain, deep `SCRUB` decrypt + chunk SHA-256 checks, and `RESTORE` symlink/containment guards + guaranteed `.loom-tmp-restore-*` cleanup.
+- **Sentinel-Ready Mount Safety & Safe-to-Unmount Mode.**
+  - Unprivileged unmounted-media detection banner across Loom when `/media` is empty while `file_nodes` has indexed files.
+  - **Safe-to-Unmount Maintenance Mode** (`Settings → Storage`, `GET /api/storage/mount-status`, `POST /api/storage/maintenance`, optional scoped `LOOM_MAINTENANCE_TOKEN` for Sentinel) pauses scanner & backups, blocks new SSD writes (`503`), and reports live active writers.
+  - Switched `/media` bind mounts in `compose.yml` to `propagation: rslave` and added an empty-media warning in `scripts/update.sh`.
+- **Pause Video & Audio on App Close/Hide + Native Drive Queues.**
+  - Windows (`1.5.0`) hides to tray after pausing `<video>`/`<audio>`; Android (`1.4.0`) pauses on `onStop()` (ignoring orientation changes); Web listens for `loom-app-hidden`/`pagehide`.
+  - Extended `clients/desktop` (`1.5.0`) and `clients/android` (`1.4.0`) engines with `gdrive://<accountId>/<folderId>` resumable upload queues, strict source-file drift checks (`size + mtimeMs`), `DELETE sessionUri` cleanup, `apiVersion: 4`, and Android `AppTest.kt` ANR modal dismissal.
+- **Database migration:** Additive migration (`20261229000000_v3_1_resilience_e2e_autoprune`) adding `gdrive_upload_sessions.{encrypted,expectedMd5,replacedExisting}`, `gdrive_batch_artifacts`, and `backup_policies.autoPruneAfterBackup`.
+
 ## 3.0.0
 
 - **Multi-Account Google Drive Integration (`/drive`, Settings → Google Drive).** Connect and browse multiple Google Drive accounts (including Shared Drives, Shared with me, Starred, Recent, Trash, and shortcuts) in one unified interface. Supports drag-and-drop chunked resumable uploads (256 KiB-aligned via server relay, safe behind Cloudflare limits), in-browser text/code/Markdown editing with conflict detection, Google Docs/Sheets/Slides export format pickers (handling Google's 10 MB export limit), streaming ZIP64 downloads, live photo thumbnails/previews, range-aware video/audio playback (`206 Partial Content`), safe loopback on-demand HLS transcoding for non-browser codecs, and bidirectional background transfers (`Local SSD ↔ Google Drive` and `Google Drive ↔ Google Drive` with verify-before-trash move semantics).

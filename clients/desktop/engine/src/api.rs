@@ -416,7 +416,7 @@ impl Api {
     /// Send a request (built fresh for each attempt), over the LAN when it's
     /// up; a LAN failure retries once over the internet. Hard connect failures
     /// (or 3 consecutive transient errors) demote LAN until the next probe.
-    async fn send(&self, make: impl Fn(&reqwest::Client, Url) -> RequestBuilder, path: &str) -> Result<Response> {
+    pub(crate) async fn send(&self, make: impl Fn(&reqwest::Client, Url) -> RequestBuilder, path: &str) -> Result<Response> {
         let (base, client, via) = self.pick();
         let url = base.join(path).map_err(|e| Error::Permanent(e.to_string()))?;
         let res = make(&client, url).bearer_auth(self.token()).send().await;
@@ -445,7 +445,7 @@ impl Api {
         }
     }
 
-    async fn json<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<T> {
+    pub(crate) async fn json<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<T> {
         let res = self
             .send(
                 |c, url| {

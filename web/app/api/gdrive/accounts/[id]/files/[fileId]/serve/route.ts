@@ -10,6 +10,7 @@ import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permission
 import { getDriveFile, resolveShortcutIfNeeded, streamDriveMedia } from "@/lib/gdrive/client";
 import { contentDisposition } from "@/lib/send-file";
 import { ensureExportExtension, exportOptionFor, isGoogleWorkspaceFile } from "@/lib/gdrive/names";
+import { decryptLmencStream, isLmencName, LMENC_FIXED_PREFIX } from "@/lib/gdrive/e2e-file";
 
 type Ctx = { params: Promise<{ id: string; fileId: string }> };
 
@@ -47,6 +48,75 @@ export const GET = route<Ctx>(async (req, { params }) => {
   const isWorkspace = isGoogleWorkspaceFile(file.mimeType);
   const requestedExport = req.nextUrl.searchParams.get("exportMime");
   const exportOpt = isWorkspace ? exportOptionFor(file.mimeType, requestedExport || (isDownload ? undefined : "application/pdf")) : null;
+
+  // Transparently decrypt Loom `LMENC01` (.lmenc) files when requested through Loom.
+  const isEncryptedLmenc = !exportOpt && isLmencName(file.name) && req.nextUrl.searchParams.get("raw") !== "1";
+  if (isEncryptedLmenc) {
+    const ctrl = new AbortController();
+    req.signal.addEventListener("abort", () => ctrl.abort(), { once: true });
+    const upstream = await streamDriveMedia(id, file.id, { signal: ctrl.signal });
+    if (!upstream.ok || !upstream.body) {
+      return NextResponse.json({ error: "Could not read encrypted file from Google Drive" }, { status: 502 });
+    }
+    const { parseLmencHeaderPrefix } = await import("@/lib/gdrive/e2e-file");
+    const reader = upstream.body.getReader();
+    let head: Buffer = Buffer.alloc(0);
+    let parsedMeta = null;
+    while (!parsedMeta) {
+      const { done, value } = await reader.read();
+      if (value && value.byteLength > 0) head = head.length ? Buffer.concat([head, Buffer.from(value)]) : Buffer.from(value);
+      if (head.length >= LMENC_FIXED_PREFIX) {
+        try {
+          parsedMeta = parseLmencHeaderPrefix(head);
+        } catch {
+          return NextResponse.json({ error: "Unable to decrypt this .lmenc file (wrong key or corrupted header)." }, { status: 422 });
+        }
+      }
+      if (done) break;
+    }
+    if (!parsedMeta) {
+      return NextResponse.json({ error: "Invalid or truncated .lmenc file." }, { status: 422 });
+    }
+    const rebuilt = new ReadableStream<Uint8Array>({
+      start(c) {
+        if (head.length > 0) c.enqueue(head);
+      },
+      async pull(c) {
+        const { done, value } = await reader.read();
+        if (done) {
+          c.close();
+          return;
+        }
+        if (value) c.enqueue(value);
+      },
+      cancel(r) {
+        void reader.cancel(r);
+      },
+    });
+    const plainStream = decryptLmencStream(rebuilt);
+    const outName = parsedMeta.header.name;
+    const outMime = parsedMeta.header.mimeType || "application/octet-stream";
+    let disp: "inline" | "attachment" = isDownload ? "attachment" : "inline";
+    let ct = outMime;
+    if (disp === "inline" && !isSafeInline(outMime)) {
+      if (isTextLike(outMime)) ct = "text/plain; charset=utf-8";
+      else disp = "attachment";
+    }
+    if (disp === "attachment" && isDownload) ct = "application/octet-stream";
+    return new Response(plainStream, {
+      status: 200,
+      headers: {
+        "Content-Type": ct,
+        "Content-Length": String(parsedMeta.header.rawSize),
+        "Content-Disposition": contentDisposition(disp, outName),
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": "private, no-store",
+        "X-Loom-Encrypted": "lmenc01",
+        "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+      },
+    });
+  }
 
   const filename = exportOpt ? ensureExportExtension(file.name, exportOpt.ext) : file.name;
   const detected = exportOpt?.mimeType ?? file.mimeType ?? "application/octet-stream";

@@ -188,6 +188,14 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
         if (signedIn) web?.triggerRefresh()
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Pause playing video/audio when leaving the app (skip orientation changes).
+        if (!isChangingConfigurations) {
+            web?.pauseMedia()
+        }
+    }
+
     override fun onDestroy() {
         web?.view?.destroy()
         super.onDestroy()

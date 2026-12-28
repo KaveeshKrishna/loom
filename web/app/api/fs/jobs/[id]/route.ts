@@ -5,9 +5,9 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, notFound } from "@/lib/http";
+import { route, requireUser, notFound, readJson, badRequest } from "@/lib/http";
 import { cancelCopyJob } from "@/lib/copy-jobs";
-import { cancelDriveTransferJob } from "@/lib/gdrive/transfers";
+import { cancelDriveTransferJob, setDriveTransferPaused } from "@/lib/gdrive/transfers";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -21,6 +21,14 @@ async function ownJob(id: string) {
 export const GET = route<Ctx>(async (_req, { params }) => {
   const job = await ownJob((await params).id);
   return NextResponse.json({ id: job.id, kind: job.type, status: job.status, progress: job.progress, error: job.error, payload: job.payload });
+});
+
+export const PATCH = route<Ctx>(async (req, { params }) => {
+  const job = await ownJob((await params).id);
+  const body = await readJson<{ action?: unknown }>(req);
+  if (body.action !== "pause" && body.action !== "resume") throw badRequest("action must be pause or resume");
+  const ok = setDriveTransferPaused(job.id, body.action === "pause");
+  return NextResponse.json({ ok, paused: body.action === "pause" });
 });
 
 export const DELETE = route<Ctx>(async (_req, { params }) => {

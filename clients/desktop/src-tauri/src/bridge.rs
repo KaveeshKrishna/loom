@@ -59,7 +59,7 @@ pub fn init_script(origin: &str, version: &str) -> String {
   Object.defineProperty(window, "LoomApp", {{
     configurable: false,
     value: Object.freeze({{
-      apiVersion: 3,
+      apiVersion: 4,
       platform: "windows",
       appVersion: {version:?},
       capabilities: ["uploads.files", "uploads.dropped", "uploads.picker", "downloads", "transfers", "settings"],

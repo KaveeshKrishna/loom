@@ -17,6 +17,7 @@ import {
   UPLOAD_TEMP_DIR,
   publishChange,
 } from "./common.js";
+import { abortResumableUpload, decryptGDriveSecret } from "./backup/gdrive.js";
 
 const DAY = 86_400_000;
 const AUDIT_RETENTION_DAYS = Math.max(1, parseInt(process.env.LOOM_AUDIT_RETENTION_DAYS ?? "180", 10) || 180);
@@ -165,9 +166,27 @@ export async function pruneHistory() {
   await prisma.notification.deleteMany({ where: { read: true, createdAt: { lt: new Date(now - 30 * DAY) } } });
   // App pairing requests are valid for minutes (web/lib/devices.ts).
   await prisma.devicePairing.deleteMany({ where: { expiresAt: { lt: new Date(now - 3_600_000) } } });
-  // Google Drive OAuth states & expired resumable upload sessions
+  // Google Drive OAuth states & expired/cancelled resumable upload sessions
   await prisma.gDriveOAuthState.deleteMany({ where: { expiresAt: { lt: new Date(now - 3_600_000) } } }).catch(() => {});
-  await prisma.gDriveUploadSession.deleteMany({ where: { expiresAt: { lt: new Date(now - DAY) } } }).catch(() => {});
+  const staleDriveSessions = await prisma.gDriveUploadSession
+    .findMany({
+      where: {
+        OR: [
+          { expiresAt: { lt: new Date(now) } },
+          { status: "CANCELLED", updatedAt: { lt: new Date(now - 3_600_000) } },
+        ],
+      },
+      select: { id: true, driveAccountId: true, status: true, resumableUriEnc: true },
+    })
+    .catch(() => []);
+  for (const ds of staleDriveSessions) {
+    if (ds.status !== "COMPLETED") {
+      const uri = decryptGDriveSecret(ds.resumableUriEnc, "gdrive-resumable-uri");
+      if (uri) await abortResumableUpload(ds.driveAccountId, uri).catch(() => {});
+    }
+    await prisma.gDriveUploadSession.deleteMany({ where: { id: ds.id } }).catch(() => {});
+  }
+  await prisma.gDriveBatchArtifact.deleteMany({ where: { createdAt: { lt: new Date(now - 7 * DAY) } } }).catch(() => {});
   // Purge /cache/gdrive/{thumbs,videos}/ folders for deleted Drive accounts
   const validDriveIds = new Set((await prisma.googleDriveAccount.findMany({ select: { id: true } })).map((a) => a.id));
   for (const sub of ["thumbs", "videos"]) {

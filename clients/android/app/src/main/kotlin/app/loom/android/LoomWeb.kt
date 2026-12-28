@@ -246,6 +246,13 @@ class LoomWeb(
 })), 8000)"""
     }
 
+    fun pauseMedia() {
+        view.evaluateJavascript(
+            "document.querySelectorAll('video,audio').forEach((m)=>{try{m.pause()}catch{}});window.dispatchEvent(new Event('loom-app-hidden'));",
+            null,
+        )
+    }
+
     fun exitFullscreen(): Boolean {
         val cb = fullscreenCallback ?: return false
         cb.onCustomViewHidden()

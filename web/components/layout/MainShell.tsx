@@ -16,6 +16,7 @@ import { DialogHost } from "@/components/ui/Dialog";
 import { CollisionHost } from "@/components/files/CollisionDialog";
 import { UploadConfirmHost } from "@/components/files/UploadConfirm";
 import { ConnectionBanner } from "./ConnectionBanner";
+import { MediaMountBanner } from "./MediaMountBanner";
 import { FolderPickerHost } from "@/components/files/FolderPicker";
 import { ShareHost } from "@/components/files/ShareDialog";
 import { registerPinUpdater } from "@/components/files/actions";
@@ -121,6 +122,7 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
       {/* Main content */}
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
         <ConnectionBanner />
+        <MediaMountBanner isOwner={isOwner} />
         <TopBar
           userName={userName}
           onMenuToggle={() => setMobileSidebarOpen(true)}

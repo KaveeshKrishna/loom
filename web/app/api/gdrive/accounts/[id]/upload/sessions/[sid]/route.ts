@@ -1,17 +1,41 @@
 /**
  * GET    /api/gdrive/accounts/:id/upload/sessions/:sid — query committed byte offset (308 recovery)
  * PUT    /api/gdrive/accounts/:id/upload/sessions/:sid?offset=N — relay 256 KiB-aligned chunk to Drive
- * DELETE /api/gdrive/accounts/:id/upload/sessions/:sid — cancel upload session
+ *        (encrypts block-by-block on the fly when session.encrypted === true!)
+ * DELETE /api/gdrive/accounts/:id/upload/sessions/:sid — abort on Google (`DELETE sessionUri`) & cancel
  */
+import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, badRequest, forbidden, notFound } from "@/lib/http";
 import { requireDrivePerm } from "@/lib/gdrive/permissions";
 import { decryptSecret } from "@/lib/gdrive/crypto";
-import { putResumableChunk, queryResumableOffset } from "@/lib/gdrive/client";
+import { abortResumableUpload, deleteDriveFilePermanent, putResumableChunk, queryResumableOffset } from "@/lib/gdrive/client";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
+import { deriveFileKey, encryptLmencBlock, LMENC_ALIGNED_HEADER_BYTES, LMENC_ALIGNED_PLAIN_BLOCK, LMENC_BLOCK_OVERHEAD } from "@/lib/gdrive/e2e-file";
 
 type Ctx = { params: Promise<{ id: string; sid: string }> };
+
+interface EncryptedSessionState {
+  uri: string;
+  saltHex: string;
+  prefixB64: string;
+  rawSize: number;
+}
+
+function decodeSessionSecret(raw: string, encrypted: boolean): { uri: string; enc?: EncryptedSessionState } {
+  if (!encrypted) return { uri: raw };
+  const parsed = JSON.parse(raw) as EncryptedSessionState;
+  return { uri: parsed.uri, enc: parsed };
+}
+
+function encOffsetToPlainOffset(committedEnc: number, rawSize: number): number {
+  if (committedEnc <= LMENC_ALIGNED_HEADER_BYTES) return 0;
+  const dataBytes = committedEnc - LMENC_ALIGNED_HEADER_BYTES;
+  const frameStride = LMENC_ALIGNED_PLAIN_BLOCK + LMENC_BLOCK_OVERHEAD;
+  const fullFrames = Math.floor(dataBytes / frameStride);
+  return Math.min(rawSize, fullFrames * LMENC_ALIGNED_PLAIN_BLOCK);
+}
 
 async function loadOwnedSession(userId: string, isOwner: boolean, accountId: string, sid: string) {
   const s = await prisma.gDriveUploadSession.findFirst({ where: { id: sid, driveAccountId: accountId } });
@@ -25,14 +49,18 @@ export const GET = route<Ctx>(async (_req, { params }) => {
   const { id, sid } = await params;
   await requireDrivePerm(user, id, "upload");
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
-  const uri = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
-  if (!uri) throw badRequest("Upload session URI unreadable");
-  const offset = s.status === "COMPLETED" ? Number(s.size) : await queryResumableOffset(id, uri, Number(s.size));
+  const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
+  if (!raw) throw badRequest("Upload session URI unreadable");
+  const decoded = decodeSessionSecret(raw, s.encrypted);
+  const committedEnc = s.status === "COMPLETED" ? Number(s.size) : await queryResumableOffset(id, decoded.uri, Number(s.size));
+  const received = decoded.enc ? encOffsetToPlainOffset(committedEnc, decoded.enc.rawSize) : committedEnc;
+  const size = decoded.enc ? decoded.enc.rawSize : Number(s.size);
   return NextResponse.json({
     sessionId: s.id,
     status: s.status,
-    received: offset,
-    size: Number(s.size),
+    received,
+    size,
+    encrypted: s.encrypted,
     resultFileId: s.resultFileId,
   });
 });
@@ -44,38 +72,108 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
   if (s.status !== "ACTIVE") throw badRequest(`Upload session is ${s.status.toLowerCase()}`);
 
+  const rawSecret = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
+  if (!rawSecret) throw badRequest("Upload session expired");
+  const decoded = decodeSessionSecret(rawSecret, s.encrypted);
+
   const offsetParam = req.nextUrl.searchParams.get("offset");
-  const offset = offsetParam == null ? Number(s.received) : parseInt(offsetParam, 10);
-  if (!Number.isFinite(offset) || offset < 0) throw badRequest("Invalid offset");
+  const plainOffset = offsetParam == null ? (decoded.enc ? encOffsetToPlainOffset(Number(s.received), decoded.enc.rawSize) : Number(s.received)) : parseInt(offsetParam, 10);
+  if (!Number.isFinite(plainOffset) || plainOffset < 0) throw badRequest("Invalid offset");
 
-  const uri = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
-  if (!uri) throw badRequest("Upload session expired");
+  const plainBuf = Buffer.from(await req.arrayBuffer());
+  const totalEnc = Number(s.size);
 
-  const buf = Buffer.from(await req.arrayBuffer());
-  const total = Number(s.size);
-  const result = await putResumableChunk(id, uri, {
-    data: buf,
-    start: offset,
-    total,
-    mimeType: s.mimeType,
+  let uploadData: Buffer = plainBuf;
+  let uploadStart = plainOffset;
+  let uploadMime = s.mimeType;
+
+  if (decoded.enc) {
+    uploadMime = "application/octet-stream";
+    if (plainOffset % LMENC_ALIGNED_PLAIN_BLOCK !== 0) {
+      throw badRequest(`Encrypted upload chunks must align to ${LMENC_ALIGNED_PLAIN_BLOCK} bytes`);
+    }
+    const key = deriveFileKey(Buffer.from(decoded.enc.saltHex, "hex"));
+    const blockIdx = Math.floor(plainOffset / LMENC_ALIGNED_PLAIN_BLOCK);
+    const frameStride = LMENC_ALIGNED_PLAIN_BLOCK + LMENC_BLOCK_OVERHEAD;
+
+    if (decoded.enc.rawSize === 0) {
+      uploadData = Buffer.from(decoded.enc.prefixB64, "base64");
+      uploadStart = 0;
+    } else if (blockIdx === 0) {
+      const prefix = Buffer.from(decoded.enc.prefixB64, "base64");
+      const frame = encryptLmencBlock(key, 0, plainBuf);
+      uploadData = Buffer.concat([prefix, frame]);
+      uploadStart = 0;
+    } else {
+      uploadData = encryptLmencBlock(key, blockIdx, plainBuf);
+      uploadStart = LMENC_ALIGNED_HEADER_BYTES + blockIdx * frameStride;
+    }
+  }
+
+  const result = await putResumableChunk(id, decoded.uri, {
+    data: uploadData,
+    start: uploadStart,
+    total: totalEnc,
+    mimeType: uploadMime,
   });
 
   if (result.done) {
-    await prisma.gDriveUploadSession.update({
-      where: { id: s.id },
-      data: { status: "COMPLETED", received: BigInt(total), resultFileId: result.file.id },
+    // Verify size & optional MD5 integrity before marking complete.
+    const actualSize = result.file.size ? Number(result.file.size) : totalEnc;
+    if (actualSize !== totalEnc) {
+      await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+      await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
+      throw badRequest(`Drive upload size mismatch (expected ${totalEnc}, got ${actualSize})`);
+    }
+    if (!s.encrypted && s.expectedMd5 && result.file.md5Checksum && result.file.md5Checksum.toLowerCase() !== s.expectedMd5) {
+      await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+      await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
+      throw badRequest("Drive upload MD5 checksum mismatch — corrupted file discarded");
+    }
+    if (!s.encrypted && plainOffset === 0 && plainBuf.length === totalEnc && result.file.md5Checksum) {
+      const md5 = crypto.createHash("md5").update(plainBuf).digest("hex");
+      if (result.file.md5Checksum.toLowerCase() !== md5) {
+        await deleteDriveFilePermanent(id, result.file.id).catch(() => {});
+        await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "FAILED" } });
+        throw badRequest("Drive upload MD5 mismatch — corrupted file discarded");
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.gDriveUploadSession.update({
+        where: { id: s.id },
+        data: { status: "COMPLETED", received: BigInt(totalEnc), resultFileId: result.file.id },
+      });
+      if (s.batchId && !s.replacedExisting) {
+        await tx.gDriveBatchArtifact.create({
+          data: {
+            driveAccountId: id,
+            userId: user.id,
+            batchId: s.batchId,
+            kind: "FILE",
+            driveFileId: result.file.id,
+          },
+        });
+      }
+      await tx.auditLog.create({
+        data: {
+          userId: user.id,
+          action: "GDRIVE_UPLOAD",
+          details: { driveAccountId: id, fileId: result.file.id, name: s.name, size: decoded.enc ? decoded.enc.rawSize : totalEnc, encrypted: s.encrypted },
+        },
+      });
     });
-    await prisma.auditLog.create({
-      data: { userId: user.id, action: "GDRIVE_UPLOAD", details: { driveAccountId: id, fileId: result.file.id, name: s.name, size: total } },
-    });
-    return NextResponse.json({ done: true, received: total, file: serializeDriveFile(result.file, access) });
+
+    const reportedTotal = decoded.enc ? decoded.enc.rawSize : totalEnc;
+    return NextResponse.json({ done: true, received: reportedTotal, file: serializeDriveFile(result.file, access) });
   }
 
   await prisma.gDriveUploadSession.update({
     where: { id: s.id },
     data: { received: BigInt(result.committedEnd) },
   });
-  return NextResponse.json({ done: false, received: result.committedEnd });
+  const reportedRecv = decoded.enc ? encOffsetToPlainOffset(result.committedEnd, decoded.enc.rawSize) : result.committedEnd;
+  return NextResponse.json({ done: false, received: reportedRecv });
 });
 
 export const DELETE = route<Ctx>(async (_req, { params }) => {
@@ -83,6 +181,13 @@ export const DELETE = route<Ctx>(async (_req, { params }) => {
   const { id, sid } = await params;
   await requireDrivePerm(user, id, "upload");
   const s = await loadOwnedSession(user.id, user.role === "OWNER", id, sid);
+  if (s.status !== "COMPLETED") {
+    const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
+    if (raw) {
+      const { uri } = decodeSessionSecret(raw, s.encrypted);
+      await abortResumableUpload(id, uri);
+    }
+  }
   await prisma.gDriveUploadSession.update({ where: { id: s.id }, data: { status: "CANCELLED" } });
   return NextResponse.json({ success: true });
 });

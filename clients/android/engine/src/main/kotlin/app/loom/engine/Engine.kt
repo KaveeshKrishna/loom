@@ -615,6 +615,29 @@ class Engine private constructor(
     }
 
     private suspend fun transfer(item: Item, stop: StopFlag, progress: AtomicLong): String {
+        val driveTarget = DriveTarget.parse(item.remoteDir)
+        if (driveTarget != null) {
+            val remoteBatch = store.batchRemoteId(item.batchId)
+            if (item.kind == "dir") {
+                var cur = driveTarget.folderId
+                for (part in item.remotePath.split('/').filter { it.isNotEmpty() }) {
+                    cur = api.gdriveMkdir(driveTarget.accountId, cur, part, remoteBatch)
+                }
+                return "${driveTarget.toUri()}/${item.remotePath}"
+            }
+            if (item.direction == Direction.Upload) {
+                var folderId = driveTarget.folderId
+                val slash = item.remotePath.lastIndexOf('/')
+                if (slash > 0) {
+                    for (part in item.remotePath.substring(0, slash).split('/').filter { it.isNotEmpty() }) {
+                        folderId = api.gdriveMkdir(driveTarget.accountId, folderId, part, remoteBatch)
+                    }
+                }
+                val ctx = Ctx(api, store, files, meter, limiter, stop)
+                return GDriveUploader(ctx, DriveTarget(driveTarget.accountId, folderId), remoteBatch, encrypt = false)
+                    .run(item) { progress.set(it) }
+            }
+        }
         if (item.kind == "dir") {
             // An empty folder: create each missing level idempotently (existing ones are reused, never cloned).
             val full = joinRemote(item.remoteDir, item.remotePath)

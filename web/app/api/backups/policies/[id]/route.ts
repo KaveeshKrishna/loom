@@ -34,6 +34,14 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     data.bandwidthLimitMbps = body.bandwidthLimitMbps ? Math.max(1, Number(body.bandwidthLimitMbps)) : null;
   }
   if (typeof body.deferDuringUploads === "boolean") data.deferDuringUploads = body.deferDuringUploads;
+  if (typeof body.autoPruneAfterBackup === "boolean") data.autoPruneAfterBackup = body.autoPruneAfterBackup;
+  if (body.quietHoursStart !== undefined) data.quietHoursStart = typeof body.quietHoursStart === "string" ? body.quietHoursStart : null;
+  if (body.quietHoursEnd !== undefined) data.quietHoursEnd = typeof body.quietHoursEnd === "string" ? body.quietHoursEnd : null;
+  for (const rk of ["retainLast", "retainDaily", "retainWeekly", "retainMonthly", "retainYearly"] as const) {
+    if (body[rk] !== undefined) {
+      data[rk] = body[rk] === null || body[rk] === "" ? null : Math.max(0, Math.min(365, Math.round(Number(body[rk]))));
+    }
+  }
 
   const updated = await prisma.backupPolicy.update({ where: { id }, data });
   return NextResponse.json(toJson({ policy: updated }));

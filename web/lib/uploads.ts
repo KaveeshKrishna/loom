@@ -45,6 +45,7 @@ import { prisma } from "./prisma";
 import { UPLOAD_TEMP_DIR, MEDIA_ROOT } from "./path-security";
 import { initFs } from "./fs-operations";
 import { getUserScope, type UserScope } from "./scope";
+import { isStorageMaintenanceMode } from "./storage-health";
 import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
@@ -214,6 +215,9 @@ export async function createUploadSession(
 ) {
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
+  if (await isStorageMaintenanceMode()) {
+    throw new HttpError(503, "Storage maintenance mode is active (Safe to Unmount). Try again after maintenance ends.");
+  }
   const destDir = scope.toReal(input.destDir);
   const relativePath = validateRelativeFilePath(input.relativePath);
   const size = Number(input.size);

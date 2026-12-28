@@ -21,6 +21,7 @@ import { formatBytes } from "@/lib/utils";
 import { dialogs } from "@/components/ui/Dialog";
 import { toast } from "@/components/ui/Toaster";
 import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
+import { DriveHygieneCard } from "@/components/settings/DriveHygieneCard";
 
 interface OAuthClient {
   id: string;
@@ -645,6 +646,8 @@ export function GoogleDriveSettingsPanel() {
           </div>
         </div>
       )}
+
+      <DriveHygieneCard />
 
       {pickingRoot && permAccount && (
         <DriveFolderPicker

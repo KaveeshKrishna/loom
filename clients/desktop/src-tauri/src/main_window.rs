@@ -137,12 +137,14 @@ pub fn open_main_at(a: &AppRef, url: &str) {
     }
 }
 
-/// Closing the main window hides it: transfers continue in the tray.
+/// Closing the main window hides it: transfers continue in the tray,
+/// and any playing video or audio is paused immediately.
 fn watch_main(_a: &AppRef, w: &WebviewWindow) {
     let w2 = w.clone();
     w.on_window_event(move |e| {
         if let WindowEvent::CloseRequested { api, .. } = e {
             api.prevent_close();
+            let _ = w2.eval("document.querySelectorAll('video,audio').forEach((m)=>{try{m.pause()}catch{}});window.dispatchEvent(new Event('loom-app-hidden'));");
             let _ = w2.hide();
         }
     });

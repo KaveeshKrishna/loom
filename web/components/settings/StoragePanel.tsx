@@ -3,7 +3,7 @@
 /** Settings → Storage: drive usage and what the library is made of. */
 
 import { useEffect, useState } from "react";
-import { HardDrive, Loader2 } from "lucide-react";
+import { HardDrive, Loader2, ShieldAlert, CheckCircle2, AlertTriangle } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
@@ -13,12 +13,23 @@ interface Disk {
   free: number;
   used: number;
 }
+interface MountStatus {
+  mounted: boolean;
+  mediaMountWarning: boolean;
+  warningReason: string | null;
+  entryCount: number;
+  indexedFileCount: number;
+  maintenanceMode: boolean;
+  safeToUnmount: boolean;
+  activeWriters: { uploads: number; copyJobs: number; driveTransfers: number; backupRuns: number; scannerJobs: number; total: number };
+}
 interface Storage {
   media: Disk | null;
   cache: Disk | null;
   breakdown?: Record<string, { bytes: string; files: number }>;
   trashBytes?: string;
   unfinishedUploads?: { count: number; bytes: string };
+  mountStatus?: MountStatus;
 }
 
 const LABELS: Record<string, { label: string; color: string }> = {
@@ -86,6 +97,58 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
   );
 }
 
+function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      await api("/api/storage/maintenance", { method: "POST", json: { enabled: !ms.maintenanceMode } });
+      toast.success(!ms.maintenanceMode ? "Storage maintenance mode enabled" : "Storage maintenance mode disabled");
+      window.dispatchEvent(new Event("loom-refresh"));
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="space-y-3">
+      {ms.mediaMountWarning && (
+        <div className="bg-rose-500/12 border border-rose-500/30 rounded-xl p-4 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
+          <AlertTriangle size={16} className="shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">Media drive looks unmounted or empty</p>
+            <p className="mt-0.5">{ms.warningReason}</p>
+          </div>
+        </div>
+      )}
+      <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1 text-xs">
+          <p className="text-sm font-medium flex items-center gap-2">
+            {ms.safeToUnmount ? <CheckCircle2 size={15} className="text-emerald-500" /> : <ShieldAlert size={15} className="text-amber-500" />}
+            Safe-to-Unmount Maintenance Mode
+          </p>
+          <p className="text-[hsl(var(--muted-foreground))]">
+            {ms.maintenanceMode
+              ? ms.safeToUnmount
+                ? "Active — 0 writers running. Safe for Sentinel (or you) to sync and unmount the SSD."
+                : `Active — waiting for ${ms.activeWriters.total} active writer(s) to stop (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns}, scanner ${ms.activeWriters.scannerJobs}).`
+              : "Pause scanning, backups, and new SSD writes before Sentinel unmounts your external SSD."}
+          </p>
+        </div>
+        <button
+          disabled={busy}
+          onClick={toggle}
+          className="shrink-0 text-xs font-medium px-3.5 py-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+        >
+          {busy ? "Working…" : ms.maintenanceMode ? "Resume Normal Mode" : "Prepare to Unmount"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function StoragePanel() {
   const [s, setS] = useState<Storage | null>(null);
   const load = () => {
@@ -106,6 +169,7 @@ export function StoragePanel() {
       </div>
       <DiskCard title="Media drive" disk={s.media} note="your files (LOOM_MEDIA_PATH)" />
       <DiskCard title="Cache drive" disk={s.cache} note="thumbnails, previews and converted video (LOOM_CACHE_PATH)" />
+      {s.mountStatus && <MaintenanceCard ms={s.mountStatus} onChange={load} />}
       {s.unfinishedUploads && <UnfinishedUploads info={s.unfinishedUploads} onChange={load} />}
       {entries.length > 0 && (
         <div className="bg-[hsl(var(--card))] border rounded-xl p-4">

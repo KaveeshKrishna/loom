@@ -91,11 +91,33 @@ class AppTest {
         }
     }
 
-    private fun find(text: String, ms: Long = 20_000): UiObject2 =
-        device.wait(Until.findObject(By.text(text)), ms) ?: run {
-            shot("failed")
-            throw AssertionError("\"$text\" didn't appear")
+    private fun dismissSystemAnr() {
+        if (device.hasObject(By.textContains("isn't responding"))) {
+            val waitBtn = device.findObject(By.text("Wait"))
+            val closeBtn = device.findObject(By.text("Close app"))
+            // Closing Pixel Launcher clears launcher ANRs faster than waiting on CI software emulators.
+            if (device.hasObject(By.textContains("Launcher")) && closeBtn != null) {
+                closeBtn.click()
+            } else if (waitBtn != null) {
+                waitBtn.click()
+            } else {
+                closeBtn?.click()
+            }
+            Thread.sleep(600)
         }
+    }
+
+    private fun find(text: String, ms: Long = 20_000): UiObject2 {
+        val until = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < until) {
+            dismissSystemAnr()
+            val obj = device.findObject(By.text(text))
+            if (obj != null) return obj
+            Thread.sleep(300)
+        }
+        shot("failed")
+        throw AssertionError("\"$text\" didn't appear")
+    }
 
     private fun type(text: String) {
         val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 10_000) ?: throw AssertionError("no text field")

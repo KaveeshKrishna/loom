@@ -16,6 +16,7 @@
 pub mod api;
 pub mod download;
 pub mod error;
+pub mod gdrive;
 pub mod meter;
 pub mod model;
 pub mod scan;
@@ -774,6 +775,41 @@ impl Engine {
 
     async fn transfer(&self, item: &store::Item, cancel: CancelFlag, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
         let remote_batch_id = self.s.store.batch_remote_id(item.batch_id).ok().flatten();
+        if let Some(drive_target) = gdrive::DriveTarget::parse(&item.remote_dir) {
+            if item.kind == "dir" {
+                let mut cur = drive_target.folder_id.clone();
+                for part in item.remote_path.split('/').filter(|p| !p.is_empty()) {
+                    let step = gdrive::DriveTarget { account_id: drive_target.account_id.clone(), folder_id: cur };
+                    cur = self.s.api.gdrive_mkdir_reuse(&step, part, remote_batch_id.as_deref()).await?;
+                }
+                return Ok(Ok(format!("{}/{}", drive_target.to_uri(), item.remote_path)));
+            }
+            if item.direction == Direction::Upload {
+                let mut target = drive_target.clone();
+                if let Some((parent_rel, _)) = item.remote_path.rsplit_once('/') {
+                    let mut cur = drive_target.folder_id.clone();
+                    for part in parent_rel.split('/').filter(|p| !p.is_empty()) {
+                        let step = gdrive::DriveTarget { account_id: drive_target.account_id.clone(), folder_id: cur };
+                        cur = self.s.api.gdrive_mkdir_reuse(&step, part, remote_batch_id.as_deref()).await?;
+                    }
+                    target.folder_id = cur;
+                }
+                return gdrive::upload_gdrive_item(
+                    &self.s.api,
+                    &self.s.store,
+                    &target,
+                    item,
+                    remote_batch_id.as_deref(),
+                    false,
+                    &cancel,
+                    |bytes| {
+                        progress.store(bytes as i64, Ordering::Relaxed);
+                    },
+                )
+                .await
+                .map(Ok);
+            }
+        }
         if item.kind == "dir" {
             let full = join_remote(&item.remote_dir, &item.remote_path);
             self.ensure_dir_path(item.batch_id, &full, remote_batch_id.as_deref()).await?;

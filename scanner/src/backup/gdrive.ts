@@ -218,31 +218,49 @@ export async function uploadPackBuffer(
 
   let offset = 0;
   let uploadedFile: { id: string; md5Checksum?: string; size?: string } | null = null;
-  while (offset < data.length || data.length === 0) {
-    const t0 = Date.now();
-    const take = data.length === 0 ? 0 : Math.min(CHUNK_ALIGN, data.length - offset);
-    const chunk = data.subarray(offset, offset + take);
-    const contentRange = data.length === 0 ? "bytes */0" : `bytes ${offset}-${offset + take - 1}/${data.length}`;
-    const res = await gdFetch(accountId, sessionUri, {
-      method: "PUT",
-      headers: { "Content-Type": "application/octet-stream", "Content-Range": contentRange, "Content-Length": String(chunk.length) },
-      body: new Uint8Array(chunk),
-    });
-    if (res.status === 200 || res.status === 201) {
-      uploadedFile = (await res.json()) as { id: string; md5Checksum?: string; size?: string };
-      break;
+  try {
+    while (offset < data.length || data.length === 0) {
+      const t0 = Date.now();
+      const take = data.length === 0 ? 0 : Math.min(CHUNK_ALIGN, data.length - offset);
+      const chunk = data.subarray(offset, offset + take);
+      const contentRange = data.length === 0 ? "bytes */0" : `bytes ${offset}-${offset + take - 1}/${data.length}`;
+      const res = await gdFetch(accountId, sessionUri, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream", "Content-Range": contentRange, "Content-Length": String(chunk.length) },
+        body: new Uint8Array(chunk),
+      });
+      if (res.status === 200 || res.status === 201) {
+        uploadedFile = (await res.json()) as { id: string; md5Checksum?: string; size?: string };
+        break;
+      }
+      if (res.status !== 308) throw new Error(`Pack upload failed (${res.status})`);
+      const range = res.headers.get("range");
+      const m = range ? /^bytes=0-(\d+)$/.exec(range.trim()) : null;
+      offset = m ? Number(m[1]) + 1 : offset + take;
+      if (bandwidthBps > 0 && take > 0) {
+        const expectedMs = (take / bandwidthBps) * 1000;
+        const elapsed = Date.now() - t0;
+        if (expectedMs > elapsed) await sleep(expectedMs - elapsed);
+      }
     }
-    if (res.status !== 308) throw new Error(`Pack upload failed (${res.status})`);
-    const range = res.headers.get("range");
-    const m = range ? /^bytes=0-(\d+)$/.exec(range.trim()) : null;
-    offset = m ? Number(m[1]) + 1 : offset + take;
-    if (bandwidthBps > 0 && take > 0) {
-      const expectedMs = (take / bandwidthBps) * 1000;
-      const elapsed = Date.now() - t0;
-      if (expectedMs > elapsed) await sleep(expectedMs - elapsed);
-    }
+  } catch (err) {
+    await abortResumableUpload(accountId, sessionUri);
+    throw err;
   }
-  if (!uploadedFile) throw new Error("Pack upload finished without Drive file metadata");
+  if (!uploadedFile) {
+    await abortResumableUpload(accountId, sessionUri);
+    throw new Error("Pack upload finished without Drive file metadata");
+  }
+  const actualSize = Number(uploadedFile.size ?? data.length);
+  if (actualSize !== data.length) {
+    await deleteDrivePack(accountId, uploadedFile.id).catch(() => {});
+    throw new Error(`Pack upload size mismatch (expected ${data.length}, got ${actualSize})`);
+  }
+  const localMd5 = crypto.createHash("md5").update(data).digest("hex");
+  if (uploadedFile.md5Checksum && uploadedFile.md5Checksum.toLowerCase() !== localMd5) {
+    await deleteDrivePack(accountId, uploadedFile.id).catch(() => {});
+    throw new Error("Pack upload MD5 integrity mismatch");
+  }
 
   // Record 24h upload bytes and update live quota cache optimistically.
   const now = new Date();
@@ -275,6 +293,15 @@ export async function statDrivePack(accountId: string, fileId: string): Promise<
   if (!res.ok) throw new Error(`Stat failed (${res.status})`);
   const d = (await res.json()) as { size?: string; md5Checksum?: string; trashed?: boolean };
   return { exists: !d.trashed, size: d.size ? Number(d.size) : undefined, md5: d.md5Checksum, trashed: d.trashed };
+}
+
+export async function abortResumableUpload(accountId: string, sessionUri: string): Promise<void> {
+  if (!isAllowedHost(sessionUri)) return;
+  try {
+    await gdFetch(accountId, sessionUri, { method: "DELETE", signal: AbortSignal.timeout(10_000) });
+  } catch {
+    /* best-effort cleanup of Google's hidden upload buffer */
+  }
 }
 
 export async function deleteDrivePack(accountId: string, fileId: string): Promise<void> {

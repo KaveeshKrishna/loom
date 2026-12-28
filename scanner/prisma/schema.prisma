@@ -52,6 +52,7 @@ model User {
   grantedDrivePerms     GoogleDrivePermission[] @relation("GDrivePermGranter")
   driveOAuthStates      GDriveOAuthState[]
   driveUploadSessions   GDriveUploadSession[]
+  driveBatchArtifacts   GDriveBatchArtifact[]
 
   @@index([categoryId])
   @@map("users")
@@ -764,6 +765,7 @@ model GoogleDriveAccount {
   addedBy               User?                   @relation("GDriveAddedBy", fields: [addedByUserId], references: [id], onDelete: SetNull)
   permissions           GoogleDrivePermission[]
   uploadSessions        GDriveUploadSession[]
+  batchArtifacts        GDriveBatchArtifact[]
   mediaMeta             GDriveMediaMeta[]
   backupPoolMemberships BackupPoolMember[]
   backupPacks           BackupPack[]
@@ -835,19 +837,40 @@ model GDriveUploadSession {
   conflictAction  String             @default("keep")
   existingFileId  String?
   lastModified    BigInt?
-  batchId         String?
-  status          String             @default("ACTIVE")
-  resultFileId    String?
-  expiresAt       DateTime
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  batchId          String?
+  encrypted        Boolean            @default(false)
+  expectedMd5      String?
+  replacedExisting Boolean            @default(false)
+  status           String             @default("ACTIVE")
+  resultFileId     String?
+  expiresAt        DateTime
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
 
-  driveAccount    GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
-  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  driveAccount     GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
+  user             User               @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([driveAccountId, userId])
+  @@index([driveAccountId, batchId])
   @@index([expiresAt])
   @@map("gdrive_upload_sessions")
+}
+
+model GDriveBatchArtifact {
+  id             String             @id @default(cuid())
+  driveAccountId String
+  userId         String
+  batchId        String
+  kind           String             // "FILE" | "FOLDER"
+  driveFileId    String
+  createdAt      DateTime           @default(now())
+
+  driveAccount   GoogleDriveAccount @relation(fields: [driveAccountId], references: [id], onDelete: Cascade)
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([driveAccountId, batchId])
+  @@index([createdAt])
+  @@map("gdrive_batch_artifacts")
 }
 
 model GDriveMediaMeta {
@@ -1037,9 +1060,10 @@ model BackupPolicy {
   retainLast         Int?               @default(10)
   retainDaily        Int?               @default(7)
   retainWeekly       Int?               @default(4)
-  retainMonthly      Int?               @default(6)
-  retainYearly       Int?               @default(2)
-  enabled            Boolean            @default(true)
+  retainMonthly        Int?               @default(6)
+  retainYearly         Int?               @default(2)
+  autoPruneAfterBackup Boolean            @default(true)
+  enabled              Boolean            @default(true)
   nextRunAt          DateTime?
   lastRunAt          DateTime?
   createdAt          DateTime           @default(now())

@@ -5,17 +5,19 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, toJson } from "@/lib/http";
+import { getStorageMountStatus } from "@/lib/storage-health";
 
 export const dynamic = "force-dynamic";
 
 export const GET = route(async () => {
   await requireOwner();
-  const [accounts, members, stripes, snapshots, runs] = await Promise.all([
+  const [accounts, members, stripes, snapshots, runs, mountStatus] = await Promise.all([
     prisma.googleDriveAccount.findMany({ orderBy: { createdAt: "asc" } }),
     prisma.backupPoolMember.findMany(),
     prisma.backupStripe.groupBy({ by: ["status"], _count: true }),
     prisma.backupSnapshot.count({ where: { status: { in: ["COMPLETE", "DEGRADED"] } } }),
     prisma.backupRun.count({ where: { status: { in: ["PENDING", "RUNNING"] } } }),
+    getStorageMountStatus({ includeWriters: false }),
   ]);
 
   let totalLimit = BigInt(0);
@@ -73,6 +75,9 @@ export const GET = route(async () => {
         totalBackupUsedBytes: totalBackupUsed.toString(),
         totalReservedBytes: totalReserved.toString(),
         totalAvailableBackupBytes: totalAvailable.toString(),
+        mediaMountWarning: mountStatus.mediaMountWarning,
+        warningReason: mountStatus.warningReason,
+        maintenanceMode: mountStatus.maintenanceMode,
       },
     })
   );

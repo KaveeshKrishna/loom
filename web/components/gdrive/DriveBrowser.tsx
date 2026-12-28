@@ -34,8 +34,10 @@ import {
   Check,
   HardDrive,
   FolderLock,
+  Lock,
   X,
 } from "lucide-react";
+import { DriveUploadPanel, type DriveUploadItem } from "./DriveUploadPanel";
 import { cn, formatBytes } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
 import { toast } from "@/components/ui/Toaster";
@@ -89,12 +91,15 @@ interface AccountInfo {
   };
 }
 
-interface ActiveUpload {
+interface QueuedSource {
   id: string;
-  name: string;
-  pct: number;
-  status: "uploading" | "done" | "error";
-  error?: string;
+  batchId: string;
+  file: File;
+  relPath: string;
+  parentId: string;
+  conflict: "keep" | "replace" | "skip";
+  encrypt: boolean;
+  sessionId?: string;
 }
 
 const SECTIONS = [
@@ -132,12 +137,18 @@ export function DriveBrowser() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [viewerIdx, setViewerIdx] = useState<number | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
-  const [uploads, setUploads] = useState<ActiveUpload[]>([]);
+  const [uploads, setUploads] = useState<DriveUploadItem[]>([]);
+  const [pendingConfirm, setPendingConfirm] = useState<{ files: { file: File; relPath: string }[]; encrypt: boolean; conflict: "keep" | "replace" | "skip" } | null>(null);
   const [exportItem, setExportItem] = useState<DriveItem | null>(null);
   const [transferModal, setTransferModal] = useState<{ items: DriveItem[]; mode: "copy" | "move" } | null>(null);
   const [pickDestDrive, setPickDestDrive] = useState<{ accountId: string; label: string; mode: "copy" | "move"; items: DriveItem[] } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const sourcesRef = useRef<Map<string, QueuedSource>>(new Map());
+  const pausedIdsRef = useRef<Set<string>>(new Set());
+  const runningIdsRef = useRef<Set<string>>(new Set());
+  const activeBatchAbortRef = useRef<Set<string>>(new Set());
 
   const loadAccounts = useCallback(async () => {
     const res = await fetch("/api/gdrive/accounts");
@@ -197,59 +208,284 @@ export function DriveBrowser() {
     router.push(`/drive/${encodeURIComponent(accountId)}${qs ? `?${qs}` : ""}`);
   };
 
-  // Chunked resumable upload to Google Drive (256 KiB-aligned via server relay)
-  const uploadFileList = async (files: FileList | File[]) => {
-    if (!account?.permissions.canUpload) {
-      toast.error("Upload permission is disabled for this Google Drive.");
-      return;
+  const ensureFolderPath = async (baseParentId: string, relDir: string, batchId: string, cache: Map<string, string>): Promise<string> => {
+    if (!relDir) return baseParentId;
+    const hit = cache.get(relDir);
+    if (hit) return hit;
+    const parts = relDir.split("/").filter(Boolean);
+    let cur = baseParentId;
+    let built = "";
+    for (const part of parts) {
+      built = built ? `${built}/${part}` : part;
+      const cached = cache.get(built);
+      if (cached) {
+        cur = cached;
+        continue;
+      }
+      const res = await fetch(`/api/gdrive/accounts/${accountId}/folders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ parentId: cur, name: part, ifExists: "reuse", batchId }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error ?? `Failed to create folder "${part}"`);
+      cur = d.folder.id;
+      cache.set(built, cur);
     }
-    const list = Array.from(files);
-    for (const file of list) {
-      const uid = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
-      setUploads((prev) => [...prev, { id: uid, name: file.name, pct: 0, status: "uploading" }]);
-      try {
+    return cur;
+  };
+
+  const runSingleUpload = useCallback(async (q: QueuedSource) => {
+    if (runningIdsRef.current.has(q.id)) return;
+    if (pausedIdsRef.current.has(q.id) || activeBatchAbortRef.current.has(q.batchId)) return;
+    runningIdsRef.current.add(q.id);
+    const patch = (u: Partial<DriveUploadItem>) => setUploads((prev) => prev.map((x) => (x.id === q.id ? { ...x, ...u } : x)));
+    try {
+      patch({ status: typeof navigator !== "undefined" && !navigator.onLine ? "waiting_offline" : "uploading", error: undefined });
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+
+      let sessionId = q.sessionId;
+      let chunkSize = 8 * 1024 * 1024;
+      let offset = 0;
+
+      // Try matching an existing ACTIVE resumable session for the exact same file.
+      if (!sessionId && !q.encrypt) {
+        const listRes = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions?parentId=${encodeURIComponent(q.parentId)}`);
+        if (listRes.ok) {
+          const ld = await listRes.json();
+          const match = (ld.sessions ?? []).find(
+            (s: { name: string; size: string; lastModified: string | null; encrypted: boolean; sessionId: string; chunkSize: number }) =>
+              !s.encrypted && s.name === q.file.name && Number(s.size) === q.file.size && (!s.lastModified || Number(s.lastModified) === q.file.lastModified)
+          );
+          if (match) {
+            sessionId = match.sessionId;
+            chunkSize = match.chunkSize || chunkSize;
+            const gr = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${sessionId}`);
+            if (gr.ok) {
+              const gd = await gr.json();
+              offset = Number(gd.received ?? 0);
+            }
+          }
+        }
+      }
+
+      if (!sessionId) {
         const initRes = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            parentId: currentFolderId,
-            name: file.name,
-            size: file.size,
-            mimeType: file.type || undefined,
-            lastModified: file.lastModified,
+            parentId: q.parentId,
+            name: q.file.name,
+            size: q.file.size,
+            mimeType: q.file.type || undefined,
+            lastModified: q.file.lastModified,
+            conflictAction: q.conflict,
+            batchId: q.batchId,
+            encrypt: q.encrypt,
           }),
         });
         const initData = await initRes.json();
         if (!initRes.ok) throw new Error(initData.error ?? "Upload init failed");
-
-        const chunkSize: number = initData.chunkSize || 8 * 1024 * 1024;
-        if (file.size === 0) {
-          const r = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${initData.sessionId}?offset=0`, {
-            method: "PUT",
-            body: new Blob([]),
-          });
-          if (!r.ok) throw new Error("Empty file upload failed");
-        } else {
-          let offset = 0;
-          while (offset < file.size) {
-            const slice = file.slice(offset, Math.min(file.size, offset + chunkSize));
-            const r = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${initData.sessionId}?offset=${offset}`, {
-              method: "PUT",
-              body: slice,
-            });
-            const rd = await r.json().catch(() => ({}));
-            if (!r.ok) throw new Error(rd.error ?? "Chunk upload failed");
-            offset = rd.done ? file.size : Number(rd.received ?? offset + slice.size);
-            setUploads((prev) => prev.map((u) => (u.id === uid ? { ...u, pct: Math.round((offset / file.size) * 100) } : u)));
-          }
+        if (initData.skipped) {
+          patch({ pct: 100, status: "skipped" });
+          return;
         }
-        setUploads((prev) => prev.map((u) => (u.id === uid ? { ...u, pct: 100, status: "done" } : u)));
+        sessionId = initData.sessionId;
+        chunkSize = initData.chunkSize || chunkSize;
+        q.sessionId = sessionId;
+        patch({ sessionId });
+      }
+
+      const startTime = Date.now();
+      const startOffset = offset;
+      if (q.file.size === 0) {
+        const r = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${sessionId}?offset=0`, { method: "PUT", body: new Blob([]) });
+        if (!r.ok) {
+          const rd = await r.json().catch(() => ({}));
+          throw new Error(rd.error ?? "Empty file upload failed");
+        }
+      } else {
+        while (offset < q.file.size) {
+          if (pausedIdsRef.current.has(q.id) || activeBatchAbortRef.current.has(q.batchId)) {
+            patch({ status: "paused", speedBps: 0 });
+            return;
+          }
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            patch({ status: "waiting_offline", speedBps: 0 });
+            return;
+          }
+          const slice = q.file.slice(offset, Math.min(q.file.size, offset + chunkSize));
+          let ok = false;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              const r = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${sessionId}?offset=${offset}`, { method: "PUT", body: slice });
+              const rd = await r.json().catch(() => ({}));
+              if (!r.ok) {
+                if (r.status >= 400 && r.status < 500 && r.status !== 429) throw new Error(rd.error ?? "Chunk upload rejected");
+                throw new Error(rd.error ?? `HTTP ${r.status}`);
+              }
+              offset = rd.done ? q.file.size : Number(rd.received ?? offset + slice.size);
+              const elapsedSec = Math.max(0.2, (Date.now() - startTime) / 1000);
+              const speedBps = (offset - startOffset) / elapsedSec;
+              patch({ received: offset, pct: Math.round((offset / q.file.size) * 100), speedBps, status: "uploading" });
+              ok = true;
+              break;
+            } catch (err) {
+              if (pausedIdsRef.current.has(q.id) || activeBatchAbortRef.current.has(q.batchId)) {
+                patch({ status: "paused", speedBps: 0 });
+                return;
+              }
+              if (attempt === 4) throw err;
+              await new Promise((res) => setTimeout(res, 700 * Math.pow(2, attempt)));
+              const probe = await fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${sessionId}`).catch(() => null);
+              if (probe?.ok) {
+                const pd = await probe.json().catch(() => ({}));
+                if (typeof pd.received === "number") {
+                  offset = pd.received;
+                  if (pd.status === "COMPLETED") {
+                    offset = q.file.size;
+                    ok = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (!ok) throw new Error("Upload retry limit exceeded");
+        }
+      }
+      patch({ received: q.file.size, pct: 100, speedBps: 0, status: "done" });
+      loadFiles();
+    } catch (err) {
+      patch({ status: "error", speedBps: 0, error: (err as Error).message });
+      toast.error(`${q.file.name}: ${(err as Error).message}`);
+    } finally {
+      runningIdsRef.current.delete(q.id);
+    }
+  }, [accountId, loadFiles]);
+
+  // Auto-resume queued/waiting_offline uploads when connection returns
+  useEffect(() => {
+    const onOnline = () => {
+      for (const q of sourcesRef.current.values()) {
+        if (!pausedIdsRef.current.has(q.id) && !activeBatchAbortRef.current.has(q.batchId)) {
+          void runSingleUpload(q);
+        }
+      }
+    };
+    const onOffline = () => {
+      setUploads((prev) => prev.map((u) => (u.status === "uploading" ? { ...u, status: "waiting_offline", speedBps: 0 } : u)));
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [runSingleUpload]);
+
+  const queueFilesForConfirm = (files: { file: File; relPath: string }[]) => {
+    if (!account?.permissions.canUpload) {
+      toast.error("Upload permission is disabled for this Google Drive.");
+      return;
+    }
+    if (!files.length) return;
+    setPendingConfirm({ files, encrypt: false, conflict: "keep" }); // Encrypt unchecked by default!
+  };
+
+  const startConfirmedUploads = async () => {
+    if (!pendingConfirm) return;
+    const { files, encrypt, conflict } = pendingConfirm;
+    setPendingConfirm(null);
+    const batchId = `gd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const folderCache = new Map<string, string>();
+    const queued: QueuedSource[] = [];
+
+    for (const item of files) {
+      const slash = item.relPath.lastIndexOf("/");
+      const relDir = slash >= 0 ? item.relPath.slice(0, slash) : "";
+      let targetParent = currentFolderId;
+      try {
+        targetParent = await ensureFolderPath(currentFolderId, relDir, batchId, folderCache);
       } catch (err) {
-        setUploads((prev) => prev.map((u) => (u.id === uid ? { ...u, status: "error", error: (err as Error).message } : u)));
-        toast.error(`${file.name}: ${(err as Error).message}`);
+        toast.error((err as Error).message);
+        continue;
+      }
+      const id = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      const q: QueuedSource = { id, batchId, file: item.file, relPath: item.relPath, parentId: targetParent, conflict, encrypt };
+      sourcesRef.current.set(id, q);
+      queued.push(q);
+      setUploads((prev) => [
+        ...prev,
+        { id, batchId, name: item.file.name, relPath: item.relPath, size: item.file.size, received: 0, pct: 0, speedBps: 0, encrypted: encrypt, status: "queued" },
+      ]);
+    }
+    for (const q of queued) await runSingleUpload(q);
+  };
+
+  const uploadFileList = async (files: FileList | File[]) => {
+    queueFilesForConfirm(Array.from(files).map((f) => ({ file: f, relPath: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name })));
+  };
+
+  const collectDroppedEntries = async (dt: DataTransfer): Promise<{ file: File; relPath: string }[]> => {
+    const out: { file: File; relPath: string }[] = [];
+    const readEntry = async (entry: FileSystemEntry, prefix: string): Promise<void> => {
+      if (entry.isFile) {
+        const f = await new Promise<File>((res, rej) => (entry as FileSystemFileEntry).file(res, rej));
+        out.push({ file: f, relPath: prefix ? `${prefix}/${f.name}` : f.name });
+      } else if (entry.isDirectory) {
+        const reader = (entry as FileSystemDirectoryEntry).createReader();
+        const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const readAll = async (): Promise<void> => {
+          const batch = await new Promise<FileSystemEntry[]>((res, rej) => reader.readEntries(res, rej));
+          if (!batch.length) return;
+          for (const child of batch) await readEntry(child, nextPrefix);
+          await readAll();
+        };
+        await readAll();
+      }
+    };
+    const items = Array.from(dt.items ?? []);
+    const entries = items.map((i) => i.webkitGetAsEntry?.()).filter((e): e is FileSystemEntry => Boolean(e));
+    if (entries.length) {
+      for (const e of entries) await readEntry(e, "");
+      return out;
+    }
+    return Array.from(dt.files ?? []).map((f) => ({ file: f, relPath: f.name }));
+  };
+
+  const handleCancelBatch = async (batchId: string) => {
+    // Pause-first!
+    for (const q of sourcesRef.current.values()) {
+      if (q.batchId === batchId) pausedIdsRef.current.add(q.id);
+    }
+    setUploads((prev) => prev.map((u) => (u.batchId === batchId && u.status !== "done" ? { ...u, status: "paused", speedBps: 0 } : u)));
+    const wipe = await dialogs.confirm({
+      title: "Cancel Google Drive upload batch?",
+      message: "Click 'Wipe uploaded' to abort open sessions on Google and move newly uploaded files/empty folders from this batch to Drive Trash. Click Cancel to keep already uploaded files.",
+      confirmLabel: "Wipe uploaded",
+      danger: true,
+    });
+    activeBatchAbortRef.current.add(batchId);
+    if (wipe) {
+      const r = await fetch(`/api/gdrive/accounts/${accountId}/upload/wipe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        toast.success(`Wiped ${d.filesRemoved} file(s), ${d.foldersRemoved} empty folder(s), aborted ${d.sessionsAborted} session(s).`);
+        loadFiles();
+      }
+    } else {
+      for (const q of sourcesRef.current.values()) {
+        if (q.batchId === batchId && q.sessionId) {
+          void fetch(`/api/gdrive/accounts/${accountId}/upload/sessions/${q.sessionId}`, { method: "DELETE" });
+        }
       }
     }
-    loadFiles();
+    setUploads((prev) => prev.filter((u) => u.batchId !== batchId || (!wipe && u.status === "done")));
   };
 
   const createFolder = async () => {
@@ -473,13 +709,27 @@ export function DriveBrowser() {
       onDrop={(e) => {
         e.preventDefault();
         setDraggingOver(false);
-        if (e.dataTransfer.files?.length) void uploadFileList(e.dataTransfer.files);
+        void collectDroppedEntries(e.dataTransfer).then((files) => {
+          if (files.length) queueFilesForConfirm(files);
+        });
       }}
     >
-      {/* Hidden file picker */}
+      {/* Hidden file & folder pickers */}
       <input
         ref={fileInputRef}
         type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) void uploadFileList(e.target.files);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        // @ts-expect-error webkitdirectory is supported on Chromium/WebKit/Firefox
+        webkitdirectory=""
         multiple
         className="hidden"
         onChange={(e) => {
@@ -568,6 +818,7 @@ export function DriveBrowser() {
               <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90">
                 <Upload size={13} /> Upload
               </button>
+              <button onClick={() => folderInputRef.current?.click()} className="px-2 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]" title="Upload folder">Folder</button>
               <button onClick={createFolder} className="p-1.5 rounded-lg border hover:bg-[hsl(var(--accent))]" title="New folder"><FolderPlus size={14} /></button>
               <button onClick={createTextFile} className="p-1.5 rounded-lg border hover:bg-[hsl(var(--accent))]" title="New text file"><FilePlus size={14} /></button>
             </>
@@ -647,6 +898,7 @@ export function DriveBrowser() {
                     )}
                   </div>
                   <div className="p-2 flex items-center gap-1">
+                    {item.name.toLowerCase().endsWith(".lmenc") && <Lock size={11} className="text-emerald-500 shrink-0" aria-label="Encrypted" />}
                     <p className="text-xs font-medium truncate flex-1">{item.name}</p>
                     {item.starred && <Star size={11} className="text-amber-500 fill-amber-500 shrink-0" />}
                   </div>
@@ -723,26 +975,77 @@ export function DriveBrowser() {
         )}
       </div>
 
-      {/* Upload Progress Toast Dock */}
-      {uploads.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-40 w-72 bg-[hsl(var(--card))] border rounded-xl shadow-2xl p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold">
-            <span>Google Drive Uploads</span>
-            <button onClick={() => setUploads([])} className="text-[hsl(var(--muted-foreground))] hover:underline font-normal">Clear</button>
-          </div>
-          {uploads.slice(-4).map((u) => (
-            <div key={u.id} className="space-y-1 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate">{u.name}</span>
-                <span className="tabular-nums text-[10px] shrink-0">{u.status === "error" ? "Error" : `${u.pct}%`}</span>
-              </div>
-              <div className="h-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                <div className={u.status === "error" ? "h-full bg-rose-500" : u.status === "done" ? "h-full bg-emerald-500" : "h-full bg-[hsl(var(--primary))]"} style={{ width: `${u.pct}%` }} />
-              </div>
+      {/* Upload Confirm Dialog (conflict policy + optional Encrypt on Drive unchecked by default) */}
+      {pendingConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={(e) => e.target === e.currentTarget && setPendingConfirm(null)}>
+          <div className="bg-[hsl(var(--card))] border rounded-2xl p-5 w-full max-w-sm space-y-4 shadow-2xl text-xs">
+            <h3 className="text-sm font-semibold">Upload {pendingConfirm.files.length} item{pendingConfirm.files.length === 1 ? "" : "s"} to {account?.label}</h3>
+            <div>
+              <label className="font-medium block mb-1">If a file with the same name exists</label>
+              <select
+                value={pendingConfirm.conflict}
+                onChange={(e) => setPendingConfirm((p) => (p ? { ...p, conflict: e.target.value as "keep" | "replace" | "skip" } : null))}
+                className="w-full px-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+              >
+                <option value="keep">Keep both</option>
+                <option value="skip">Skip existing</option>
+                {account?.permissions.canDelete && <option value="replace">Replace existing</option>}
+              </select>
             </div>
-          ))}
+            <label className="flex items-start gap-2 cursor-pointer p-2.5 rounded-lg bg-[hsl(var(--accent)/0.45)] border">
+              <input
+                type="checkbox"
+                checked={pendingConfirm.encrypt}
+                onChange={(e) => setPendingConfirm((p) => (p ? { ...p, encrypt: e.target.checked } : null))}
+                className="mt-0.5"
+              />
+              <span>
+                <span className="font-semibold flex items-center gap-1"><Lock size={11} className="text-emerald-500" /> Encrypt on Drive (.lmenc)</span>
+                <span className="text-[11px] text-[hsl(var(--muted-foreground))] block mt-0.5">
+                  AES-256-GCM hides contents &amp; filename from Google. Encrypted files can be decrypted via Loom or <code>scripts/loom-decrypt-file.mjs</code> (not viewable on drive.google.com).
+                </span>
+              </span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setPendingConfirm(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={startConfirmedUploads} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium">Start Upload</button>
+            </div>
+          </div>
         </div>
       )}
+
+      {/* Docked Resumable Upload & Live Transfers Panel */}
+      <DriveUploadPanel
+        uploads={uploads}
+        onPauseAll={() => {
+          for (const q of sourcesRef.current.values()) pausedIdsRef.current.add(q.id);
+          setUploads((prev) => prev.map((u) => (u.status === "uploading" || u.status === "queued" || u.status === "waiting_offline" ? { ...u, status: "paused", speedBps: 0 } : u)));
+        }}
+        onResumeAll={() => {
+          for (const q of sourcesRef.current.values()) {
+            if (pausedIdsRef.current.delete(q.id)) void runSingleUpload(q);
+          }
+        }}
+        onTogglePause={(id) => {
+          const q = sourcesRef.current.get(id);
+          if (!q) return;
+          if (pausedIdsRef.current.has(id)) {
+            pausedIdsRef.current.delete(id);
+            void runSingleUpload(q);
+          } else {
+            pausedIdsRef.current.add(id);
+            setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, status: "paused", speedBps: 0 } : u)));
+          }
+        }}
+        onRetry={(id) => {
+          const q = sourcesRef.current.get(id);
+          if (!q) return;
+          pausedIdsRef.current.delete(id);
+          void runSingleUpload(q);
+        }}
+        onCancelBatch={handleCancelBatch}
+        onClearDone={() => setUploads((prev) => prev.filter((u) => u.status !== "done" && u.status !== "skipped"))}
+      />
 
       {/* Workspace Docs Export Picker */}
       {exportItem && (

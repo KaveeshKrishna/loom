@@ -12,6 +12,7 @@ import { CACHE_ROOT } from "@/lib/cache-access";
 import { UNFINISHED } from "@/lib/uploads";
 import { getUserScope } from "@/lib/scope";
 import { getUserQuotaUsage } from "@/lib/quota";
+import { getStorageMountStatus } from "@/lib/storage-health";
 
 async function disk(path: string) {
   try {
@@ -46,9 +47,10 @@ export const GET = route(async () => {
     const trashBytes = (t._sum.size ?? BigInt(0)).toString();
     const u = await prisma.uploadSession.aggregate({ _sum: { received: true }, _count: { _all: true }, where: UNFINISHED });
     const unfinishedUploads = { count: u._count._all, bytes: (u._sum.received ?? BigInt(0)).toString() };
+    const mountStatus = await getStorageMountStatus({ includeWriters: true });
     return NextResponse.json(
-      { scoped: false, media, cache, breakdown, trashBytes, unfinishedUploads },
-      { headers: { "Cache-Control": "private, max-age=60" } }
+      { scoped: false, media, cache, breakdown, trashBytes, unfinishedUploads, mountStatus },
+      { headers: { "Cache-Control": "no-store" } }
     );
   }
 

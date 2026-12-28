@@ -36,7 +36,11 @@ services:
     environment:
       DATABASE_URL: postgresql://loom:${POSTGRES_PASSWORD}@postgres:5432/loom
     volumes:
-      - ${LOOM_MEDIA_PATH:-./data/media}:/media
+      - type: bind
+        source: ${LOOM_MEDIA_PATH:-./data/media}
+        target: /media
+        bind:
+          propagation: rslave
       - ${LOOM_CACHE_PATH:-./data/cache}:/cache
       # The public certificate of the LAN service's authority (read-only),
       # handed to paired apps. Empty unless LAN access is on.
@@ -66,7 +70,11 @@ services:
     environment:
       DATABASE_URL: postgresql://loom:${POSTGRES_PASSWORD}@postgres:5432/loom
     volumes:
-      - ${LOOM_MEDIA_PATH:-./data/media}:/media
+      - type: bind
+        source: ${LOOM_MEDIA_PATH:-./data/media}
+        target: /media
+        bind:
+          propagation: rslave
       - ${LOOM_CACHE_PATH:-./data/cache}:/cache
       # Share web's prisma schema for client generation
       - ./web/prisma:/app/prisma:ro

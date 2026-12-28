@@ -116,17 +116,23 @@ let activeProcessWorkers = 0;
  * - paused manually by Owner (`scanner_paused = "true"`), or
  * - active upload sessions / upload settle window still hot (unless Owner triggered "Process now").
  */
+async function isMaintenanceOn(): Promise<boolean> {
+  const row = await prisma.systemStatus.findUnique({ where: { key: "storage_maintenance" } }).catch(() => null);
+  return row?.value === "true";
+}
+
 async function processWaitReason(uploadSettleMs: number): Promise<string | null> {
   const activeCutoff = new Date(Date.now() - ACTIVE_UPLOAD_WINDOW_MS);
   const [statuses, activeUploads] = await Promise.all([
     prisma.systemStatus.findMany({
-      where: { key: { in: ["scanner_paused", "scanner_force_until", "last_upload_at"] } },
+      where: { key: { in: ["scanner_paused", "scanner_force_until", "last_upload_at", "storage_maintenance"] } },
     }),
     prisma.uploadSession.count({
       where: { result: { equals: Prisma.DbNull }, expiresAt: { gt: new Date() }, updatedAt: { gt: activeCutoff } },
     }),
   ]);
   const map = new Map(statuses.map((s) => [s.key, s.value]));
+  if (map.get("storage_maintenance") === "true") return "maintenance";
   if (map.get("scanner_paused") === "true") return "paused";
 
   const forceUntil = map.has("scanner_force_until") ? new Date(map.get("scanner_force_until")!).getTime() : 0;
@@ -183,6 +189,11 @@ async function laneWorker(lane: Lane, n: number) {
       }
       if (n === 1 && activeProcessWorkers === 0) await setStatus("scanner_status", "idle");
       await sleepUntilWoken(POLL_MS + n * 250);
+      continue;
+    }
+
+    if (await isMaintenanceOn()) {
+      await sleepUntilWoken(5000);
       continue;
     }
 
@@ -288,6 +299,10 @@ async function main() {
 
   const backupWorker = async () => {
     while (!stopping) {
+      if (await isMaintenanceOn()) {
+        await sleepUntilWoken(5000);
+        continue;
+      }
       try {
         const ran = await claimAndRunNextBackup();
         if (ran) continue;

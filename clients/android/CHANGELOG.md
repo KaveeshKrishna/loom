@@ -1,5 +1,11 @@
 # Loom for Android: changes
 
+## 1.4.0
+
+- **Pause video & audio when leaving the app:** Backgrounding or closing the app pauses active `<video>` and `<audio>` playback (skipping screen rotations).
+- **Resumable Google Drive upload queue (`apiVersion: 4`):** Added `gdrive://<accountId>/<folderId>` queue support with `308` byte-offset resume, `ifExists: "reuse"` folder creation, strict source-file drift checks, and `DELETE` cleanup of aborted Drive sessions.
+- **CI stability:** Added automatic dismissal of transient Android emulator ANR modals in `AppTest.kt`.
+
 ## 1.3.0
 
 - **Loom 3.0 bridge (`apiVersion: 3`) & Google Drive capabilities.** Parses and persists `canAccessGoogleDrive` and `canAddGoogleDrive` account flags from the server and accepts optional Google Drive context (`driveAccountId`, `folderId`) on `setLocation` messages.

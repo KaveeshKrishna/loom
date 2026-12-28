@@ -75,7 +75,7 @@ class Bridge(private val web: WebView, private val origin: String, private val h
   Object.defineProperty(window, "LoomApp", {
     configurable: false,
     value: Object.freeze({
-      apiVersion: 3,
+      apiVersion: 4,
       platform: "android",
       appVersion: ${JsonPrimitive(BuildConfig.VERSION_NAME)},
       capabilities: ["uploads.picker", "downloads", "downloads.zip", "transfers", "settings"],

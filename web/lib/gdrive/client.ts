@@ -691,6 +691,21 @@ export async function queryResumableOffset(accountId: string, sessionUri: string
   throw new HttpError(res.status === 404 || res.status === 410 ? 404 : 502, "Google upload session expired");
 }
 
+/** Best-effort abort of a Google Drive resumable upload session (deletes Google's hidden upload buffer). */
+export async function abortResumableUpload(accountId: string, sessionUri: string): Promise<void> {
+  if (!checkAllowedUrl(sessionUri)) return;
+  try {
+    await gdriveFetch(
+      accountId,
+      sessionUri,
+      { method: "DELETE", signal: AbortSignal.timeout(10_000) },
+      { retry: false, skipSlot: true }
+    );
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
 export function buildDriveFileUrl(file: DriveFile): string {
   return file.webViewLink ?? `https://drive.google.com/file/d/${encodeURIComponent(file.id)}/view`;
 }

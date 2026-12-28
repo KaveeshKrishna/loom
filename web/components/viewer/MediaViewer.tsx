@@ -184,8 +184,21 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
   useEffect(() => {
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    const pauseAll = () => {
+      document.querySelectorAll("video, audio").forEach((el) => {
+        try {
+          (el as HTMLMediaElement).pause();
+        } catch {
+          /* ignore */
+        }
+      });
+    };
+    window.addEventListener("loom-app-hidden", pauseAll);
+    window.addEventListener("pagehide", pauseAll);
     return () => {
       document.body.style.overflow = prev;
+      window.removeEventListener("loom-app-hidden", pauseAll);
+      window.removeEventListener("pagehide", pauseAll);
     };
   }, []);
 

@@ -4,6 +4,11 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.5.0
+
+- **Pause video & audio when closing to tray:** Hiding the main window now pauses active `<video>` and `<audio>` playback immediately so media never keeps playing in the background.
+- **Resumable Google Drive upload queue (`apiVersion: 4`):** Added `gdrive://<accountId>/<folderId>` queue support with `308` byte-offset resume, `ifExists: "reuse"` folder creation, strict source-file drift checks (clear error on deleted/moved/renamed; aborts old session & restarts on modified), and `DELETE` cleanup of aborted Drive sessions.
+
 ## 1.4.0
 
 - **Loom 3.0 bridge (`apiVersion: 3`) & Google Drive capabilities.** Parses and persists `canAccessGoogleDrive` and `canAddGoogleDrive` account flags from the server and accepts optional Google Drive context (`driveAccountId`, `folderId`) on `setLocation` messages.

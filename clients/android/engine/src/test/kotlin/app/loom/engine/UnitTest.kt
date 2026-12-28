@@ -85,4 +85,20 @@ class UnitTest {
         assertEquals(remote1, r)
         s.close()
     }
+
+    @Test
+    fun driveTargetParsingAndValidation() {
+        val t = DriveTarget.parse("gdrive://acc_123/folder-abc")!!
+        assertEquals("acc_123", t.accountId)
+        assertEquals("folder-abc", t.folderId)
+        assertEquals("gdrive://acc_123/folder-abc", t.toUri())
+
+        val root = DriveTarget.parse("gdrive://acc_123")!!
+        assertEquals("root", root.folderId)
+
+        assertTrue(DriveTarget.parse("Photos/2026") == null)
+        assertTrue(DriveTarget.parse("gdrive://") == null)
+        assertTrue(DriveTarget.parse("gdrive://bad\$id/root") == null)
+        assertTrue(DriveTarget.parse("gdrive://acc/a/b") == null)
+    }
 }

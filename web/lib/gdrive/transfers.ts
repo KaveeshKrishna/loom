@@ -14,6 +14,7 @@
 
 import fs from "fs/promises";
 import { createWriteStream } from "fs";
+import crypto from "crypto";
 import path from "path";
 import mime from "mime-types";
 import { prisma } from "../prisma";
@@ -28,12 +29,14 @@ import { trashItem } from "../file-ops";
 import { assertQuotaAvailable, quotaLockKey, releaseCopyQuota, reserveCopyQuota, withQuotaLock } from "../quota";
 import { gdriveUploadChunkBytes } from "./config";
 import {
+  abortResumableUpload,
   createDriveFolder,
   findChildByName,
   getDriveFile,
   initiateResumableUpload,
   listDriveFiles,
   putResumableChunk,
+  queryResumableOffset,
   resolveShortcutIfNeeded,
   streamDriveMedia,
   updateDriveFileMeta,
@@ -77,8 +80,21 @@ interface TransferStats {
   errors: { path: string; error: string }[];
 }
 
-const g = globalThis as unknown as { __loomGdTransfers?: Map<string, { userId: string; ctrl: AbortController; accountIds: string[] }> };
+const g = globalThis as unknown as {
+  __loomGdTransfers?: Map<string, { userId: string; ctrl: AbortController; accountIds: string[]; paused: boolean }>;
+  __loomGdTransfersRecovered?: boolean;
+};
 const runningTransfers = (g.__loomGdTransfers ??= new Map());
+
+if (!g.__loomGdTransfersRecovered) {
+  g.__loomGdTransfersRecovered = true;
+  void prisma.backgroundJob
+    .updateMany({
+      where: { status: "RUNNING", type: { startsWith: "GDRIVE_" } },
+      data: { status: "FAILED", error: "Server restarted while transfer was in progress" },
+    })
+    .catch(() => {});
+}
 
 export function abortDriveTransfersForAccount(accountId: string): void {
   for (const t of runningTransfers.values()) {
@@ -89,8 +105,22 @@ export function abortDriveTransfersForAccount(accountId: string): void {
 export function cancelDriveTransferJob(id: string): boolean {
   const entry = runningTransfers.get(id);
   if (!entry) return false;
+  entry.paused = false;
   entry.ctrl.abort();
   return true;
+}
+
+export function setDriveTransferPaused(id: string, paused: boolean): boolean {
+  const entry = runningTransfers.get(id);
+  if (!entry) return false;
+  entry.paused = paused;
+  return true;
+}
+
+async function waitWhilePaused(jobId: string, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted && runningTransfers.get(jobId)?.paused) {
+    await new Promise((r) => setTimeout(r, 400));
+  }
 }
 
 async function listLocalRecursive(realPath: string, relBase: string): Promise<{ real: string; rel: string; isDir: boolean; size: number; mtimeMs: number }[]> {
@@ -175,18 +205,40 @@ async function streamLocalFileToDrive(
       const { bytesRead } = await fh.read(buf, 0, toRead, offset);
       if (bytesRead <= 0) break;
       const slice = buf.subarray(0, bytesRead);
-      const r = await putResumableChunk(destAccountId, sessionUri, {
-        data: slice,
-        start: offset,
-        total: size,
-        mimeType,
-        signal,
-      });
-      offset += bytesRead;
-      onBytes(bytesRead);
-      if (r.done) return r.file;
+      let sent = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const r = await putResumableChunk(destAccountId, sessionUri, {
+            data: slice,
+            start: offset,
+            total: size,
+            mimeType,
+            signal,
+          });
+          offset += bytesRead;
+          onBytes(bytesRead);
+          if (r.done) return r.file;
+          sent = true;
+          break;
+        } catch (err) {
+          if (signal.aborted || attempt === 3) throw err;
+          await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+          const committed = await queryResumableOffset(destAccountId, sessionUri, size).catch(() => offset);
+          if (committed >= offset + bytesRead) {
+            offset = committed;
+            onBytes(bytesRead);
+            sent = true;
+            break;
+          }
+          offset = committed;
+        }
+      }
+      if (!sent) throw new Error("Chunk retry exhausted");
     }
     throw new Error("Drive upload ended unexpectedly before completion");
+  } catch (err) {
+    await abortResumableUpload(destAccountId, sessionUri);
+    throw err;
   } finally {
     await fh.close();
   }
@@ -317,6 +369,7 @@ async function streamDriveFileToLocal(
     if (!upstream.ok || !upstream.body) throw new Error(`Failed to download from Google Drive (${upstream.status})`);
 
     const ws = createWriteStream(tmpAbs, { flags: "wx" });
+    const md5Hash = crypto.createHash("md5");
     const reader = upstream.body.getReader();
     await new Promise<void>(async (resolve, reject) => {
       ws.on("error", reject);
@@ -329,9 +382,11 @@ async function streamDriveFileToLocal(
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            written += value.byteLength;
-            onBytes(value.byteLength);
-            if (!ws.write(Buffer.from(value))) {
+            const b = Buffer.from(value);
+            written += b.byteLength;
+            md5Hash.update(b);
+            onBytes(b.byteLength);
+            if (!ws.write(b)) {
               await new Promise<void>((r) => ws.once("drain", r));
             }
           }
@@ -347,9 +402,12 @@ async function streamDriveFileToLocal(
     await fh.datasync().catch(() => {});
     await fh.close();
 
-    // Verify expected size for binary files (exported Docs have dynamic size).
+    // Verify expected size and MD5 checksum for binary files (exported Docs have dynamic size).
     if (!exportMime && srcFile.size && Number(srcFile.size) !== written) {
       throw new Error(`Size mismatch after download (expected ${srcFile.size}, got ${written})`);
+    }
+    if (!exportMime && srcFile.md5Checksum && md5Hash.digest("hex") !== srcFile.md5Checksum.toLowerCase()) {
+      throw new Error(`MD5 checksum mismatch after download for ${srcFile.name}`);
     }
 
     if (existingNames.has(targetName) && conflictAction === "replace") {
@@ -458,7 +516,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
   });
 
   const ctrl = new AbortController();
-  runningTransfers.set(job.id, { userId: user.id, ctrl, accountIds });
+  runningTransfers.set(job.id, { userId: user.id, ctrl, accountIds, paused: false });
 
   void (async () => {
     const stats: TransferStats = { done: 0, skipped: 0, failed: 0, bytesDone: 0, bytesTotal: totalBytes, errors: [] };
@@ -499,6 +557,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
           const items = await listLocalRecursive(rootReal, baseName(rootReal));
           let rootAllOk = true;
           for (const it of items) {
+            await waitWhilePaused(job.id, ctrl.signal);
             if (ctrl.signal.aborted) break;
             if (it.isDir) {
               const parentRel = parentOf(it.rel);
@@ -515,6 +574,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
               const existing = await findChildByName(destAccess.account.id, parentId, fileName);
               if (existing && conflictAction === "skip") {
                 stats.skipped++;
+                rootAllOk = false; // never trash source on skipped conflict!
                 continue;
               }
               const mimeType = mime.lookup(fileName) || "application/octet-stream";
@@ -559,12 +619,16 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
               continue;
             }
             try {
+              await waitWhilePaused(job.id, ctrl.signal);
+              if (ctrl.signal.aborted) break;
               const parentRel = parentOf(it.rel);
               const safeParent = parentRel ? parentRel.split("/").map(sanitizeLocalFilename).join("/") : "";
               const targetDir = safeParent ? joinRel(destLocalReal, safeParent) : destLocalReal;
               const r = await streamDriveFileToLocal(user, scope, srcAccess.account.id, it.file, targetDir, conflictAction, ctrl.signal, onBytes);
-              if (r.skipped) stats.skipped++;
-              else stats.done++;
+              if (r.skipped) {
+                stats.skipped++;
+                allOk = false; // never trash source on skipped conflict!
+              } else stats.done++;
             } catch (err) {
               allOk = false;
               stats.failed++;
@@ -592,10 +656,13 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
               continue;
             }
             try {
+              await waitWhilePaused(job.id, ctrl.signal);
+              if (ctrl.signal.aborted) break;
               const parentId = folderCache.get(parentOf(it.rel)) ?? rootParentId;
               const existing = await findChildByName(destAccess.account.id, parentId, it.file.name);
               if (existing && conflictAction === "skip") {
                 stats.skipped++;
+                allOk = false; // never trash source on skipped conflict!
                 continue;
               }
               const uploaded = await streamDriveFileToDrive(

@@ -15,7 +15,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
   const { id } = await params;
   const access = await requireDrivePerm(user, id, "upload");
-  const body = await readJson<{ parentId?: unknown; name?: unknown; ifExists?: unknown }>(req);
+  const body = await readJson<{ parentId?: unknown; name?: unknown; ifExists?: unknown; batchId?: unknown }>(req);
   const parentId = typeof body.parentId === "string" && isValidDriveId(body.parentId) ? body.parentId : access.rootFolderId ?? "root";
   await assertInsideDriveRoot(access, parentId);
   let name: string;
@@ -27,6 +27,17 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const ifExists = body.ifExists === "reuse" ? "reuse" : "create";
   const { file, reused } = await createDriveFolder(id, parentId, name, ifExists);
   if (!reused) {
+    if (typeof body.batchId === "string" && body.batchId.trim()) {
+      await prisma.gDriveBatchArtifact.create({
+        data: {
+          driveAccountId: id,
+          userId: user.id,
+          batchId: body.batchId.trim().slice(0, 80),
+          kind: "FOLDER",
+          driveFileId: file.id,
+        },
+      });
+    }
     await prisma.auditLog.create({
       data: { userId: user.id, action: "GDRIVE_MKDIR", details: { driveAccountId: id, parentId, name, folderId: file.id } },
     });

@@ -106,6 +106,14 @@ show_logs() {
 
 # Build, restart and verify. Returns non-zero if Loom didn't come up healthy.
 deploy() {
+  local media_path
+  media_path="$(env_get LOOM_MEDIA_PATH)"
+  [ -z "$media_path" ] && media_path="./data/media"
+  if [ -d "$media_path" ] && [ -z "$(ls -A "$media_path" 2>/dev/null)" ]; then
+    warn "Media folder '$media_path' is currently EMPTY. If your media lives on an external SSD, mount it before recreating containers so Loom doesn't bind an empty directory!"
+    confirm "Continue anyway?" || fail "Cancelled. Mount your media drive first and re-run."
+  fi
+
   bold "Building the images (the running version keeps serving meanwhile)..."
   if ! $COMPOSE build --pull; then
     return 10

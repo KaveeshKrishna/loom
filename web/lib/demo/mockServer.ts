@@ -973,6 +973,36 @@ function route(method: string, path: string, ctx: Ctx): unknown {
       },
     };
   }
+  if (p === "/storage/mount-status" && M("GET")) {
+    return {
+      mediaRoot: "/media",
+      mounted: true,
+      mediaMountWarning: false,
+      warningReason: null,
+      entryCount: 10,
+      indexedFileCount: visible(s.nodes).length,
+      maintenanceMode: false,
+      deviceId: "demo-dev",
+      deviceChanged: false,
+      activeWriters: { uploads: 0, copyJobs: 0, driveTransfers: 0, backupRuns: 0, scannerJobs: 0, total: 0 },
+      safeToUnmount: false,
+    };
+  }
+  if (p === "/storage/maintenance" && M("POST")) {
+    return {
+      mediaRoot: "/media", mounted: true, mediaMountWarning: false, warningReason: null,
+      entryCount: 10, indexedFileCount: visible(s.nodes).length, maintenanceMode: Boolean(ctx.body.enabled),
+      deviceId: "demo-dev", deviceChanged: false,
+      activeWriters: { uploads: 0, copyJobs: 0, driveTransfers: 0, backupRuns: 0, scannerJobs: 0, total: 0 },
+      safeToUnmount: Boolean(ctx.body.enabled),
+    };
+  }
+  if (p === "/gdrive/hygiene" && M("GET")) return { cacheBytes: "0", sessionCount: 0, sessions: [] };
+  if (p === "/gdrive/hygiene" && M("DELETE")) return { aborted: 0, clearedCache: true };
+  if (p === "/backups/preview" && M("POST")) {
+    return { mediaMountWarning: false, warningReason: null, fileCount: 120, dirCount: 8, totalRawBytes: String(512 * 1024 * 1024), missingPaths: [], truncated: false };
+  }
+  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("PATCH")) return { snapshot: { id: seg[2], isLocked: Boolean(ctx.body.isLocked) } };
   if (p === "/backups/repos" && M("GET")) return { repos: [] };
   if (p === "/backups/policies" && M("GET")) return { policies: [] };
   if (p === "/backups/snapshots" && M("GET")) return { snapshots: [] };

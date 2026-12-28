@@ -289,6 +289,12 @@ class Api(config: ServerConfig, private val userAgent: String) {
         }
     }
 
+    internal suspend fun sendPublic(path: String, tweak: (OkHttpClient) -> OkHttpClient = { it }, make: (Request.Builder) -> Request.Builder): Response =
+        send(path, tweak, make)
+
+    internal suspend fun jsonCallPublic(method: String, path: String, body: JsonElement? = null): JsonElement =
+        jsonCall(method, path, body)
+
     private suspend fun jsonCall(method: String, path: String, body: JsonElement? = null): JsonElement {
         val res = send(path) { b -> b.method(method, body?.toString()?.toRequestBody(JSON_TYPE) ?: if (method == "GET" || method == "DELETE") null else "{}".toRequestBody(JSON_TYPE)) }
         res.use {
