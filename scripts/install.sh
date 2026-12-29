@@ -167,14 +167,15 @@ else
   cp .env.example .env
   chmod 600 .env
   # Replace values safely via ENVIRON (immune to #, &, \, or / in paths/secrets).
+  auth_url="$BETTER_AUTH_URL"
   LOOM_MEDIA_PATH="$LOOM_MEDIA_PATH" \
   LOOM_CACHE_PATH="$LOOM_CACHE_PATH" \
   LOOM_BIND="$LOOM_BIND" \
   LOOM_PORT="$LOOM_PORT" \
   POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
   BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
-  BETTER_AUTH_URL="$BETTER_AUTH_URL" \
-  TRUSTED_ORIGINS="$BETTER_AUTH_URL" \
+  BETTER_AUTH_URL="$auth_url" \
+  TRUSTED_ORIGINS="$auth_url" \
   awk '
     /^LOOM_MEDIA_PATH=/   { print "LOOM_MEDIA_PATH=" ENVIRON["LOOM_MEDIA_PATH"]; next }
     /^LOOM_CACHE_PATH=/   { print "LOOM_CACHE_PATH=" ENVIRON["LOOM_CACHE_PATH"]; next }

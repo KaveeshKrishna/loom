@@ -701,10 +701,11 @@ mod tests {
 
     #[test]
     fn server_addresses() {
-        assert_eq!(normalize_url("loom.example.com").as_deref(), Some("https://loom.example.com"));
-        assert_eq!(normalize_url(" https://loom.example.com/files/ ").as_deref(), Some("https://loom.example.com"));
-        assert_eq!(normalize_url("http://192.168.0.10:8085").as_deref(), Some("http://192.168.0.10:8085"));
-        assert_eq!(normalize_url("ftp://x"), None);
-        assert_eq!(normalize_url("https://"), None);
+        assert_eq!(normalize_url("loom.example.com").as_deref(), Ok("https://loom.example.com"));
+        assert_eq!(normalize_url(" https://loom.example.com/files/ ").as_deref(), Ok("https://loom.example.com"));
+        assert_eq!(normalize_url("http://192.168.0.10:8085").as_deref(), Ok("http://192.168.0.10:8085"));
+        assert!(normalize_url("http://evil.example.com").is_err());
+        assert!(normalize_url("ftp://x").is_err());
+        assert!(normalize_url("https://").is_err());
     }
 }

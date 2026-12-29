@@ -301,6 +301,15 @@ pub fn q(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
+/// Decode the first PEM certificate block to raw DER bytes.
+fn pem_cert_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let begin = pem.find("-----BEGIN CERTIFICATE-----")? + "-----BEGIN CERTIFICATE-----".len();
+    let end = pem[begin..].find("-----END CERTIFICATE-----")? + begin;
+    let b64: String = pem[begin..end].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
 impl Api {
     pub fn new(cfg: ServerConfig, user_agent: &str) -> Result<Api> {
         Url::parse(&cfg.public_url).map_err(|e| Error::Permanent(format!("Bad server address: {e}")))?;
@@ -347,7 +356,8 @@ impl Api {
                     return Err(Error::Permanent("LAN address must use HTTPS".into()));
                 }
                 if let Some(pin) = expected_sha256.filter(|s| !s.is_empty()) {
-                    let got = sha256_hex(l.ca_pem.as_bytes());
+                    let der = pem_cert_der(&l.ca_pem).ok_or_else(|| Error::Permanent("Bad LAN certificate PEM".into()))?;
+                    let got = sha256_hex(&der);
                     if !got.eq_ignore_ascii_case(pin) {
                         return Err(Error::Permanent("LAN certificate fingerprint mismatch".into()));
                     }
@@ -967,12 +977,19 @@ mod tests {
         )
         .unwrap();
         assert!(api.set_lan(Some(LanConfig { url: "http://192.168.1.5:8443".into(), ca_pem: "invalid".into() })).is_err());
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let der_hash = sha256_hex(cert.cert.der());
+        assert_eq!(pem_cert_der(&pem).as_deref(), Some(cert.cert.der().as_ref()));
         assert!(api
             .set_lan_pinned(
-                Some(LanConfig { url: "https://192.168.1.5:8443".into(), ca_pem: "not-matching".into() }),
+                Some(LanConfig { url: "https://192.168.1.5:8443".into(), ca_pem: pem.clone() }),
                 Some("0000000000000000000000000000000000000000000000000000000000000000")
             )
             .is_err());
+        assert!(api
+            .set_lan_pinned(Some(LanConfig { url: "https://192.168.1.5:8443".into(), ca_pem: pem }), Some(&der_hash))
+            .is_ok());
     }
 }
 

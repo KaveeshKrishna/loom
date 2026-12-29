@@ -8,6 +8,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { chunkBufferFastCdc, streamFastCdcChunks, sha256Buf } from "../src/backup/chunker.ts";
 import { compressChunk, decompressChunk, decryptChunk, deriveKeyFromPassphrase, encryptChunk, generateDek, wrapDek, unwrapDek } from "../src/backup/codec.ts";
@@ -231,7 +232,8 @@ async function testBareMetalDrMatrix() {
     ])
   );
 
-  const drScript = (await fs.stat("/scripts/loom-backup-restore.mjs").then(() => "/scripts/loom-backup-restore.mjs", () => "../../scripts/loom-backup-restore.mjs"));
+  const localDrScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../scripts/loom-backup-restore.mjs");
+  const drScript = await fs.stat("/scripts/loom-backup-restore.mjs").then(() => "/scripts/loom-backup-restore.mjs", () => localDrScript);
   execFileSync("node", [drScript, "--manifest", manifestPath, "--packs-dir", packsDir, "--out", outDir], {
     env: { ...process.env, LOOM_RECOVERY_KEY: recoveryKey },
     stdio: "inherit",
