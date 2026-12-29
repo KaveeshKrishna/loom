@@ -433,9 +433,28 @@ export async function writeChunkAt(
   const missingNow = () => missingChunks(session).length;
 
   if (hasBit(session.chunkMap, index)) {
-    // Already stored (e.g. the acknowledgement was lost). Read and discard
-    // the body so the connection stays usable.
-    if (body) await body.pipeTo(new WritableStream(), { signal }).catch(() => {});
+    // Already stored (e.g. the acknowledgement was lost). Drain up to `length`
+    // bytes so normal keep-alive retries reuse the socket, but cancel oversize floods.
+    if (body) {
+      const reader = body.getReader();
+      let drained = 0;
+      const cap = Math.max(length, CHUNK_SIZE);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          drained += value?.byteLength ?? 0;
+          if (drained > cap) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+        }
+      } catch {
+        /* ignore client abort */
+      } finally {
+        reader.releaseLock();
+      }
+    }
     return { received: Number(session.received), missing: missingNow(), duplicate: true };
   }
   if (contentLength !== null && contentLength !== length) {
@@ -591,7 +610,7 @@ async function finalizeOnce(
   await scope.ensureHomeRootExists();
   if (!scope.acl.canAccess(target)) throw forbidden("You can no longer upload here");
 
-  await withQuotaLock(user.id, () => assertQuotaAvailable(user, session.size, session.id));
+  await withQuotaLock(quotaLockKey(user), () => assertQuotaAvailable(user, session.size, session.id));
 
   const dirRel = parentOf(target);
   const wanted = baseName(target);
@@ -902,6 +921,7 @@ export async function purgeExpiredUploads(): Promise<number> {
   let removed = 0;
   const expired = await prisma.uploadSession.findMany({ where: { expiresAt: { lt: new Date() } }, select: { id: true } });
   for (const s of expired) {
+    if (busy.has(s.id) || (inFlight.get(s.id) ?? 0) > 0) continue;
     await fs.rm(partialPath(s.id), { force: true }).catch(() => {});
     await prisma.uploadSession.delete({ where: { id: s.id } }).catch(() => {});
     removed++;

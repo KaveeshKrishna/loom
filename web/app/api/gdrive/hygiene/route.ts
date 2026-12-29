@@ -64,6 +64,9 @@ export const DELETE = route(async (req) => {
     return NextResponse.json({ clearedCache: true });
   }
 
+  // Clean expired OAuth states alongside stale upload sessions.
+  await prisma.gDriveOAuthState.deleteMany({ where: { expiresAt: { lt: new Date() } } }).catch(() => {});
+
   // Only abort FAILED/CANCELLED sessions or ACTIVE sessions idle for >= 1 hour so in-flight uploads aren't killed.
   const idleCutoff = new Date(Date.now() - 3_600_000);
   const stale = await prisma.gDriveUploadSession.findMany({
@@ -77,6 +80,17 @@ export const DELETE = route(async (req) => {
   });
   let aborted = 0;
   for (const s of stale) {
+    // Re-check atomically so a session that resumed concurrently is never aborted/deleted.
+    const claimed = await prisma.gDriveUploadSession.deleteMany({
+      where: {
+        id: s.id,
+        OR: [
+          { status: { in: ["FAILED", "CANCELLED"] } },
+          { status: "ACTIVE", updatedAt: { lt: idleCutoff } },
+        ],
+      },
+    });
+    if (claimed.count === 0) continue;
     const raw = decryptSecret(s.resumableUriEnc, "gdrive-resumable-uri");
     if (raw) {
       let uri = raw;
@@ -89,7 +103,6 @@ export const DELETE = route(async (req) => {
       }
       if (uri) await abortResumableUpload(s.driveAccountId, uri);
     }
-    await prisma.gDriveUploadSession.deleteMany({ where: { id: s.id } });
     aborted++;
   }
   await prisma.auditLog.create({ data: { userId: owner.id, action: "GDRIVE_SESSIONS_CLEANED", details: { aborted } } });

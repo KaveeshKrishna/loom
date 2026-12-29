@@ -109,14 +109,16 @@ export const GET = route<Ctx>(async (req, { params }) => {
         return !existingPaths.has(firstSeg);
       });
       if (syntheticRoots.length > 0) {
+        const escLike = (s: string) => s.replace(/[\\%_]/g, (m) => `\\${m}`);
+        const rootParams = syntheticRoots.map((r) => ({ root: r, pat: `${escLike(r)}/%` }));
         const changeRows = await prisma.$queryRaw<{ root: string; hasChanged: boolean }[]>`
           SELECT r.root, EXISTS(
             SELECT 1 FROM "backup_snapshot_entries" e
             WHERE e."snapshotId" = ${id}
-              AND (e."relativePath" = r.root OR e."relativePath" LIKE r.root || '/%')
+              AND (e."relativePath" = r.root OR e."relativePath" LIKE r.pat ESCAPE '\\')
               AND e."changeKind" IN ('ADDED', 'MODIFIED')
           ) AS "hasChanged"
-          FROM unnest(${syntheticRoots}::text[]) AS r(root)
+          FROM unnest(${rootParams.map((p) => p.root)}::text[], ${rootParams.map((p) => p.pat)}::text[]) AS r(root, pat)
         `.catch(() => [] as { root: string; hasChanged: boolean }[]);
         const changedMap = new Map(changeRows.map((r) => [r.root, r.hasChanged]));
         const vEntries = syntheticRoots.map((rp) => ({
@@ -137,6 +139,30 @@ export const GET = route<Ctx>(async (req, { params }) => {
           entries = [...vEntries, ...entries].slice(0, limit);
           total += vEntries.length;
         } else {
+          // Re-query real entries shifted by vEntries.length so page 2+ never drops or repeats items.
+          const realOffset = Math.max(0, offset - vEntries.length);
+          const vSlice = offset < vEntries.length ? vEntries.slice(offset, offset + limit) : [];
+          const realTake = Math.max(0, limit - vSlice.length);
+          const shiftedReal = realTake > 0
+            ? await prisma.backupSnapshotEntry.findMany({
+                where,
+                select: {
+                  id: true,
+                  snapshotId: true,
+                  relativePath: true,
+                  parentPath: true,
+                  name: true,
+                  type: true,
+                  size: true,
+                  modifiedAt: true,
+                  changeKind: true,
+                },
+                orderBy: [{ type: "desc" }, { name: "asc" }],
+                skip: realOffset,
+                take: realTake,
+              })
+            : [];
+          entries = [...vSlice, ...shiftedReal];
           total += vEntries.length;
         }
       }

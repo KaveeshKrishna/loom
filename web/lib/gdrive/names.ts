@@ -74,11 +74,13 @@ export function isValidDriveId(id: unknown): id is string {
 /** Sanitize a Google Drive filename before writing it onto local disk (exFAT-safe). */
 export function sanitizeLocalFilename(rawName: string): string {
   let name = rawName
-    .replace(/[\0\x01-\x1f\x7f]/g, "")
+    .replace(/[\0\x01-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/[\/\\:*?"<>|]/g, "_")
     .replace(/[. ]+$/g, "")
     .trim();
   if (!name || name === "." || name === "..") name = "unnamed";
+  // Prevent collisions with Loom's internal folders/temp files on disk.
+  if (name === ".LoomTrash" || name === ".tmp-upload" || name.startsWith(".loom-tmp-")) name = `_${name}`;
   // Windows/exFAT reserved device names
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) name = `_${name}`;
   if (name.length > 220) {

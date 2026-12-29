@@ -18,6 +18,7 @@ export const GET = route(async (req) => {
   const filterAccountId = req.nextUrl.searchParams.get("accountId")?.trim() || null;
   const type = req.nextUrl.searchParams.get("type")?.trim() || "all";
   if (q.length < 1) throw badRequest("Search query is required");
+  if (q.length > 200) throw badRequest("Search query is too long");
 
   const accessible = (await listAccessibleDriveAccess(user)).filter(
     (a) => a.canView && a.account.status === "CONNECTED" && (!filterAccountId || a.account.id === filterAccountId)

@@ -11,7 +11,7 @@
  * right there. If the media root looks unmounted (empty while the index is
  * not) the scan stops before removing anything.
  */
-import { readdir, stat, access, readFile, lstat, rm } from "fs/promises";
+import { readdir, access, readFile, lstat, rm } from "fs/promises";
 import { join } from "path";
 import { constants, type Dirent } from "fs";
 import mime from "mime-types";
@@ -96,7 +96,6 @@ export async function repairParentPaths(): Promise<void> {
 export async function runFullRescan(jobId: string): Promise<void> {
   log("INFO", "FULL_RESCAN started", { jobId });
   await repairParentPaths();
-  const liveTemps = await journalTemps();
   await setStatus("scanner_status", "scanning");
   const stats: Stats = { dirsChecked: 0, filesChecked: 0, filesAdded: 0, filesChanged: 0, removed: 0, queued: 0, errors: 0 };
   const changedDirs = new Set<string>();
@@ -174,6 +173,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
         where: { parentPath: dirRel, inTrash: false },
         include: { contentIdentity: { include: { thumbnail: true, preview: true } } },
       });
+      const currentLiveTemps = await journalTemps();
       const byName = new Map(existing.map((n) => [n.name, n]));
       const seen = new Set<string>();
       const newRows: Prisma.FileNodeCreateManyInput[] = [];
@@ -181,7 +181,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
 
       for (const entry of entries) {
         if (isLoomTempName(entry.name)) {
-          await discardStaleTemp(join(dirAbs, entry.name), liveTemps);
+          await discardStaleTemp(join(dirAbs, entry.name), currentLiveTemps);
           continue;
         }
         if (isIgnoredName(entry.name)) continue;
@@ -198,8 +198,9 @@ export async function runFullRescan(jobId: string): Promise<void> {
               await deleteSubtree(node.relativePath);
               stats.removed++;
             }
-            const st = await stat(abs).catch(() => null);
-            newRows.push({ relativePath: rel, parentPath: dirRel, name: entry.name, type: "DIRECTORY", modifiedAt: st?.mtime ?? null });
+            const st = await lstat(abs).catch(() => null);
+            if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+            newRows.push({ relativePath: rel, parentPath: dirRel, name: entry.name, type: "DIRECTORY", modifiedAt: st.mtime });
             changedDirs.add(dirRel);
           }
           subdirs.push(rel);
@@ -211,10 +212,11 @@ export async function runFullRescan(jobId: string): Promise<void> {
         stats.filesChecked++;
         let st;
         try {
-          st = await stat(abs);
+          st = await lstat(abs);
         } catch {
           continue;
         }
+        if (st.isSymbolicLink() || !st.isFile()) continue;
         const sv = sourceVersionOf(st.size, st.mtimeMs);
         const node = byName.get(entry.name);
 
@@ -254,6 +256,8 @@ export async function runFullRescan(jobId: string): Promise<void> {
           stats.filesChanged++;
           changedDirs.add(dirRel);
           if (isProcessable(entry.name)) queue({ id: node.id, relativePath: rel, sourceVersion: sv });
+          await checkProgress();
+          if (cancelled) return;
           continue;
         }
 
@@ -277,11 +281,14 @@ export async function runFullRescan(jobId: string): Promise<void> {
         for (let i = 0; i < newRows.length; i += 1000) {
           await prisma.fileNode.createMany({ data: newRows.slice(i, i + 1000), skipDuplicates: true });
         }
-        const created = await prisma.fileNode.findMany({
-          where: { parentPath: dirRel, inTrash: false, type: "FILE", relativePath: { in: newRows.filter((r) => r.type === "FILE").map((r) => r.relativePath) } },
-          select: { id: true, relativePath: true, name: true, sourceVersion: true },
-        });
-        for (const n of created) if (isProcessable(n.name)) queue(n);
+        const fileRels = newRows.filter((r) => r.type === "FILE").map((r) => r.relativePath);
+        for (let i = 0; i < fileRels.length; i += 1000) {
+          const created = await prisma.fileNode.findMany({
+            where: { parentPath: dirRel, inTrash: false, type: "FILE", relativePath: { in: fileRels.slice(i, i + 1000) } },
+            select: { id: true, relativePath: true, name: true, sourceVersion: true },
+          });
+          for (const n of created) if (isProcessable(n.name)) queue(n);
+        }
       }
 
       // Items indexed in this folder that are no longer on disk.
@@ -301,7 +308,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
     };
 
     await walk("");
-    await flushQueue();
+    if (!cancelled) await flushQueue();
 
     if (cancelled) {
       log("INFO", `FULL_RESCAN ${jobId} cancelled`, stats);
@@ -309,9 +316,11 @@ export async function runFullRescan(jobId: string): Promise<void> {
       return;
     }
 
-    const trashExpired = await expireTrash();
+    const maint = await prisma.systemStatus.findUnique({ where: { key: "storage_maintenance" } }).catch(() => null);
+    const skipDiskCleanup = maint?.value === "true";
+    const trashExpired = skipDiskCleanup ? 0 : await expireTrash();
     const gc = await runOrphanGC();
-    const orphanTrash = await sweepOrphanTrash();
+    const orphanTrash = skipDiskCleanup ? 0 : await sweepOrphanTrash();
 
     log("INFO", "FULL_RESCAN completed", { ...stats, trashExpired, gc, orphanTrash });
     await prisma.scanJob.update({
@@ -327,7 +336,9 @@ export async function runFullRescan(jobId: string): Promise<void> {
   } finally {
     await setStatus("scanner_status", "idle");
     const dirs = [...changedDirs];
-    await publishChange(dirs.length > 40 ? ["*"] : dirs.length ? dirs : ["*"]);
+    if (dirs.length > 0) {
+      await publishChange(dirs.length > 40 ? ["*"] : dirs);
+    }
   }
 }
 

@@ -26,7 +26,14 @@ if (!secretStr) {
   console.error("Set LOOM_GDRIVE_ENCRYPTION_KEY (or BETTER_AUTH_SECRET) in your environment.");
   process.exit(2);
 }
+if (secretStr.length < 16) {
+  console.warn("Warning: encryption secret is shorter than 16 characters.");
+}
 
+const MAX_HDR_BYTES = 256 * 1024;
+const MAX_BLOCK_BYTES = 16 * 1024 * 1024;
+let outPath = null;
+let completed = false;
 const fd = fs.openSync(inputPath, "r");
 try {
   const fixed = Buffer.alloc(FIXED);
@@ -34,6 +41,9 @@ try {
     throw new Error("Not a valid LMENC01 file");
   }
   const hdrLen = fixed.readUInt32BE(51);
+  if (hdrLen === 0 || hdrLen > MAX_HDR_BYTES) {
+    throw new Error(`Invalid LMENC01 header length (${hdrLen})`);
+  }
   const encHdr = Buffer.alloc(hdrLen);
   if (fs.readSync(fd, encHdr, 0, hdrLen, FIXED) !== hdrLen) throw new Error("Truncated LMENC01 header");
   const salt = fixed.subarray(7, 23);
@@ -42,8 +52,15 @@ try {
   hd.setAAD(Buffer.concat([MAGIC, salt]));
   hd.setAuthTag(fixed.subarray(35, 51));
   const header = JSON.parse(Buffer.concat([hd.update(encHdr), hd.final()]).toString("utf8"));
+  if (!Number.isInteger(header.blockSize) || header.blockSize <= 0 || header.blockSize > MAX_BLOCK_BYTES) {
+    throw new Error(`Invalid LMENC01 blockSize (${header.blockSize})`);
+  }
+  const safeName = path.basename(String(header.name ?? "")).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "");
+  if (!safeName || safeName === "." || safeName === "..") {
+    throw new Error("Refusing unsafe output filename from LMENC01 header");
+  }
 
-  const outPath = process.argv[3] || path.join(path.dirname(inputPath), path.basename(header.name));
+  outPath = process.argv[3] || path.join(path.dirname(inputPath), safeName);
   const ws = fs.createWriteStream(outPath);
   const stat = fs.fstatSync(fd);
   const stride = header.blockSize + OVERHEAD;
@@ -63,7 +80,12 @@ try {
     dc.setAAD(aad);
     dc.setAuthTag(frame.subarray(12, 28));
     const plain = Buffer.concat([dc.update(frame.subarray(28)), dc.final()]);
-    ws.write(plain);
+    if (!ws.write(plain)) {
+      await new Promise((res, rej) => {
+        ws.once("drain", res);
+        ws.once("error", rej);
+      });
+    }
     total += plain.length;
     pos += n;
   }
@@ -72,7 +94,11 @@ try {
     ws.end(res);
   });
   if (total !== header.rawSize) throw new Error(`Size mismatch: expected ${header.rawSize}, got ${total}`);
-  console.log(`Decrypted "${header.name}" (${total} bytes) -> ${outPath}`);
+  completed = true;
+  console.log(`Decrypted "${safeName}" (${total} bytes) -> ${outPath}`);
 } finally {
   fs.closeSync(fd);
+  if (!completed && outPath) {
+    try { fs.rmSync(outPath, { force: true }); } catch { /* ignore */ }
+  }
 }

@@ -24,6 +24,8 @@ export const GET = route(async () => {
         canWrite: user.role === "OWNER" || user.canWrite,
         canDelete: user.role === "OWNER" || user.canDelete,
         canShare: user.role === "OWNER" || user.canShare,
+        canAccessGoogleDrive: user.role === "OWNER" || user.canAccessGoogleDrive,
+        canAddGoogleDrive: user.role === "OWNER" || user.canAddGoogleDrive,
         storageQuotaBytes: user.storageQuotaBytes?.toString() ?? null,
         scopeVersion: user.scopeVersion,
       },

@@ -39,9 +39,22 @@ async function canTouchMediaSafely(): Promise<boolean> {
 
 async function evictDriveCacheIfOverLimit(): Promise<void> {
   const base = join(CACHE_ROOT, "gdrive");
-  const files: { path: string; size: number; mtimeMs: number }[] = [];
+  const activeSince = new Date(Date.now() - 5 * 60_000);
+  const metaRows = await prisma.gDriveMediaMeta
+    .findMany({ select: { hlsCacheDir: true, lastAccessedAt: true } })
+    .catch(() => []);
+  const activeHlsDirs = new Set<string>();
+  const lastAccessByDir = new Map<string, number>();
+  for (const m of metaRows) {
+    if (!m.hlsCacheDir) continue;
+    const full = join(base, "videos", m.hlsCacheDir);
+    lastAccessByDir.set(full, m.lastAccessedAt.getTime());
+    if (m.lastAccessedAt >= activeSince) activeHlsDirs.add(full);
+  }
+  const files: { path: string; size: number; sortMs: number }[] = [];
   let total = 0;
   const walk = async (dir: string) => {
+    if (activeHlsDirs.has(dir)) return;
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
       const full = join(dir, e.name);
@@ -53,14 +66,15 @@ async function evictDriveCacheIfOverLimit(): Promise<void> {
         const st = await stat(full).catch(() => null);
         if (st) {
           total += st.size;
-          files.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+          const sortMs = lastAccessByDir.get(dir) ?? st.mtimeMs;
+          files.push({ path: full, size: st.size, sortMs });
         }
       }
     }
   };
   await walk(base);
   if (total <= GDRIVE_CACHE_MAX_BYTES) return;
-  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  files.sort((a, b) => a.sortMs - b.sortMs);
   for (const f of files) {
     if (total <= GDRIVE_CACHE_MAX_BYTES * 0.9) break;
     await unlink(f.path).catch(() => {});
@@ -75,13 +89,17 @@ export async function expireTrash(): Promise<number> {
   for (const item of expired) {
     if (!/^[^/\\]+$/.test(item.trashPath) || item.trashPath === "." || item.trashPath === "..") continue;
     try {
+      const targetAbs = join(TRASH_DIR, item.trashPath);
+      const st = await lstat(targetAbs).catch(() => null);
+      if (st && st.isSymbolicLink()) continue;
+      // Delete disk payload FIRST so an EACCES/EROFS failure never orphans disk data behind deleted DB rows.
+      if (st) await rm(targetAbs, { recursive: true, force: false });
       const root = `.LoomTrash/${item.trashPath}`;
       await prisma.$transaction([
         prisma.fileNode.deleteMany({ where: { relativePath: { startsWith: root + "/" } } }),
         prisma.fileNode.deleteMany({ where: { id: item.fileNodeId } }),
         prisma.auditLog.create({ data: { action: "EXPIRE_TRASH", details: { originalPath: item.originalPath, trashPath: item.trashPath } } }),
       ]);
-      await rm(join(TRASH_DIR, item.trashPath), { recursive: true, force: true });
       deleted++;
     } catch (err) {
       log("ERROR", `Failed to expire trash item ${item.trashPath}`, { error: String(err) });
@@ -112,7 +130,12 @@ export async function sweepOrphanTrash(): Promise<number> {
     if (known.has(name)) continue;
     const st = await lstat(join(TRASH_DIR, name)).catch(() => null);
     if (!st || st.isSymbolicLink() || Date.now() - st.ctimeMs < DAY) continue;
-    await rm(join(TRASH_DIR, name), { recursive: true, force: true }).catch(() => {});
+    try {
+      await rm(join(TRASH_DIR, name), { recursive: true, force: false });
+    } catch (err) {
+      log("WARN", `Could not remove orphaned trash entry ${name}`, { error: String(err) });
+      continue;
+    }
     await prisma.fileNode.deleteMany({ where: { OR: [{ relativePath: `.LoomTrash/${name}` }, { relativePath: { startsWith: `.LoomTrash/${name}/` } }] } });
     removed++;
   }
@@ -167,10 +190,13 @@ export async function runOrphanGC() {
   for (const p of await prisma.preview.findMany({ select: { cachePath: true } })) valid.add(join(CACHE_ROOT, p.cachePath));
   const validVideo = new Set((await prisma.videoCache.findMany({ select: { cacheDir: true } })).map((v) => join(CACHE_ROOT, v.cacheDir)));
 
+  const graceCutoff = Date.now() - 3_600_000;
   for (const [dir, key] of [[THUMB_DIR, "thumbsDeleted"], [PREVIEW_DIR, "previewsDeleted"]] as const) {
     for (const f of await readdir(dir).catch(() => [] as string[])) {
       const abs = join(dir, f);
       if (!valid.has(abs)) {
+        const st = await stat(abs).catch(() => null);
+        if (!st || st.mtimeMs > graceCutoff) continue;
         await unlink(abs).catch(() => {});
         result[key]++;
       }
@@ -181,8 +207,11 @@ export async function runOrphanGC() {
     const ciDir = join(VIDEO_CACHE_DIR, ci);
     const versions = await readdir(ciDir).catch(() => [] as string[]);
     for (const v of versions) {
-      if (!validVideo.has(join(ciDir, v))) {
-        await rm(join(ciDir, v), { recursive: true, force: true }).catch(() => {});
+      const vDir = join(ciDir, v);
+      if (!validVideo.has(vDir)) {
+        const st = await stat(vDir).catch(() => null);
+        if (!st || st.mtimeMs > graceCutoff) continue;
+        await rm(vDir, { recursive: true, force: true }).catch(() => {});
         result.videoCachesDeleted++;
       }
     }
@@ -223,6 +252,7 @@ export async function pruneHistory() {
         ],
       },
       select: { id: true, driveAccountId: true, status: true, encrypted: true, resumableUriEnc: true },
+      take: 50,
     })
     .catch(() => []);
   for (const ds of staleDriveSessions) {
@@ -271,6 +301,10 @@ export async function runMaintenance() {
       await purgeUploads();
     } else {
       log("INFO", "Skipping SSD trash/upload maintenance while maintenance mode is active or media drive is unavailable");
+    }
+    for (const f of await readdir(TEMP_DIR).catch(() => [] as string[])) {
+      const st = await stat(join(TEMP_DIR, f)).catch(() => null);
+      if (st && Date.now() - st.mtimeMs > DAY) await rm(join(TEMP_DIR, f), { force: true, recursive: true }).catch(() => {});
     }
     await pruneHistory();
   } catch (err) {

@@ -90,7 +90,76 @@ export async function getSessionUser(): Promise<SessionUser | null> {
     where: { id: session.user.id },
     select: SESSION_USER_SELECT,
   });
+  if (!user) return null;
+  const sessionId = (session as { session?: { id?: string } }).session?.id;
+  if (sessionId) {
+    const dbSession = await prisma.session.findUnique({
+      where: { id: sessionId },
+      select: { deviceId: true },
+    });
+    if (dbSession?.deviceId) {
+      return { ...user, deviceId: dbSession.deviceId };
+    }
+  }
   return user;
+}
+
+/**
+ * Reject cross-site state-changing requests authenticated by cookies (CSRF).
+ * Paired app requests (`Authorization: Bearer loomd_...`) and CLI/API clients
+ * that send neither `Origin` nor `Sec-Fetch-Site` are unaffected.
+ */
+function checkCookieCsrf(req: NextRequest) {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+  if (bearerToken(req.headers)) return;
+
+  const sfs = req.headers.get("sec-fetch-site");
+  if (sfs === "cross-site") {
+    throw forbidden("Cross-site request blocked");
+  }
+  const origin = req.headers.get("origin");
+  if (!origin) return;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    throw forbidden("Invalid request origin");
+  }
+  const allowedHosts = new Set<string>();
+  const reqHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || req.headers.get("host");
+  if (reqHost) allowedHosts.add(reqHost.toLowerCase());
+  try {
+    allowedHosts.add(new URL(req.nextUrl.origin).host.toLowerCase());
+  } catch {
+    /* ignore */
+  }
+  const baseUrl = process.env.BETTER_AUTH_URL;
+  if (baseUrl) {
+    try {
+      allowedHosts.add(new URL(baseUrl).host.toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  const trusted = process.env.TRUSTED_ORIGINS?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
+  for (const t of trusted) {
+    try {
+      allowedHosts.add(new URL(t).host.toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!allowedHosts.has(originUrl.host.toLowerCase())) {
+    throw forbidden("Cross-origin request blocked");
+  }
+}
+
+export async function getSessionId(): Promise<string | null> {
+  const h = await headers();
+  if (bearerToken(h)) return null;
+  const session = await auth.api.getSession({ headers: h });
+  return (session as { session?: { id?: string } })?.session?.id ?? null;
 }
 
 export async function requireUser(): Promise<SessionUser> {
@@ -173,6 +242,7 @@ type Handler<C> = (req: NextRequest, ctx: C) => Promise<Response>;
 export function route<C = unknown>(handler: Handler<C>): Handler<C> {
   return async (req, ctx) => {
     try {
+      checkCookieCsrf(req);
       return await handler(req, ctx);
     } catch (err) {
       return errorResponse(err);
@@ -182,6 +252,10 @@ export function route<C = unknown>(handler: Handler<C>): Handler<C> {
 
 /** Parse a JSON body, turning malformed input into a 400. */
 export async function readJson<T = Record<string, unknown>>(req: NextRequest): Promise<T> {
+  const ct = req.headers.get("content-type")?.trim().toLowerCase() ?? "";
+  if (ct && !ct.includes("application/json")) {
+    throw new HttpError(415, "Expected Content-Type: application/json");
+  }
   try {
     const body = await req.json();
     if (body === null || typeof body !== "object") throw badRequest("Expected a JSON object");

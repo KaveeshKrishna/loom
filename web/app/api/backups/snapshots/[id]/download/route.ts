@@ -259,9 +259,15 @@ export const POST = route<Ctx>(async (req, { params }) => {
 
         for (const file of batch) {
           if (aborted || req.signal.aborted) break;
-          const zipPath = stripPrefix && file.relativePath.startsWith(stripPrefix)
+          const rawZipPath = stripPrefix && file.relativePath.startsWith(stripPrefix)
             ? file.relativePath.slice(stripPrefix.length)
             : file.relativePath;
+          const zipPath = rawZipPath
+            .replace(/\\/g, "/")
+            .split("/")
+            .filter((seg) => seg && seg !== "." && seg !== "..")
+            .map((seg) => sanitizeLocalFilename(seg))
+            .join("/") || sanitizeLocalFilename(file.name);
           const refs = (file.chunkHashes as { h: string; s: number }[]) ?? [];
           const chunkMap = await fetchChunksBySha(snap.repositoryId, refs.map((r) => r.h));
 

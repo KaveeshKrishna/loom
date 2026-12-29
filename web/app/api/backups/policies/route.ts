@@ -5,7 +5,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
-import { computeNextRunAt } from "@/lib/backup/policy";
+import { computeNextRunAt, isValidCronExpr } from "@/lib/backup/policy";
 
 function parseQuietHour(v: unknown): string | null {
   if (v === undefined || v === null || v === "") return null;
@@ -42,7 +42,18 @@ export const POST = route(async (req) => {
 
   const scopeMode = body.scopeMode === "SELECTED_FOLDERS" ? "SELECTED_FOLDERS" : "FULL_LIBRARY";
   const includePaths = Array.isArray(body.includePaths)
-    ? [...new Set(body.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean))]
+    ? [
+        ...new Set(
+          body.includePaths
+            .filter((x): x is string => typeof x === "string")
+            .map((s) => s.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+            .filter((s) => {
+              if (!s) return false;
+              if (s.split("/").some((seg) => seg === "..")) throw badRequest("includePaths cannot contain '..' segments");
+              return true;
+            })
+        ),
+      ]
     : [];
   if (scopeMode === "SELECTED_FOLDERS" && includePaths.length === 0) {
     throw badRequest("Select at least one folder when scope is Specific folder(s).");
@@ -62,8 +73,8 @@ export const POST = route(async (req) => {
     intervalHours = Math.round(ih);
   }
   const cronExpr = scheduleMode === "CRON" && typeof body.cronExpr === "string" ? body.cronExpr.trim() : null;
-  if (scheduleMode === "CRON" && (!cronExpr || cronExpr.split(/\s+/).length !== 5)) {
-    throw badRequest("Cron expression must have 5 space-separated fields (UTC).");
+  if (scheduleMode === "CRON" && (!cronExpr || !isValidCronExpr(cronExpr))) {
+    throw badRequest("Cron expression must be a valid 5-field UTC schedule (e.g. '0 3 * * 0').");
   }
   let bandwidthLimitMbps: number | null = null;
   if (body.bandwidthLimitMbps !== undefined && body.bandwidthLimitMbps !== null && body.bandwidthLimitMbps !== "") {

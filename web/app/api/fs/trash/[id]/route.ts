@@ -6,8 +6,8 @@ import { deleteTrashItemForever } from "@/lib/file-ops";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const DELETE = route<{ params: Promise<{ id: string }> }>(async (_req, { params }) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   const { id } = await params;
   await deleteTrashItemForever(user, id, scope.acl);

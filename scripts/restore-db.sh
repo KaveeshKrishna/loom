@@ -26,20 +26,20 @@ if [ "${ASSUME_YES:-0}" != "1" ]; then
 fi
 
 info "Backing up the current database first..."
-./scripts/backup-db.sh | tail -n1 > /dev/null
+SKIP_ROTATE=1 ./scripts/backup-db.sh | tail -n1 > /dev/null
 
 info "Stopping loom-web and loom-scanner..."
 $COMPOSE stop loom-web loom-scanner >/dev/null 2>&1 || true
 
 info "Restoring..."
 $COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -q -U loom -d loom -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null
-gzip -dc "$FILE" | $COMPOSE exec -T postgres psql -v ON_ERROR_STOP=1 -q -U loom -d loom >/dev/null
+gzip -dc "$FILE" | $COMPOSE exec -T postgres psql --single-transaction -v ON_ERROR_STOP=1 -q -U loom -d loom >/dev/null
 
 info "Starting Loom..."
 $COMPOSE up -d loom-web loom-scanner >/dev/null
-if wait_healthy loom-web 180; then
+if wait_healthy loom-web 180 && wait_healthy loom-scanner 90; then
   ok "Restored and running."
 else
-  warn "Loom didn't report healthy yet. Check: $COMPOSE logs --tail=100 loom-web"
+  warn "Loom didn't report healthy yet. Check: $COMPOSE logs --tail=100 loom-web loom-scanner"
   exit 1
 fi

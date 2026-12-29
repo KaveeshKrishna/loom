@@ -64,7 +64,8 @@ jobs:
               echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
               echo "Release signing key loaded"
             else
-              echo "::warning::ANDROID_KEYSTORE_BASE64 (${#clean} characters) isn't a keystore that opens with ANDROID_KEYSTORE_PASSWORD. Building with the debug key; a release can't be published like this."
+              echo "::error::ANDROID_KEYSTORE_BASE64 (${#clean} characters) isn't a keystore that opens with ANDROID_KEYSTORE_PASSWORD."
+              exit 1
             fi
           else
             echo "No signing key: the release APK is signed with the debug key"

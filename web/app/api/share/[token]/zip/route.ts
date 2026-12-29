@@ -24,8 +24,10 @@ export const GET = route<{ params: Promise<{ token: string }> }>(async (req, { p
   if (!st || st.isSymbolicLink()) throw badRequest("Invalid shared target");
   await recordShareAccess(link.id);
   const name = rel.split("/").pop() || "Shared";
-  return zipResponse([{ rel, nameInZip: name }], `${name}.zip`, (r, isDir) => (isDir ? acl.canTraverse(r) : acl.canAccess(r)), {
+  const res = await zipResponse([{ rel, nameInZip: name }], `${name}.zip`, (r, isDir) => (isDir ? acl.canTraverse(r) : acl.canAccess(r)), {
     ownerKey: `share|${link.id}`,
     signal: req.signal,
   });
+  res.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return res;
 });

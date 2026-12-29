@@ -27,7 +27,7 @@ if [[ "$wipe_db" =~ ^[Yy]$ ]]; then
       exit 1
     }
     echo "Removing containers and database volume..."
-    $COMPOSE down --volumes
+    $COMPOSE down --volumes --remove-orphans
     echo "Done. Database volume deleted. The last backup is in backups/ (delete it yourself if you don't need it)."
     exit 0
   else
@@ -37,5 +37,5 @@ if [[ "$wipe_db" =~ ^[Yy]$ ]]; then
 fi
 
 echo "Removing containers (database volume preserved)..."
-$COMPOSE down
+$COMPOSE down --remove-orphans
 echo "Done. Run scripts/install.sh again to bring Loom back with your existing data."

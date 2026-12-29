@@ -20,7 +20,7 @@ import mime from "mime-types";
 import { prisma } from "../prisma";
 import { publish, publishTreeChange } from "../events";
 import { queueProcessFile, notifyScanner } from "../jobs";
-import { forbidden, badRequest, type SessionUser } from "../http";
+import { forbidden, badRequest, HttpError, type SessionUser } from "../http";
 import type { UserScope } from "../scope";
 import { resolveMediaPath, joinRel, parentOf, baseName } from "../fs-guard";
 import { beginTemp } from "../fs-journal";
@@ -143,16 +143,21 @@ async function listLocalRecursive(realPath: string, relBase: string): Promise<{ 
   return out;
 }
 
+const MAX_DRIVE_TRANSFERS_PER_USER = 5;
+
 async function listDriveRecursive(
-  accountId: string,
+  access: DriveAccess,
   fileId: string,
   prefix: string,
   visited = new Set<string>(),
   depth = 0
 ): Promise<{ file: DriveFile; rel: string; isDir: boolean }[]> {
   if (depth > 32) return [];
+  const accountId = access.account.id;
+  await assertInsideDriveRoot(access, fileId);
   const raw = await getDriveFile(accountId, fileId);
   const file = await resolveShortcutIfNeeded(accountId, raw);
+  if (file.id !== raw.id) await assertInsideDriveRoot(access, file.id);
   if (visited.has(file.id)) return [];
   visited.add(file.id);
   const isDir = file.mimeType === DRIVE_FOLDER_MIME;
@@ -168,7 +173,7 @@ async function listDriveRecursive(
       pageToken,
     });
     for (const child of page.files) {
-      out.push(...(await listDriveRecursive(accountId, child.id, rel, visited, depth + 1)));
+      out.push(...(await listDriveRecursive(access, child.id, rel, visited, depth + 1)));
     }
     pageToken = page.nextPageToken;
   } while (pageToken);
@@ -231,6 +236,11 @@ async function streamLocalFileToDrive(
           if (signal.aborted || attempt === 3) throw err;
           await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
           const committed = await queryResumableOffset(destAccountId, sessionUri, size).catch(() => offset);
+          if (committed >= size) {
+            return await getDriveFile(destAccountId, existingFileId || "root").catch(() => {
+              throw new Error("Drive upload completed on retry but final metadata could not be verified");
+            });
+          }
           if (committed >= offset + bytesRead) {
             offset = committed;
             onBytes(bytesRead);
@@ -388,7 +398,7 @@ async function streamDriveFileToLocal(
   const finalAbs = await resolveMediaPath(finalRel, false);
   const tmpName = `.loom-tmp-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   const tmpAbs = path.join(absDir, tmpName);
-  const releaseLock = await acquireMultiPathLock([finalRel]);
+  const releaseLock = await acquireMultiPathLock([finalAbs]);
   const journal = await beginTemp(tmpAbs);
 
   let written = 0;
@@ -439,7 +449,10 @@ async function streamDriveFileToLocal(
       if (existingStat?.isDirectory()) {
         throw new Error(`Cannot overwrite existing folder "${targetName}" with a file`);
       }
-      await trashItem(user, scope.acl, finalRel);
+      const trashRes = await trashItem(user, scope.acl, finalRel);
+      if (trashRes.status !== "ok") {
+        throw new Error(trashRes.error || `Failed to move existing "${targetName}" to Trash before replace`);
+      }
     }
     await fs.rename(tmpAbs, finalAbs);
     if (srcFile.modifiedTime) {
@@ -534,6 +547,13 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
     throw badRequest("Invalid transfer direction");
   }
 
+  let userRunning = 0;
+  for (const t of runningTransfers.values()) if (t.userId === user.id) userRunning++;
+  if (userRunning >= MAX_DRIVE_TRANSFERS_PER_USER) {
+    throw new HttpError(429, "Too many Google Drive transfers running at once — wait for one to finish", { retryAfter: 5 });
+  }
+
+  const startedAtMs = Date.now();
   const lockKey = quotaLockKey(user);
   const job = await withQuotaLock(lockKey, async () => {
     if (req.direction === "drive_to_local" && totalBytes > 0) {
@@ -544,6 +564,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
         type: `GDRIVE_${req.direction.toUpperCase()}`,
         status: "RUNNING",
         userId: user.id,
+        startedAt: new Date(startedAtMs),
         payload: { direction: req.direction, mode: req.mode, bytesTotal: totalBytes },
       },
     });
@@ -559,8 +580,10 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
   void (async () => {
     const stats: TransferStats = { done: 0, skipped: 0, failed: 0, bytesDone: 0, bytesTotal: totalBytes, errors: [] };
     let lastEmit = 0;
+    const elapsedMs = () => Math.max(0, Date.now() - startedAtMs);
     const emit = (status: string, error?: string) => {
       const progress = status === "COMPLETED" ? 100 : stats.bytesTotal > 0 ? Math.min(99, Math.floor((stats.bytesDone / stats.bytesTotal) * 100)) : 0;
+      const activeMs = elapsedMs();
       void publish({
         type: "job",
         job: {
@@ -572,6 +595,8 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
           bytesDone: stats.bytesDone,
           bytesTotal: stats.bytesTotal,
           filesDone: stats.done,
+          activeMs,
+          durationMs: activeMs,
           summary: { done: stats.done, skipped: stats.skipped, failed: stats.failed, errors: stats.errors.slice(0, 20) },
           error,
         },
@@ -642,18 +667,26 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
           }
           // Move semantics: ONLY move local source to Loom Trash after full verified upload!
           if (req.mode === "move" && rootAllOk && !ctrl.signal.aborted) {
-            await trashItem(user, scope.acl, rootReal);
+            const trashRes = await trashItem(user, scope.acl, rootReal);
+            if (trashRes.status !== "ok") {
+              stats.errors.push({ path: rootReal, error: trashRes.error || "Uploaded, but could not move local source to Trash" });
+            }
           }
         }
         await publishTreeChange(realLocalSources.map((r) => parentOf(r)));
       } else if (req.direction === "drive_to_local" && srcAccess) {
         const trees: { fid: string; items: { file: DriveFile; rel: string; isDir: boolean }[] }[] = [];
         for (const fid of req.srcFileIds ?? []) {
-          const items = await listDriveRecursive(srcAccess.account.id, fid, "");
+          const items = await listDriveRecursive(srcAccess, fid, "");
           trees.push({ fid, items });
           for (const it of items) if (!it.isDir && it.file.size) stats.bytesTotal += Number(it.file.size);
         }
-        if (stats.bytesTotal > 0) await assertQuotaAvailable(user, stats.bytesTotal);
+        if (stats.bytesTotal > 0) {
+          await withQuotaLock(lockKey, async () => {
+            await assertQuotaAvailable(user, stats.bytesTotal);
+            reserveCopyQuota(lockKey, job.id, stats.bytesTotal);
+          });
+        }
         for (const { fid, items } of trees) {
           if (ctrl.signal.aborted) break;
           let allOk = true;
@@ -661,7 +694,9 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
             if (ctrl.signal.aborted) break;
             if (it.isDir) {
               const safeDir = it.rel.split("/").map(sanitizeLocalFilename).join("/");
-              await fs.mkdir(await resolveMediaPath(joinRel(destLocalReal, safeDir), false), { recursive: true });
+              const dirRel = joinRel(destLocalReal, safeDir);
+              await fs.mkdir(await resolveMediaPath(dirRel, false), { recursive: true });
+              await upsertFileNodeFromDisk(dirRel).catch(() => {});
               continue;
             }
             try {
@@ -690,7 +725,7 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
         const rootParentId = req.destFolderId || destAccess.rootFolderId || "root";
         const trees: { fid: string; items: { file: DriveFile; rel: string; isDir: boolean }[] }[] = [];
         for (const fid of req.srcFileIds ?? []) {
-          const items = await listDriveRecursive(srcAccess.account.id, fid, "");
+          const items = await listDriveRecursive(srcAccess, fid, "");
           trees.push({ fid, items });
           for (const it of items) if (!it.isDir && it.file.size) stats.bytesTotal += Number(it.file.size);
         }
@@ -743,19 +778,23 @@ export async function startDriveTransferJob(user: SessionUser, scope: UserScope,
       }
 
       const finalStatus = ctrl.signal.aborted ? "CANCELLED" : stats.done === 0 && stats.failed > 0 ? "FAILED" : "COMPLETED";
+      const activeMs = elapsedMs();
       await prisma.backgroundJob.update({
         where: { id: job.id },
         data: {
           status: finalStatus,
           progress: finalStatus === "COMPLETED" ? 100 : stats.bytesTotal > 0 ? Math.min(99, Math.floor((stats.bytesDone / stats.bytesTotal) * 100)) : 0,
+          activeMs,
+          completedAt: new Date(),
           error: finalStatus === "FAILED" ? stats.errors[0]?.error ?? "Transfer failed" : null,
-          payload: { direction: req.direction, mode: req.mode, summary: stats as object },
+          payload: { direction: req.direction, mode: req.mode, durationMs: activeMs, summary: stats as object },
         },
       });
       emit(finalStatus, stats.errors[0]?.error);
     } catch (err) {
       const msg = (err as Error).message || "Transfer failed";
-      await prisma.backgroundJob.update({ where: { id: job.id }, data: { status: "FAILED", error: msg } }).catch(() => {});
+      const activeMs = elapsedMs();
+      await prisma.backgroundJob.update({ where: { id: job.id }, data: { status: "FAILED", error: msg, activeMs, completedAt: new Date() } }).catch(() => {});
       emit("FAILED", msg);
     } finally {
       releaseCopyQuota(job.id);

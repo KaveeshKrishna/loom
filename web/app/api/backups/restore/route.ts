@@ -76,8 +76,19 @@ export const POST = route(async (req) => {
       where: { driveAccountId },
       select: { keepFreeBytes: true, driveBackupFolderId: true },
     });
-    if (allMembersOnDrive.some((m) => m.driveBackupFolderId && m.driveBackupFolderId === folderId)) {
+    const blockedFolderIds = new Set(allMembersOnDrive.map((m) => m.driveBackupFolderId).filter((x): x is string => Boolean(x)));
+    if (blockedFolderIds.has(folderId)) {
       throw conflict("Cannot restore directly into a Vault's internal backup folder (.loom-backup/repo-*). Pick another folder.");
+    }
+    if (folderId !== "root" && blockedFolderIds.size > 0) {
+      let curId: string | undefined = folderId;
+      for (let depth = 0; depth < 32 && curId && curId !== "root"; depth++) {
+        if (blockedFolderIds.has(curId)) {
+          throw conflict("Cannot restore inside a Vault's internal backup folder (.loom-backup/repo-*). Pick another folder.");
+        }
+        const meta: { id?: string; parents?: string[] } | null = await getDriveFile(driveAccountId, curId, "id,parents").catch(() => null);
+        curId = meta?.parents?.[0];
+      }
     }
     const maxKeepFree = allMembersOnDrive.reduce((mx, m) => (m.keepFreeBytes > mx ? m.keepFreeBytes : mx), BigInt(0));
 

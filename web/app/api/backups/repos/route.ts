@@ -46,12 +46,24 @@ export const GET = route(async () => {
     orderBy: { createdAt: "desc" },
   });
 
+  const [healthyCounts] = await Promise.all([
+    prisma.backupSnapshot.groupBy({
+      by: ["repositoryId"],
+      where: { status: { in: ["COMPLETE", "DEGRADED"] } },
+      _count: { _all: true },
+    }),
+  ]);
+  const healthyMap = new Map(healthyCounts.map((r) => [r.repositoryId, r._count._all]));
+
   const safe = repos.map(({ wrappedDekPassphraseEnc, wrappedDekServerEnc, salt, recoveryKeyHash, ...rest }) => {
     void wrappedDekPassphraseEnc;
     void wrappedDekServerEnc;
     void salt;
     void recoveryKeyHash;
-    return rest;
+    return {
+      ...rest,
+      healthySnapshotCount: healthyMap.get(rest.id) ?? 0,
+    };
   });
   return NextResponse.json(toJson({ repos: safe }));
 });
@@ -123,6 +135,17 @@ export const POST = route(async (req) => {
     throw badRequest(
       `${redundancyMode} ${dataShards}+${parityShards} needs ${recommendedAccounts} distinct Google Drive accounts for full stripes (you selected ${memberIds.length}). Choose fewer data shards, select Mirror 2× (for 2 drives) or None (for 1 drive), or add more Drive accounts.`
     );
+  }
+  const existingAccounts = await prisma.googleDriveAccount.findMany({
+    where: { id: { in: memberIds } },
+    select: { id: true, status: true },
+  });
+  if (existingAccounts.length !== memberIds.length) {
+    throw badRequest("One or more selected Google Drive accounts do not exist.");
+  }
+  const unavailable = existingAccounts.filter((a) => a.status !== "CONNECTED");
+  if (unavailable.length > 0) {
+    throw badRequest(`${unavailable.length} selected Google Drive account(s) are not CONNECTED. Reconnect or enable them first.`);
   }
   const keepFreeNum = Number(body.keepFreeGb ?? 3);
   if (!Number.isFinite(keepFreeNum) || keepFreeNum < 0) throw badRequest("keepFreeGb must be a non-negative number");

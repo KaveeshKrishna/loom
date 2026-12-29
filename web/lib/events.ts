@@ -33,6 +33,8 @@ export interface LoomEvent {
     bytesTotal?: number;
     filesDone?: number;
     filesTotal?: number;
+    activeMs?: number;
+    durationMs?: number;
     summary?: { done: number; skipped: number; failed: number; errors: { path: string; error: string }[] };
     error?: string;
   };
@@ -203,10 +205,11 @@ export function filterEventForScope(ev: LoomEvent, scope: UserScope): LoomEvent 
     outDirs.push(".LoomTrash");
   }
 
+  const allNonSpecialReadable = nonSpecial.length > 0 && nonSpecial.every((d) => scope.acl.canTraverse(d) && scope.canRead(d));
   return {
     type: "changed",
     dirs: [...new Set(outDirs)],
-    ...(ev.nodeIds?.length && hasReadableDir ? { nodeIds: ev.nodeIds } : {}),
+    ...(ev.nodeIds?.length && hasReadableDir && allNonSpecialReadable && !special.has("*") ? { nodeIds: ev.nodeIds } : {}),
     ...(ev.reason ? { reason: ev.reason } : {}),
   };
 }

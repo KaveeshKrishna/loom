@@ -5,7 +5,7 @@
 import archiver from "archiver";
 import { PassThrough, Readable } from "stream";
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, readJson, badRequest } from "@/lib/http";
+import { route, requireUser, readJson, badRequest, HttpError } from "@/lib/http";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
 import { getDriveFile, listDriveFiles, resolveShortcutIfNeeded, streamDriveMedia } from "@/lib/gdrive/client";
 import { contentDisposition } from "@/lib/send-file";
@@ -21,6 +21,15 @@ import {
 type Ctx = { params: Promise<{ id: string }> };
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ZIP_BYTES = 20 * 1024 * 1024 * 1024;
+const MAX_ZIP_PER_USER = 2;
+const MAX_ZIP_GLOBAL = 6;
+const gZip = globalThis as unknown as { __loomActiveZips?: Map<string, number> };
+const activeZips = (gZip.__loomActiveZips ??= new Map<string, number>());
+function bumpZip(key: string, delta: number) {
+  const n = (activeZips.get(key) ?? 0) + delta;
+  if (n <= 0) activeZips.delete(key);
+  else activeZips.set(key, n);
+}
 
 export const POST = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
@@ -122,6 +131,19 @@ export const POST = route<Ctx>(async (req, { params }) => {
     .create({ data: { userId: user.id, action: "GDRIVE_ZIP", details: { driveAccountId: id, entryCount: entries.length, truncated } } })
     .catch(() => {});
 
+  if ((activeZips.get(user.id) ?? 0) >= MAX_ZIP_PER_USER || (activeZips.get("*") ?? 0) >= MAX_ZIP_GLOBAL) {
+    throw new HttpError(429, "Too many ZIP downloads active right now. Try again shortly.", { retryAfter: 5 });
+  }
+  bumpZip(user.id, 1);
+  bumpZip("*", 1);
+  let released = false;
+  const releaseZipSlot = () => {
+    if (released) return;
+    released = true;
+    bumpZip(user.id, -1);
+    bumpZip("*", -1);
+  };
+
   const zipName = sanitizeLocalFilename(typeof name === "string" && name.trim() ? name.trim() : `${access.account.label}.zip`);
   const finalZipName = zipName.toLowerCase().endsWith(".zip") ? zipName : `${zipName}.zip`;
   const archive = archiver("zip", { zlib: { level: 0 } });
@@ -136,9 +158,10 @@ export const POST = route<Ctx>(async (req, { params }) => {
     ctrl.abort();
     archive.abort();
     pass.destroy();
+    releaseZipSlot();
   }, { once: true });
 
-  const { decryptLmencStream } = await import("@/lib/gdrive/e2e-file");
+  const { decryptLmencStream, parseLmencHeaderPrefix, LMENC_FIXED_PREFIX, LMENC_ALIGNED_HEADER_BYTES } = await import("@/lib/gdrive/e2e-file");
   void (async () => {
     try {
       for (const e of entries) {
@@ -148,15 +171,50 @@ export const POST = route<Ctx>(async (req, { params }) => {
         let sourceStream: ReadableStream<Uint8Array> = upstream.body;
         let entryZipPath = e.zipPath;
         if (e.isLmenc) {
-          sourceStream = decryptLmencStream(upstream.body, (hdr) => {
-            if (hdr.name) entryZipPath = e.zipPath.replace(/[^/]+$/, sanitizeLocalFilename(hdr.name));
+          // Peek the encrypted header FIRST so archive.append gets the real decrypted filename!
+          const reader = upstream.body.getReader();
+          const buffered: Uint8Array[] = [];
+          let totalBuffered = 0;
+          let parsedName: string | null = null;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (value && value.byteLength > 0) {
+              buffered.push(value);
+              totalBuffered += value.byteLength;
+            }
+            const combined = Buffer.concat(buffered.map((b) => Buffer.from(b)));
+            if (combined.length >= LMENC_FIXED_PREFIX) {
+              const p = parseLmencHeaderPrefix(combined);
+              if (p) {
+                parsedName = sanitizeLocalFilename(p.header.name);
+                break;
+              }
+            }
+            if (done || totalBuffered > LMENC_ALIGNED_HEADER_BYTES + LMENC_FIXED_PREFIX) break;
+          }
+          if (parsedName) {
+            entryZipPath = uniqueZipPath(e.zipPath.replace(/[^/]+$/, parsedName));
+          }
+          const replay = new ReadableStream<Uint8Array>({
+            start(controller) {
+              for (const b of buffered) controller.enqueue(b);
+            },
+            async pull(controller) {
+              const { done, value } = await reader.read();
+              if (done) { controller.close(); return; }
+              if (value) controller.enqueue(value);
+            },
+            cancel(reason) {
+              void reader.cancel(reason);
+            },
           });
+          sourceStream = decryptLmencStream(replay);
         }
         const readable = Readable.fromWeb(sourceStream as import("stream/web").ReadableStream);
         archive.append(readable, { name: entryZipPath });
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           readable.once("end", resolve);
-          readable.once("error", resolve);
+          readable.once("error", reject);
         });
       }
       if (truncated) {
@@ -168,7 +226,9 @@ export const POST = route<Ctx>(async (req, { params }) => {
       await archive.finalize();
     } catch {
       archive.abort();
-      pass.destroy();
+      pass.destroy(new Error("Stream decryption or download failed"));
+    } finally {
+      releaseZipSlot();
     }
   })();
 

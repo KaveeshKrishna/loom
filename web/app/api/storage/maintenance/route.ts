@@ -47,10 +47,9 @@ export const POST = route(async (req) => {
       where: { status: "RUNNING", kind: { in: ["BACKUP", "RESTORE"] } },
       data: { status: "PAUSED" },
     });
-  } else {
-    // Wake scanner back up cleanly after maintenance ends.
-    await prisma.$executeRaw`NOTIFY loom_jobs`.catch(() => {});
   }
+  // Wake scanner immediately so it notices maintenance ON/OFF without waiting for poll interval.
+  await prisma.$executeRaw`SELECT pg_notify('loom_jobs', 'maintenance')`.catch(() => {});
 
   await prisma.auditLog.create({
     data: {

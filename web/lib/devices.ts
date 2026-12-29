@@ -67,13 +67,29 @@ function cleanTokenHash(v: unknown): string | null {
   return v;
 }
 
-/** Client IP as seen by the reverse proxy (first X-Forwarded-For hop). */
+/**
+ * Client IP behind reverse proxies:
+ * - Honors `LOOM_TRUSTED_IP_HEADER` (e.g. `cf-connecting-ip`) when configured.
+ * - Otherwise takes the rightmost `X-Forwarded-For` hop (appended by the proxy,
+ *   not spoofable by the caller), falling back to `X-Real-Ip`.
+ */
 export function clientIp(headers: Headers): string {
-  return (headers.get("x-forwarded-for")?.split(",")[0] || headers.get("x-real-ip") || "unknown").trim().slice(0, 64);
+  const trustedHeader = process.env.LOOM_TRUSTED_IP_HEADER?.trim().toLowerCase();
+  if (trustedHeader) {
+    const v = headers.get(trustedHeader)?.split(",")[0]?.trim();
+    if (v) return v.slice(0, 64);
+  }
+  const xff = headers.get("x-forwarded-for");
+  if (xff) {
+    const hops = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    if (hops.length > 0) return hops[hops.length - 1].slice(0, 64);
+  }
+  return (headers.get("x-real-ip") || "unknown").trim().slice(0, 64);
 }
 
 // ─── rate limiting (per process; Loom runs one web process) ──────────────────
 
+const MAX_RATE_ENTRIES = 10_000;
 const g = globalThis as unknown as {
   __loomDeviceRate?: Map<string, { n: number; reset: number }>;
   __loomDeviceCache?: Map<string, { device: Device | null; at: number }>;
@@ -81,12 +97,24 @@ const g = globalThis as unknown as {
 };
 const rate = (g.__loomDeviceRate ??= new Map());
 
+function evictRateIfFull(now: number) {
+  if (rate.size < MAX_RATE_ENTRIES) return;
+  for (const [k, v] of rate) {
+    if (v.reset < now) rate.delete(k);
+  }
+  while (rate.size >= MAX_RATE_ENTRIES) {
+    const oldest = rate.keys().next().value;
+    if (oldest === undefined) break;
+    rate.delete(oldest);
+  }
+}
+
 /** Allow `max` calls per `windowMs` for `key`; throws 429 beyond that. */
 export function rateLimit(key: string, max: number, windowMs: number) {
   const now = Date.now();
-  if (rate.size > 10_000) for (const [k, v] of rate) if (v.reset < now) rate.delete(k);
   const cur = rate.get(key);
   if (!cur || cur.reset < now) {
+    evictRateIfFull(now);
     rate.set(key, { n: 1, reset: now + windowMs });
     return;
   }
@@ -94,6 +122,22 @@ export function rateLimit(key: string, max: number, windowMs: number) {
     throw new HttpError(429, "Too many attempts. Wait a few minutes and try again.", {
       retryAfter: Math.ceil((cur.reset - now) / 1000),
     });
+  }
+}
+
+/** Progressive delay (never hard-locks out an email across unrelated IPs). */
+async function progressiveBackoff(key: string, freeAttempts: number, windowMs: number) {
+  const now = Date.now();
+  const cur = rate.get(key);
+  if (!cur || cur.reset < now) {
+    evictRateIfFull(now);
+    rate.set(key, { n: 1, reset: now + windowMs });
+    return;
+  }
+  const n = ++cur.n;
+  if (n > freeAttempts) {
+    const delayMs = Math.min(3_000, 250 * (n - freeAttempts));
+    await new Promise((r) => setTimeout(r, delayMs));
   }
 }
 
@@ -199,6 +243,8 @@ async function userJson(userId: string) {
       canWrite: true,
       canDelete: true,
       canShare: true,
+      canAccessGoogleDrive: true,
+      canAddGoogleDrive: true,
       disabled: true,
       scopeVersion: true,
     },
@@ -213,6 +259,8 @@ async function userJson(userId: string) {
     canWrite: u.role === "OWNER" || u.canWrite,
     canDelete: u.role === "OWNER" || u.canDelete,
     canShare: u.role === "OWNER" || u.canShare,
+    canAccessGoogleDrive: u.role === "OWNER" || u.canAccessGoogleDrive,
+    canAddGoogleDrive: u.role === "OWNER" || u.canAddGoogleDrive,
     storageQuotaBytes: u.storageQuotaBytes?.toString() ?? null,
     scopeVersion: u.scopeVersion,
   };
@@ -314,6 +362,7 @@ export async function pollPairing(input: Record<string, unknown>, ip: string) {
     if (p.expiresAt < new Date()) throw new HttpError(410, "The request expired. Start again.", { status: "expired" });
     return { status: "pending" as const };
   }
+  if (p.expiresAt < new Date()) throw new HttpError(410, "The request expired. Start again.", { status: "expired" });
   const targetUser = await prisma.user.findUnique({ where: { id: p.userId! }, select: { disabled: true } });
   if (!targetUser || targetUser.disabled) throw forbidden("This account has been disabled by the Owner");
   // Claim it exactly once, even if two polls race.
@@ -417,7 +466,8 @@ export async function loginDevice(input: Record<string, unknown>, ip: string) {
   const rawEmail = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   const password = typeof input.password === "string" ? input.password : "";
   if (!rawEmail || !password) throw badRequest("Email and password are required");
-  rateLimit(`device-login-email|${rawEmail}`, 10, 10 * 60_000);
+  rateLimit(`device-login|${ip}|${rawEmail}`, 10, 10 * 60_000);
+  await progressiveBackoff(`device-login-email|${rawEmail}`, 5, 10 * 60_000);
 
   const name = cleanDeviceName(input.name);
   const platform = cleanPlatform(input.platform);
@@ -543,10 +593,17 @@ export async function removeSession(actor: SessionUser, id: string) {
 
 const webLogins = (g.__loomWebLogins ??= new Map());
 
+const MAX_WEB_LOGINS = 2_000;
+
 /** A one-time, one-minute link that signs the app's web view in as the device's user. */
 export function createWebLogin(device: Device): string {
   const now = Date.now();
   for (const [k, v] of webLogins) if (v.exp < now) webLogins.delete(k);
+  while (webLogins.size >= MAX_WEB_LOGINS) {
+    const oldest = webLogins.keys().next().value;
+    if (oldest === undefined) break;
+    webLogins.delete(oldest);
+  }
   const t = crypto.randomBytes(32).toString("base64url");
   webLogins.set(sha256(t), { deviceId: device.id, exp: now + WEB_LOGIN_TTL_MS });
   return t;

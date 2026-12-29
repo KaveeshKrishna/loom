@@ -6,7 +6,8 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest, conflict } from "@/lib/http";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
-import { getDriveFile, streamDriveMedia, uploadDriveContentSimple } from "@/lib/gdrive/client";
+import { getDriveFile, resolveShortcutIfNeeded, streamDriveMedia, uploadDriveContentSimple } from "@/lib/gdrive/client";
+import { isLmencName } from "@/lib/gdrive/e2e-file";
 import { isGoogleWorkspaceFile } from "@/lib/gdrive/names";
 
 type Ctx = { params: Promise<{ id: string; fileId: string }> };
@@ -18,7 +19,12 @@ export const GET = route<Ctx>(async (_req, { params }) => {
   const access = await requireDrivePerm(user, id, "view");
   await assertInsideDriveRoot(access, fileId);
 
-  const file = await getDriveFile(id, fileId);
+  const raw = await getDriveFile(id, fileId);
+  const file = await resolveShortcutIfNeeded(id, raw);
+  if (file.id !== fileId) await assertInsideDriveRoot(access, file.id);
+  if (isLmencName(file.name)) {
+    throw badRequest("Encrypted files cannot be edited directly in the text editor.");
+  }
   const isGDoc = isGoogleWorkspaceFile(file.mimeType);
   if (!isGDoc && Number(file.size ?? "0") > MAX_TEXT_BYTES) {
     throw badRequest("This text file is larger than 5 MB. Download it to edit locally.");
@@ -49,7 +55,12 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   const buf = Buffer.from(body.content, "utf8");
   if (buf.length > MAX_TEXT_BYTES) throw badRequest("Text content exceeds 5 MB limit");
 
-  const current = await getDriveFile(id, fileId);
+  const raw = await getDriveFile(id, fileId);
+  const current = await resolveShortcutIfNeeded(id, raw);
+  if (current.id !== fileId) await assertInsideDriveRoot(access, current.id);
+  if (isLmencName(current.name)) {
+    throw badRequest("Encrypted files cannot be overwritten as plain text.");
+  }
   if (isGoogleWorkspaceFile(current.mimeType)) {
     throw badRequest("Native Google Docs/Sheets must be edited in Google Drive.");
   }
@@ -59,7 +70,7 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   }
 
   const updated = await uploadDriveContentSimple(id, {
-    fileId,
+    fileId: current.id,
     name: current.name,
     mimeType: current.mimeType || "text/plain",
     content: buf,

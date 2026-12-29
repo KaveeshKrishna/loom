@@ -11,8 +11,8 @@ import { parentOf } from "@/lib/fs-guard";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   const body = await readJson<{ sourcePath?: string; newName?: string; action?: string }>(req);
   const src = scope.toRealNonRoot(body.sourcePath, "rename");

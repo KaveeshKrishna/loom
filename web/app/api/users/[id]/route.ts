@@ -8,7 +8,7 @@
 import { NextResponse } from "next/server";
 import { hashPassword } from "better-auth/crypto";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
+import { route, requireOwner, getSessionId, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { forgetDeviceCache } from "@/lib/devices";
 import { publishScopeChange } from "@/lib/events";
 import { parseHomeRootPath, parseStorageQuotaBytes, USER_ADMIN_SELECT } from "@/lib/user-admin";
@@ -106,6 +106,9 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       data.canAccessGoogleDrive = true;
     }
   }
+  if (data.canAccessGoogleDrive === false && body.canAddGoogleDrive !== true && nextRole !== "OWNER") {
+    data.canAddGoogleDrive = false;
+  }
   if (body.categoryId !== undefined) {
     if (body.categoryId === null || body.categoryId === "") {
       data.categoryId = null;
@@ -145,7 +148,13 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     data.password = newHash;
   }
 
+  const currentSessionId = newHash && id === owner.id ? await getSessionId() : null;
   const user = await prisma.$transaction(async (tx) => {
+    if (target.role === "OWNER" && nextRole === "FAMILY") {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(7200101)`;
+      const owners = await tx.user.count({ where: { role: "OWNER" } });
+      if (owners <= 1) throw badRequest("There must always be at least one Owner");
+    }
     const u = await tx.user.update({ where: { id }, data, select: USER_ADMIN_SELECT });
     // Prune ACL rules outside a newly assigned homeRootPath so ACL tab stays tidy.
     if (data.homeRootPath) {
@@ -160,6 +169,11 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       await tx.devicePairing.deleteMany({ where: { userId: id, consumedAt: null } });
     } else if (newHash) {
       await tx.account.updateMany({ where: { userId: id, providerId: "credential" }, data: { password: newHash } });
+      if (currentSessionId) {
+        await tx.session.deleteMany({ where: { userId: id, id: { not: currentSessionId } } });
+      }
+      await tx.device.deleteMany({ where: { userId: id } });
+      await tx.devicePairing.deleteMany({ where: { userId: id, consumedAt: null } });
     } else if (data.disabled === true && id !== owner.id) {
       await tx.session.deleteMany({ where: { userId: id } });
       await tx.device.deleteMany({ where: { userId: id } });
@@ -197,12 +211,19 @@ export const DELETE = route<Ctx>(async (_req, { params }) => {
   }
   // Sessions, accounts, devices, ACL rules, favorites, uploads and
   // notifications cascade; trash items they deleted stay (deletedByUserId -> null).
-  await prisma.$transaction([
-    prisma.user.delete({ where: { id } }),
-    prisma.auditLog.create({
-      data: { userId: owner.id, action: "USER_DELETED", details: { targetId: id, targetEmail: target.email } },
-    }),
-  ]);
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(7200101)`;
+    const fresh = await tx.user.findUnique({ where: { id }, select: { role: true, email: true } });
+    if (!fresh) throw notFound("User not found");
+    if (fresh.role === "OWNER") {
+      const owners = await tx.user.count({ where: { role: "OWNER" } });
+      if (owners <= 1) throw badRequest("There must always be at least one Owner");
+    }
+    await tx.user.delete({ where: { id } });
+    await tx.auditLog.create({
+      data: { userId: owner.id, action: "USER_DELETED", details: { targetId: id, targetEmail: fresh.email } },
+    });
+  });
   forgetDeviceCache(); // their paired apps (cascaded) stop working right away
   void publishScopeChange(id);
   return NextResponse.json({ success: true });

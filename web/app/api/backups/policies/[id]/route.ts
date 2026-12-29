@@ -5,7 +5,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
-import { computeNextRunAt } from "@/lib/backup/policy";
+import { computeNextRunAt, isValidCronExpr } from "@/lib/backup/policy";
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -29,7 +29,18 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   if (typeof body.enabled === "boolean") data.enabled = body.enabled;
   if (body.scopeMode === "SELECTED_FOLDERS" || body.scopeMode === "FULL_LIBRARY") data.scopeMode = body.scopeMode;
   if (Array.isArray(body.includePaths)) {
-    data.includePaths = [...new Set(body.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean))];
+    data.includePaths = [
+      ...new Set(
+        body.includePaths
+          .filter((x): x is string => typeof x === "string")
+          .map((s) => s.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+          .filter((s) => {
+            if (!s) return false;
+            if (s.split("/").some((seg) => seg === "..")) throw badRequest("includePaths cannot contain '..' segments");
+            return true;
+          })
+      ),
+    ];
   }
   const nextScope = (data.scopeMode ?? existing.scopeMode) as "FULL_LIBRARY" | "SELECTED_FOLDERS";
   const nextIncludes = (data.includePaths ?? (Array.isArray(existing.includePaths) ? existing.includePaths : [])) as string[];
@@ -60,8 +71,8 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       intervalHours = Math.round(ih);
     }
     const cronExpr = typeof body.cronExpr === "string" ? body.cronExpr.trim() : existing.cronExpr;
-    if (nextScheduleMode === "CRON" && (!cronExpr || cronExpr.split(/\s+/).length !== 5)) {
-      throw badRequest("Cron expression must have 5 space-separated fields (UTC).");
+    if (nextScheduleMode === "CRON" && (!cronExpr || !isValidCronExpr(cronExpr))) {
+      throw badRequest("Cron expression must be a valid 5-field UTC schedule (e.g. '0 3 * * 0').");
     }
     data.intervalHours = nextScheduleMode === "INTERVAL" ? intervalHours ?? 24 : null;
     data.cronExpr = nextScheduleMode === "CRON" ? cronExpr : null;

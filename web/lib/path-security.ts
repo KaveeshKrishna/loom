@@ -44,7 +44,7 @@ export async function resolveAndValidate(
   mustExist = false
 ): Promise<string> {
   // Treat empty string or "." as the root of the allowed context
-  if (!relativePath || relativePath === "." || typeof relativePath !== "string") {
+  if (relativePath === "" || relativePath === "." || relativePath == null) {
     // Return the allowedRoot — determine it inline here
     let allowedRoot: string;
     if (context === "trash") allowedRoot = TRASH_DIR;
@@ -184,9 +184,12 @@ export function toRelativePath(absolutePath: string): string {
  * that must only affect user-visible files.
  */
 export function assertNotInternalPath(absolutePath: string): void {
+  const norm = path.normalize(absolutePath);
   if (
-    absolutePath.startsWith(TRASH_DIR + path.sep) ||
-    absolutePath.startsWith(UPLOAD_TEMP_DIR + path.sep)
+    norm === TRASH_DIR ||
+    norm.startsWith(TRASH_DIR + path.sep) ||
+    norm === UPLOAD_TEMP_DIR ||
+    norm.startsWith(UPLOAD_TEMP_DIR + path.sep)
   ) {
     throw new PathSecurityError(
       `Operation target is in a sandboxed internal directory: ${absolutePath}`

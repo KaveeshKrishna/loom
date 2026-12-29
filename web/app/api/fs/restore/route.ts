@@ -12,8 +12,8 @@ import { restoreItem, parseConflictAction } from "@/lib/file-ops";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const body = await readJson<{ fileNodeIds?: unknown; destDir?: string | null; action?: string }>(req);
   if (!Array.isArray(body.fileNodeIds) || body.fileNodeIds.length === 0) {
     throw badRequest("No fileNodeIds provided");

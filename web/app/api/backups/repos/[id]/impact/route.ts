@@ -42,7 +42,7 @@ export const GET = route<Ctx>(async (req, { params }) => {
     }
   }
 
-  let affectedFiles: string[] = [];
+  const affectedFiles: string[] = [];
   let affectedFileCount = 0;
   if (endangeredHashes.size > 0) {
     const latestSnap = await prisma.backupSnapshot.findFirst({

@@ -22,7 +22,7 @@ import { MEDIA_ROOT, TRASH_DIR, resolveAndValidate, PathSecurityError } from "./
 import { acquireMultiPathLock } from "./fs-locks";
 import { AclEvaluator, normalizeAclPath, rewriteAclPaths } from "./acl";
 import { assertNoActiveHomeRootUnder, rewriteHomeRootPaths } from "./scope";
-import { assertQuotaAvailable, quotaLockKey, withQuotaLock } from "./quota";
+import { assertQuotaAvailable, quotaLockKey, releaseCopyQuota, reserveCopyQuota, withQuotaLock } from "./quota";
 import {
   normalizeRelPath,
   validateName,
@@ -514,12 +514,22 @@ export async function copyItem(
       if (!t) return { path: srcRel, status: "skipped", skipped: true };
       if (!isTarget(t)) return t;
 
+      let quotaJobId: string | null = null;
       if (user.role !== "OWNER" && user.storageQuotaBytes != null) {
         const needed = isDir ? await measureTreeBytes(srcAbs) : srcStat.size;
-        await withQuotaLock(quotaLockKey(user), () => assertQuotaAvailable(user, needed));
+        const lockKey = quotaLockKey(user);
+        await withQuotaLock(lockKey, async () => {
+          await assertQuotaAvailable(user, needed);
+          quotaJobId = `copy-op:${randomUUID()}`;
+          reserveCopyQuota(lockKey, quotaJobId, needed);
+        });
       }
 
-      await copyIntoPlace(srcAbs, destDirAbs, t.name, isDir, opts.onProgress);
+      try {
+        await copyIntoPlace(srcAbs, destDirAbs, t.name, isDir, opts.onProgress);
+      } finally {
+        if (quotaJobId) releaseCopyQuota(quotaJobId);
+      }
 
       try {
         await prisma.$transaction(async (tx) => {

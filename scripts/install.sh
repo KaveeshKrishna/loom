@@ -49,6 +49,7 @@ docker info >/dev/null 2>&1 || fail "Docker is installed but not reachable. Is t
 info "Docker + Compose found ($COMPOSE)"
 
 command -v openssl >/dev/null 2>&1 || fail "openssl is required to generate secrets."
+command -v curl >/dev/null 2>&1 || fail "curl is required for the health check."
 
 echo
 
@@ -72,6 +73,10 @@ prompt() {
 
 # With an existing .env, use its settings instead of asking.
 if [ -f .env ]; then
+  env_perm="$(stat -c %a .env 2>/dev/null || echo "")"
+  if [ -n "$env_perm" ] && [ "$env_perm" != "600" ] && [ "$env_perm" != "400" ]; then
+    warn "Existing .env permissions are $env_perm (looser than 600). Consider running: chmod 600 .env"
+  fi
   for v in LOOM_MEDIA_PATH LOOM_CACHE_PATH LOOM_BIND LOOM_PORT BETTER_AUTH_URL; do
     val="$(env_get "$v")"
     if [ -n "$val" ]; then printf -v "$v" '%s' "$val"; fi
@@ -85,6 +90,20 @@ prompt LOOM_BIND "Bind address (127.0.0.1 = local only, behind a reverse proxy)"
 prompt LOOM_PORT "Port to expose Loom on" "8085"
 prompt BETTER_AUTH_URL "Public URL you'll access Loom at (e.g. https://loom.example.com)" "http://localhost:${LOOM_PORT}"
 
+case "$LOOM_PORT" in
+  ''|*[!0-9]*) fail "LOOM_PORT must be a numeric port (1-65535)." ;;
+esac
+if [ "$LOOM_PORT" -lt 1 ] || [ "$LOOM_PORT" -gt 65535 ]; then
+  fail "LOOM_PORT must be between 1 and 65535."
+fi
+case "$LOOM_BIND" in
+  ''|*[[:space:]]*) fail "LOOM_BIND must be a valid IP address or hostname." ;;
+esac
+case "$BETTER_AUTH_URL" in
+  http://*|https://*) ;;
+  *) fail "BETTER_AUTH_URL must start with http:// or https://." ;;
+esac
+
 # Resolve a path the way it'll be used (relative paths are relative to the
 # repo root, where compose.yml lives) without requiring it to exist.
 abspath() {
@@ -95,6 +114,13 @@ abspath() {
 }
 MEDIA_ABS="$(abspath "$LOOM_MEDIA_PATH")"
 CACHE_ABS="$(abspath "$LOOM_CACHE_PATH")"
+if [ "$MEDIA_ABS" = "/" ]; then
+  fail "Refusing to use '/' as the media path. Choose a dedicated folder."
+fi
+case "$CACHE_ABS" in
+  /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/proc|/root|/run|/sbin|/sys|/tmp|/usr|/var)
+    fail "Refusing to use system directory '$CACHE_ABS' as LOOM_CACHE_PATH." ;;
+esac
 case "$CACHE_ABS/" in
   "$MEDIA_ABS"/*) fail "The cache path ($CACHE_ABS) must not be the media folder or inside it. Loom writes and deletes cache files freely; keep them apart." ;;
 esac
@@ -137,20 +163,32 @@ else
   POSTGRES_PASSWORD="$(openssl rand -hex 24)"
   BETTER_AUTH_SECRET="$(openssl rand -base64 48 | tr -d '\n')"
 
+  umask 077
   cp .env.example .env
-  # Use a delimiter unlikely to appear in generated values or paths.
-  sed -i.bak \
-    -e "s#^LOOM_MEDIA_PATH=.*#LOOM_MEDIA_PATH=${LOOM_MEDIA_PATH}#" \
-    -e "s#^LOOM_CACHE_PATH=.*#LOOM_CACHE_PATH=${LOOM_CACHE_PATH}#" \
-    -e "s#^LOOM_BIND=.*#LOOM_BIND=${LOOM_BIND}#" \
-    -e "s#^LOOM_PORT=.*#LOOM_PORT=${LOOM_PORT}#" \
-    -e "s#^POSTGRES_PASSWORD=.*#POSTGRES_PASSWORD=${POSTGRES_PASSWORD}#" \
-    -e "s#^BETTER_AUTH_SECRET=.*#BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}#" \
-    -e "s#^BETTER_AUTH_URL=.*#BETTER_AUTH_URL=${BETTER_AUTH_URL}#" \
-    -e "s#^TRUSTED_ORIGINS=.*#TRUSTED_ORIGINS=${BETTER_AUTH_URL}#" \
-    .env
-  rm -f .env.bak
-  info "Generated .env with random POSTGRES_PASSWORD and BETTER_AUTH_SECRET."
+  chmod 600 .env
+  # Replace values safely via ENVIRON (immune to #, &, \, or / in paths/secrets).
+  LOOM_MEDIA_PATH="$LOOM_MEDIA_PATH" \
+  LOOM_CACHE_PATH="$LOOM_CACHE_PATH" \
+  LOOM_BIND="$LOOM_BIND" \
+  LOOM_PORT="$LOOM_PORT" \
+  POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  BETTER_AUTH_SECRET="$BETTER_AUTH_SECRET" \
+  BETTER_AUTH_URL="$BETTER_AUTH_URL" \
+  TRUSTED_ORIGINS="$BETTER_AUTH_URL" \
+  awk '
+    /^LOOM_MEDIA_PATH=/   { print "LOOM_MEDIA_PATH=" ENVIRON["LOOM_MEDIA_PATH"]; next }
+    /^LOOM_CACHE_PATH=/   { print "LOOM_CACHE_PATH=" ENVIRON["LOOM_CACHE_PATH"]; next }
+    /^LOOM_BIND=/         { print "LOOM_BIND=" ENVIRON["LOOM_BIND"]; next }
+    /^LOOM_PORT=/         { print "LOOM_PORT=" ENVIRON["LOOM_PORT"]; next }
+    /^POSTGRES_PASSWORD=/ { print "POSTGRES_PASSWORD=" ENVIRON["POSTGRES_PASSWORD"]; next }
+    /^BETTER_AUTH_SECRET=/{ print "BETTER_AUTH_SECRET=" ENVIRON["BETTER_AUTH_SECRET"]; next }
+    /^BETTER_AUTH_URL=/   { print "BETTER_AUTH_URL=" ENVIRON["BETTER_AUTH_URL"]; next }
+    /^TRUSTED_ORIGINS=/   { print "TRUSTED_ORIGINS=" ENVIRON["TRUSTED_ORIGINS"]; next }
+    { print }
+  ' .env > .env.tmp
+  chmod 600 .env.tmp
+  mv .env.tmp .env
+  info "Generated .env (mode 600) with random POSTGRES_PASSWORD and BETTER_AUTH_SECRET."
 fi
 echo
 

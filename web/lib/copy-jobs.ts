@@ -45,6 +45,7 @@ export async function startCopyJob(
   const virtualSources = opts.sources.slice(0, 100).map((s) => scope.rewriteOpPath(s));
   const virtualDestDir = scope.rewriteOpPath(opts.destDir);
 
+  const startedAtMs = Date.now();
   const lockKey = quotaLockKey(user);
   const job = await withQuotaLock(lockKey, async () => {
     await assertQuotaAvailable(user, totals.bytes);
@@ -53,6 +54,7 @@ export async function startCopyJob(
         type: "COPY",
         status: "RUNNING",
         userId: user.id,
+        startedAt: new Date(startedAtMs),
         payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files },
       },
     });
@@ -61,7 +63,7 @@ export async function startCopyJob(
   });
   const ctrl = new AbortController();
   running.set(job.id, { userId: user.id, ctrl });
-  void run(job.id, user, scope, opts, totals, virtualSources, virtualDestDir, ctrl.signal).finally(() => {
+  void run(job.id, user, scope, opts, totals, virtualSources, virtualDestDir, ctrl.signal, startedAtMs).finally(() => {
     releaseCopyQuota(job.id);
     running.delete(job.id);
   });
@@ -83,16 +85,19 @@ async function run(
   totals: { bytes: number; files: number },
   virtualSources: string[],
   virtualDestDir: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  startedAtMs: number
 ) {
   let bytesDone = 0;
   let filesDone = 0;
   let lastEvent = 0;
   let lastSave = 0;
+  const elapsedMs = () => Math.max(0, Date.now() - startedAtMs);
   const progress = () =>
     totals.bytes > 0 ? Math.min(99, Math.floor((bytesDone / totals.bytes) * 100)) : totals.files ? Math.min(99, Math.floor((filesDone / totals.files) * 100)) : 0;
-  const event = (status: string, extra: { summary?: TransferSummary; error?: string } = {}) =>
-    publish({
+  const event = (status: string, extra: { summary?: TransferSummary; error?: string } = {}) => {
+    const activeMs = elapsedMs();
+    return publish({
       type: "job",
       job: {
         id,
@@ -104,9 +109,12 @@ async function run(
         bytesTotal: totals.bytes,
         filesDone,
         filesTotal: totals.files,
+        activeMs,
+        durationMs: activeMs,
         ...extra,
       },
     });
+  };
 
   try {
     const { summary } = await runTransfer(user, scope, {
@@ -131,19 +139,23 @@ async function run(
       },
     });
     const status = signal.aborted ? "CANCELLED" : summary.done === 0 && summary.failed > 0 ? "FAILED" : "COMPLETED";
+    const activeMs = elapsedMs();
     await prisma.backgroundJob.update({
       where: { id },
       data: {
         status,
         progress: status === "COMPLETED" ? 100 : progress(),
+        activeMs,
+        completedAt: new Date(),
         error: status === "FAILED" ? summary.errors[0]?.error ?? "Copy failed" : null,
-        payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files, summary: summary as object },
+        payload: { sources: virtualSources, destDir: virtualDestDir, bytesTotal: totals.bytes, filesTotal: totals.files, durationMs: activeMs, summary: summary as object },
       },
     });
     await event(status, { summary });
   } catch (err) {
     const message = (err as Error).message || "Copy failed";
-    await prisma.backgroundJob.update({ where: { id }, data: { status: "FAILED", error: message } }).catch(() => {});
+    const activeMs = elapsedMs();
+    await prisma.backgroundJob.update({ where: { id }, data: { status: "FAILED", error: message, activeMs, completedAt: new Date() } }).catch(() => {});
     await event("FAILED", { error: message });
   }
   await publishTreeChange([opts.destDir]);

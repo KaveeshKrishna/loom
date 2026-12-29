@@ -11,11 +11,14 @@ import { prisma } from "@/lib/prisma";
 import { route, requireDevice, forbidden } from "@/lib/http";
 import { createWebLogin, consumeWebLogin, clientIp, rateLimit } from "@/lib/devices";
 
-export const POST = route(async () => {
+export const POST = route(async (req) => {
+  if (req.headers.get("x-loom-via") === "lan") throw forbidden("Use your public Loom address to sign in");
   const user = await requireDevice();
   rateLimit(`web-login|${user.deviceId}`, 30, 10 * 60_000);
   const device = await prisma.device.findUniqueOrThrow({ where: { id: user.deviceId } });
-  return NextResponse.json({ path: `/api/devices/web-login?t=${createWebLogin(device)}` });
+  const res = NextResponse.json({ path: `/api/devices/web-login?t=${createWebLogin(device)}` });
+  res.headers.set("Cache-Control", "no-store");
+  return res;
 });
 
 function safeNext(v: string | null): string {
@@ -23,6 +26,7 @@ function safeNext(v: string | null): string {
 }
 
 export const GET = route(async (req) => {
+  if (req.headers.get("x-loom-via") === "lan") throw forbidden("Use your public Loom address to sign in");
   const site = req.headers.get("sec-fetch-site");
   if (site === "cross-site" || site === "same-site") throw forbidden("Open this link from the Loom app");
   const ip = clientIp(req.headers);

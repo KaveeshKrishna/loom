@@ -8,7 +8,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
-import { requireDrivePerm } from "@/lib/gdrive/permissions";
+import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
 import { decryptSecret } from "@/lib/gdrive/crypto";
 import { abortResumableUpload, listDriveFiles, updateDriveFileMeta } from "@/lib/gdrive/client";
 import { escapeDriveQuery } from "@/lib/gdrive/names";
@@ -18,7 +18,7 @@ type Ctx = { params: Promise<{ id: string }> };
 export const POST = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
   const { id } = await params;
-  await requireDrivePerm(user, id, "upload");
+  const access = await requireDrivePerm(user, id, "upload");
   const body = await readJson<{ batchId?: unknown }>(req);
   const batchId = typeof body.batchId === "string" ? body.batchId.trim() : "";
   if (!batchId || batchId.length > 80) throw badRequest("Valid batchId is required");
@@ -55,17 +55,21 @@ export const POST = route<Ctx>(async (req, { params }) => {
   let filesRemoved = 0;
   let foldersRemoved = 0;
   for (const a of artifacts.filter((x) => x.kind === "FILE")) {
-    await updateDriveFileMeta(id, a.driveFileId, { trashed: true }).catch(() => {});
-    filesRemoved++;
+    const inside = await assertInsideDriveRoot(access, a.driveFileId).then(() => true, () => false);
+    if (!inside) continue;
+    const trashed = await updateDriveFileMeta(id, a.driveFileId, { trashed: true }).then(() => true, () => false);
+    if (trashed) filesRemoved++;
   }
   for (const a of artifacts.filter((x) => x.kind === "FOLDER")) {
+    const inside = await assertInsideDriveRoot(access, a.driveFileId).then(() => true, () => false);
+    if (!inside) continue;
     const children = await listDriveFiles(id, {
       q: `'${escapeDriveQuery(a.driveFileId)}' in parents and trashed = false`,
       pageSize: 1,
     }).catch(() => ({ files: [{}] }));
     if (!children.files.length) {
-      await updateDriveFileMeta(id, a.driveFileId, { trashed: true }).catch(() => {});
-      foldersRemoved++;
+      const trashed = await updateDriveFileMeta(id, a.driveFileId, { trashed: true }).then(() => true, () => false);
+      if (trashed) foldersRemoved++;
     }
   }
 

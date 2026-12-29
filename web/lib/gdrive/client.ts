@@ -208,7 +208,7 @@ export async function revokeGoogleToken(account: Pick<GoogleDriveAccount, "acces
 async function getValidAccessToken(accountId: string, forceRefresh = false): Promise<string> {
   const account = await prisma.googleDriveAccount.findUnique({ where: { id: accountId } });
   if (!account) throw new HttpError(404, "Google Drive account not found");
-  if (account.status === "DISABLED") throw new HttpError(403, "This Google Drive account is currently paused");
+  if (account.status === "DISABLED") throw new HttpError(502, "This Google Drive account is currently paused", { code: "GDRIVE_DISABLED" });
 
   const currentAccess = decryptSecret(account.accessTokenEnc, "oauth-tokens");
   if (
@@ -231,7 +231,7 @@ async function getValidAccessToken(accountId: string, forceRefresh = false): Pro
         where: { id: accountId },
         data: { status: "NEEDS_REAUTH", lastError: "Refresh token missing or could not be decrypted. Please reconnect." },
       });
-      throw new HttpError(401, "Google Drive account needs to be reconnected");
+      throw new HttpError(424, "Google Drive account needs to be reconnected", { code: "GDRIVE_NEEDS_REAUTH" });
     }
     const client = await resolveOAuthClient(account.oauthClientId);
     const res = await fetch(OAUTH_TOKEN_URL, {
@@ -261,7 +261,7 @@ async function getValidAccessToken(accountId: string, forceRefresh = false): Pro
           lastError: msg.slice(0, 500),
         },
       });
-      throw new HttpError(isInvalidGrant ? 401 : 502, isInvalidGrant ? "Google Drive authorization expired. Please reconnect." : msg);
+      throw new HttpError(isInvalidGrant ? 424 : 502, isInvalidGrant ? "Google Drive authorization expired. Please reconnect." : msg, isInvalidGrant ? { code: "GDRIVE_NEEDS_REAUTH" } : undefined);
     }
     const expiresAt = new Date(Date.now() + (data.expires_in ?? 3600) * 1000);
     await prisma.googleDriveAccount.update({
@@ -386,7 +386,7 @@ async function fetchWithRedirects(
       }
     }
     const res = await fetch(current, { ...init, headers, redirect: "manual" });
-    if (res.status >= 300 && res.status < 400) {
+    if (res.status >= 300 && res.status < 400 && res.status !== 308) {
       const loc = res.headers.get("location");
       if (!loc) return res;
       const next = new URL(loc, current).toString();
@@ -446,7 +446,9 @@ export async function gdriveFetch(
 async function throwDriveError(res: Response, fallback: string): Promise<never> {
   const json = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
   const msg = json?.error?.message || fallback;
-  const status = res.status === 404 ? 404 : res.status === 403 ? 403 : res.status === 401 ? 401 : res.status === 429 ? 429 : 502;
+  if (res.status === 401) throw new HttpError(424, msg, { code: "GDRIVE_NEEDS_REAUTH" });
+  if (res.status === 403) throw new HttpError(502, msg, { code: "GDRIVE_FORBIDDEN" });
+  const status = res.status === 404 ? 404 : res.status === 429 ? 429 : 502;
   throw new HttpError(status, msg);
 }
 
@@ -640,6 +642,7 @@ export async function uploadDriveContentSimple(
   accountId: string,
   opts: { fileId?: string; parentId?: string; name: string; mimeType: string; content: Buffer }
 ): Promise<DriveFile> {
+  const safeMime = (opts.mimeType || "application/octet-stream").replace(/[\r\n]+/g, " ").trim() || "application/octet-stream";
   if (opts.fileId) {
     if (!isValidDriveId(opts.fileId)) throw new HttpError(400, "Invalid Google Drive file ID");
     const res = await gdriveFetch(
@@ -647,7 +650,7 @@ export async function uploadDriveContentSimple(
       `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(opts.fileId)}?uploadType=media&supportsAllDrives=true&fields=${encodeURIComponent(DRIVE_FILE_FIELDS)}`,
       {
         method: "PATCH",
-        headers: { "Content-Type": opts.mimeType },
+        headers: { "Content-Type": safeMime },
         body: new Uint8Array(opts.content),
       }
     );
@@ -657,9 +660,9 @@ export async function uploadDriveContentSimple(
   }
 
   const boundary = `loom_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-  const meta = JSON.stringify({ name: opts.name, mimeType: opts.mimeType, ...(opts.parentId ? { parents: [opts.parentId] } : {}) });
+  const meta = JSON.stringify({ name: opts.name, mimeType: safeMime, ...(opts.parentId ? { parents: [opts.parentId] } : {}) });
   const preamble = Buffer.from(
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${opts.mimeType}\r\n\r\n`
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`
   );
   const epilogue = Buffer.from(`\r\n--${boundary}--`);
   const body = Buffer.concat([preamble, opts.content, epilogue]);

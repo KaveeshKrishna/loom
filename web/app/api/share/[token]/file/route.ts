@@ -18,7 +18,9 @@ async function handle(req: Request, { params }: { params: Promise<{ token: strin
   if (download && !link.allowDownload) throw forbidden("Downloads are disabled for this link");
   if (rel === root.relativePath && !req.headers.get("range")) await recordShareAccess(link.id);
   const abs = await resolveMediaPath(rel, true);
-  return sendFile(req, abs, { filename: baseName(rel), download, cacheControl: "private, no-cache" });
+  const res = await sendFile(req, abs, { filename: baseName(rel), download, cacheControl: "private, no-cache" });
+  res.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return res;
 }
 
 export const GET = route(handle);

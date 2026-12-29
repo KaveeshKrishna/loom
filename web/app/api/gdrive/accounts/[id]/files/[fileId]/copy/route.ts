@@ -15,6 +15,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
   const { id, fileId } = await params;
   const access = await requireDrivePerm(user, id, "edit");
+  await requireDrivePerm(user, id, "upload");
   await assertInsideDriveRoot(access, fileId);
 
   const body = await readJson<{ name?: unknown; parentId?: unknown }>(req);

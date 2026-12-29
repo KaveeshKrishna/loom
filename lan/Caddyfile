@@ -38,6 +38,8 @@
 		# Headers a client on the network could use to fake its address.
 		header_up -Cf-Connecting-Ip
 		header_up -X-Real-Ip
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto https
 		# Large chunk uploads stream through without buffering.
 		flush_interval -1
 		transport http {

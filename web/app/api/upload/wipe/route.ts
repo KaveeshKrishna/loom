@@ -11,8 +11,8 @@ import { wipeUploadBatch } from "@/lib/uploads";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   rateLimit(`upload-wipe|${user.id}`, 30, 60_000);
   const body = await readJson<{ batchId?: unknown; sessionIds?: unknown }>(req);
   const result = await wipeUploadBatch(user, body);

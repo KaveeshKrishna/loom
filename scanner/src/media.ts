@@ -30,6 +30,7 @@ import type { HardwareLimits } from "./hardware.js";
 
 let mediaFfmpegThreads = 1;
 let mediaNicePriority = true;
+let mediaPixelLimit = 100_000_000;
 let appliedCacheMb = -1;
 let appliedThreads = -1;
 
@@ -38,6 +39,7 @@ export function applyMediaHardware(limits: HardwareLimits) {
   if (limits.sharpCacheMb !== appliedCacheMb) {
     sharp.cache({ memory: limits.sharpCacheMb, files: 0 });
     appliedCacheMb = limits.sharpCacheMb;
+    mediaPixelLimit = limits.sharpCacheMb <= 64 ? 100_000_000 : 268_402_689;
   }
   if (limits.sharpThreads !== appliedThreads) {
     sharp.concurrency(limits.sharpThreads);
@@ -103,12 +105,15 @@ async function publish(tmp: string, rel: string) {
 }
 
 async function markHealth(fileNodeId: string, err: unknown) {
-  const text = String((err as Error)?.message ?? err);
+  const raw = String((err as Error)?.message ?? err);
+  // Skip transient OS/resource errors — don't falsely mark healthy media CORRUPT!
+  if (/ENOENT|EACCES|EPERM|EMFILE|ENFILE|ENOMEM|ENOSPC|EIO|SIGKILL|ETIMEDOUT|timeout/i.test(raw)) return;
+  const text = raw.replaceAll("/media/", "").slice(0, 1000);
   const unsupported = /unsupported|no decoding|not supported|unknown|codec|heif: Error|bad seek/i.test(text);
   await prisma.fileNode
     .update({
       where: { id: fileNodeId },
-      data: { healthStatus: unsupported ? "UNSUPPORTED" : "CORRUPT", healthError: text.slice(0, 1000) },
+      data: { healthStatus: unsupported ? "UNSUPPORTED" : "CORRUPT", healthError: text },
     })
     .catch(() => {});
 }
@@ -176,7 +181,7 @@ export async function processImage(
 
   const tmpFiles: string[] = [];
   try {
-    const base = sharp(absolutePath, { failOn: "error", limitInputPixels: 268_402_689, animated: false });
+    const base = sharp(absolutePath, { failOn: "error", limitInputPixels: mediaPixelLimit, animated: false });
     const meta = await base.metadata();
     const rotated = base.clone().rotate(); // honour EXIF orientation
 
@@ -237,8 +242,11 @@ function run(cmd: string, args: string[], timeoutMs: number): Promise<{ code: nu
       : spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    const MAX_STDOUT = 4 * 1024 * 1024;
     const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
-    proc.stdout.on("data", (d) => (stdout += d.toString()));
+    proc.stdout.on("data", (d) => {
+      if (stdout.length < MAX_STDOUT) stdout += d.toString();
+    });
     proc.stderr.on("data", (d) => (stderr = (stderr + d.toString()).slice(-4000)));
     proc.on("close", (code) => {
       clearTimeout(timer);
@@ -372,7 +380,9 @@ export async function processVideo(
   try {
     let r = await attempt(seek);
     if (r.code !== 0 || !(await stat(tmp).then((s) => s.size > 0, () => false))) r = await attempt(0);
-    if (r.code !== 0) throw new Error(`ffmpeg exited ${r.code}: ${r.stderr.trim().split("\n").slice(-2).join(" ")}`);
+    if (r.code !== 0 || !(await stat(tmp).then((s) => s.size > 0, () => false))) {
+      throw new Error(`ffmpeg exited ${r.code}: ${r.stderr.trim().split("\n").slice(-2).join(" ")}`);
+    }
     const rel = videoPosterCachePath(ci.id);
     await publish(tmp, rel);
     await prisma.thumbnail.upsert({

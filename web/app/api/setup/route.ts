@@ -20,9 +20,9 @@ export const GET = route(async () => {
 
 export const POST = route(async (req) => {
   const { name, email, password } = await readJson<Record<string, unknown>>(req);
-  if (typeof name !== "string" || !name.trim()) throw badRequest("Name, email, and password are all required.");
-  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+$/.test(email)) throw badRequest("A valid email is required.");
-  if (typeof password !== "string" || password.length < 8) throw badRequest("Password must be at least 8 characters.");
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 100) throw badRequest("Name must be 1–100 characters.");
+  if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(email)) throw badRequest("A valid email is required.");
+  if (typeof password !== "string" || password.length < 8 || password.length > 256) throw badRequest("Password must be 8–256 characters.");
 
   const hash = await hashPassword(password);
   const normalizedEmail = email.trim().toLowerCase();

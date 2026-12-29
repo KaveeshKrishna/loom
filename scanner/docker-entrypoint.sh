@@ -20,6 +20,7 @@ if [ "$(id -u)" = "0" ]; then
   cache="${LOOM_CACHE_PATH%/}"
   if [ -n "$media" ] && [ -n "$cache" ]; then
     case "$cache/" in "$media"/*) looks_like_media=1 ;; esac
+    case "$media/" in "$cache"/*) looks_like_media=1 ;; esac
   fi
 
   if [ "$looks_like_media" = "1" ]; then

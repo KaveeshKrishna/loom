@@ -59,8 +59,8 @@ export const GET = route(async () => {
 });
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const { paths } = await readJson<{ paths?: unknown }>(req);
   if (!Array.isArray(paths) || paths.length === 0) throw badRequest("No paths provided");
   const scope = await getUserScope(user);
@@ -80,8 +80,8 @@ export const POST = route(async (req) => {
 });
 
 export const DELETE = route(async () => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   const result = await emptyTrash(user, scope.acl);
   return NextResponse.json({ success: true, ...result });

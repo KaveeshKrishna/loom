@@ -36,27 +36,44 @@ export async function resolveCachePath(rawSegments: string[], acl: AclEvaluator)
   if (!acl.isOwner) {
     const ciId = contentIdFromCachePath(rel);
     if (!ciId) throw forbidden();
-    const nodes = await prisma.fileNode.findMany({
-      where: {
-        contentIdentityId: ciId,
-        ...(acl.homeRootPath
-          ? {
-              OR: [
-                { inTrash: false, relativePath: { startsWith: acl.homeRootPath + "/" } },
-                { inTrash: true, trashItem: { originalPath: { startsWith: acl.homeRootPath + "/" } } },
-              ],
-            }
-          : {}),
-      },
-      select: { relativePath: true, inTrash: true, trashItem: { select: { originalPath: true } } },
-      take: 2000,
-    });
-    if (nodes.length === 0) throw notFound();
-    const allowed = nodes.some((n) =>
-      n.inTrash
-        ? Boolean(n.trashItem?.originalPath && acl.canAccessTree(n.trashItem.originalPath))
-        : acl.canAccess(n.relativePath)
-    );
+    const allowed = await (async () => {
+      let cursor: string | undefined;
+      let sawAny = false;
+      while (true) {
+        const nodes = await prisma.fileNode.findMany({
+          where: {
+            contentIdentityId: ciId,
+            ...(acl.homeRootPath
+              ? {
+                  OR: [
+                    { inTrash: false, relativePath: { startsWith: acl.homeRootPath + "/" } },
+                    { inTrash: true, trashItem: { originalPath: { startsWith: acl.homeRootPath + "/" } } },
+                  ],
+                }
+              : {}),
+          },
+          select: { id: true, relativePath: true, inTrash: true, trashItem: { select: { originalPath: true } } },
+          orderBy: { id: "asc" },
+          take: 500,
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        });
+        if (nodes.length === 0) break;
+        sawAny = true;
+        if (
+          nodes.some((n) =>
+            n.inTrash
+              ? Boolean(n.trashItem?.originalPath && acl.canAccessTree(n.trashItem.originalPath))
+              : acl.canAccess(n.relativePath)
+          )
+        ) {
+          return true;
+        }
+        if (nodes.length < 500) break;
+        cursor = nodes[nodes.length - 1].id;
+      }
+      if (!sawAny) throw notFound();
+      return false;
+    })();
     if (!allowed) throw forbidden();
   }
   return abs;

@@ -57,12 +57,13 @@ confirm() {
 }
 
 # Set KEY=value in .env: replaces the existing line in place, or appends it.
-# Values are simple (paths, numbers, addresses) — no quoting is applied.
+# Values are passed via ENVIRON so special characters (&, \, newlines) stay safe.
 env_set() {
   local key="$1" value="$2" tmp
   [ -f .env ] || fail "No .env found. Run ./scripts/install.sh first."
   tmp="$(mktemp .env.XXXXXX)"
-  awk -v k="$key" -v v="$value" '
+  LOOM_ENV_KEY="$key" LOOM_ENV_VAL="$value" awk '
+    BEGIN { k = ENVIRON["LOOM_ENV_KEY"]; v = ENVIRON["LOOM_ENV_VAL"] }
     index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next }
     { print }
     END { if (!done) print k "=" v }

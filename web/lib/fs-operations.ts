@@ -8,7 +8,15 @@ let initialized = false;
  * This should be called at application startup or before any FS operation.
  */
 export async function initFs() {
-  if (initialized) return;
+  if (initialized) {
+    // Re-check cheaply in case an external drive was remounted/swapped at runtime.
+    const [tOk, uOk] = await Promise.all([
+      fs.access(TRASH_DIR).then(() => true, () => false),
+      fs.access(UPLOAD_TEMP_DIR).then(() => true, () => false),
+    ]);
+    if (tOk && uOk) return;
+    initialized = false;
+  }
 
   try {
     // We don't create MEDIA_ROOT; it must be mounted by the OS.

@@ -3,8 +3,8 @@
  * its content identity, then generate whatever derived media is missing.
  * Used by PROCESS_FILE jobs (after uploads/edits) and INDEX_FILE jobs.
  */
-import { lstat } from "fs/promises";
-import { join, extname, basename } from "path";
+import { lstat, realpath } from "fs/promises";
+import { join, resolve, sep, extname, basename } from "path";
 import mime from "mime-types";
 import {
   prisma,
@@ -69,11 +69,16 @@ export async function processNodeById(fileNodeId: string, force = false): Promis
 }
 
 /** Legacy INDEX_FILE: index one path (creating its row if needed), then process it. */
-export async function indexAndProcessPath(rel: string): Promise<void> {
-  if (isInternal(rel)) return;
-  const abs = join(MEDIA_ROOT, rel);
+export async function indexAndProcessPath(relInput: string): Promise<void> {
+  const rel = relInput.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!rel || rel.includes("\0") || rel.split("/").some((s) => s === "..") || isInternal(rel)) return;
+  const mediaReal = await realpath(MEDIA_ROOT).catch(() => resolve(MEDIA_ROOT));
+  const abs = resolve(MEDIA_ROOT, rel);
+  if (!abs.startsWith(resolve(MEDIA_ROOT) + sep)) return;
   const st = await lstat(abs);
   if (st.isSymbolicLink() || !st.isFile()) return;
+  const realAbs = await realpath(abs);
+  if (!realAbs.startsWith(mediaReal + sep)) return;
   const data = {
     name: basename(rel),
     parentPath: parentOf(rel),

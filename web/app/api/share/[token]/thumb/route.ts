@@ -18,5 +18,7 @@ export const GET = route<{ params: Promise<{ token: string }> }>(async (req, { p
   if (!cp) throw notFound();
   const abs = path.join(CACHE_ROOT, cp);
   if (!abs.startsWith(CACHE_ROOT + path.sep)) throw notFound();
-  return sendFile(req, abs, { filename: path.basename(cp), cacheControl: "private, max-age=3600" });
+  const res = await sendFile(req, abs, { filename: path.basename(cp), cacheControl: "private, max-age=3600" });
+  res.headers.set("X-Robots-Tag", "noindex, nofollow");
+  return res;
 });

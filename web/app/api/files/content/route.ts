@@ -52,8 +52,8 @@ export const GET = route(async (req) => {
 });
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
   const body = await readJson<{ parentPath?: string; name?: string; content?: string }>(req);
@@ -91,8 +91,8 @@ export const POST = route(async (req) => {
 });
 
 export const PUT = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   if (!scope.canWrite) throw forbidden("Write permission is disabled for your account");
   const body = await readJson<{ path?: string; content?: unknown; baseVersion?: string }>(req);

@@ -12,8 +12,8 @@ import { makeDirectory, type MkdirIfExists } from "@/lib/file-ops";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 
 export const POST = route(async (req) => {
-  await assertMediaWriteAllowed();
   const user = await requireUser();
+  await assertMediaWriteAllowed();
   const scope = await getUserScope(user);
   const { parentPath, name, ifExists, batchId } = await readJson<{
     parentPath?: string;

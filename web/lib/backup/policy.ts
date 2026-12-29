@@ -153,7 +153,54 @@ export function isInsideQuietHours(now: Date, start?: string | null, end?: strin
   return a < b ? cur >= a && cur < b : cur >= a || cur < b;
 }
 
-/** Compute next run timestamp for a policy (`MANUAL` returns null). */
+function matchCronField(field: string, value: number, min: number, max: number, allowSeven = false): boolean {
+  if (field === "*") return true;
+  for (const part of field.split(",")) {
+    const [range, stepStr] = part.split("/");
+    const step = stepStr ? parseInt(stepStr, 10) : 1;
+    if (!Number.isInteger(step) || step <= 0) return false;
+    if (range === "*") {
+      if ((value - min) % step === 0) return true;
+      continue;
+    }
+    const [loS, hiS] = range.split("-");
+    const lo = parseInt(loS, 10);
+    const hi = hiS !== undefined ? parseInt(hiS, 10) : lo;
+    if (!Number.isInteger(lo) || !Number.isInteger(hi)) return false;
+    const normLo = allowSeven && lo === 7 ? 0 : lo;
+    const normHi = allowSeven && hi === 7 ? 0 : hi;
+    if (normLo <= normHi) {
+      if (value >= Math.max(min, normLo) && value <= Math.min(max, normHi) && (value - normLo) % step === 0) return true;
+    } else if (allowSeven && hi === 7 && lo <= 6) {
+      // e.g. 5-7 covers Fri, Sat, Sun
+      if ((value >= lo && value <= 6 && (value - lo) % step === 0) || value === 0) return true;
+    }
+  }
+  return false;
+}
+
+export function isValidCronExpr(expr: string): boolean {
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5) return false;
+  const specs: [number, number][] = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+  for (let i = 0; i < 5; i++) {
+    for (const part of fields[i].split(",")) {
+      if (!part) return false;
+      const [range, stepStr] = part.split("/");
+      if (stepStr !== undefined && !/^[1-9]\d*$/.test(stepStr)) return false;
+      if (range === "*") continue;
+      if (!/^\d+(-\d+)?$/.test(range)) return false;
+      const [loS, hiS] = range.split("-");
+      const lo = Number(loS);
+      const hi = hiS !== undefined ? Number(hiS) : lo;
+      const [min, max] = specs[i];
+      if (lo < min || hi > max || lo > hi) return false;
+    }
+  }
+  return true;
+}
+
+/** Compute next run timestamp for a policy (`MANUAL` returns null; impossible cron returns null). */
 export function computeNextRunAt(
   scheduleMode: "MANUAL" | "INTERVAL" | "CRON",
   opts: { intervalHours?: number | null; cronExpr?: string | null; from?: Date }
@@ -164,43 +211,39 @@ export function computeNextRunAt(
     const hrs = Math.max(1, Math.min(24 * 365, opts.intervalHours ?? 24));
     return new Date(base.getTime() + hrs * 3_600_000);
   }
-  // Minimal 5-field cron evaluator (minute hour dom month dow), searches forward up to 366 days.
   const expr = (opts.cronExpr ?? "").trim();
+  if (!isValidCronExpr(expr)) return null;
   const fields = expr.split(/\s+/);
-  if (fields.length !== 5) return new Date(base.getTime() + 24 * 3_600_000);
-
-  const matchField = (field: string, value: number, min: number, max: number): boolean => {
-    if (field === "*") return true;
-    for (const part of field.split(",")) {
-      const [range, stepStr] = part.split("/");
-      const step = stepStr ? Math.max(1, parseInt(stepStr, 10) || 1) : 1;
-      if (range === "*") {
-        if ((value - min) % step === 0) return true;
-        continue;
-      }
-      const [loS, hiS] = range.split("-");
-      const lo = parseInt(loS, 10);
-      const hi = hiS !== undefined ? parseInt(hiS, 10) : lo;
-      if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
-      if (value >= Math.max(min, lo) && value <= Math.min(max, hi) && (value - lo) % step === 0) return true;
-    }
-    return false;
-  };
+  const domWild = fields[2] === "*";
+  const dowWild = fields[4] === "*";
 
   const cand = new Date(base.getTime() + 60_000);
   cand.setUTCSeconds(0, 0);
-  const limit = base.getTime() + 366 * 86_400_000;
+  // Search up to 8 years (handles Feb 29 leap years!) using day jumps for impossible dates.
+  const limit = base.getTime() + 8 * 366 * 86_400_000;
   while (cand.getTime() <= limit) {
-    if (
-      matchField(fields[3], cand.getUTCMonth() + 1, 1, 12) &&
-      matchField(fields[2], cand.getUTCDate(), 1, 31) &&
-      matchField(fields[4], cand.getUTCDay(), 0, 6) &&
-      matchField(fields[1], cand.getUTCHours(), 0, 23) &&
-      matchField(fields[0], cand.getUTCMinutes(), 0, 59)
-    ) {
-      return cand;
+    if (!matchCronField(fields[3], cand.getUTCMonth() + 1, 1, 12)) {
+      cand.setUTCMonth(cand.getUTCMonth() + 1, 1);
+      cand.setUTCHours(0, 0, 0, 0);
+      continue;
     }
-    cand.setUTCMinutes(cand.getUTCMinutes() + 1);
+    const domOk = matchCronField(fields[2], cand.getUTCDate(), 1, 31);
+    const dowOk = matchCronField(fields[4], cand.getUTCDay(), 0, 6, true);
+    const dayOk = domWild || dowWild ? domOk && dowOk : domOk || dowOk;
+    if (!dayOk) {
+      cand.setUTCDate(cand.getUTCDate() + 1);
+      cand.setUTCHours(0, 0, 0, 0);
+      continue;
+    }
+    if (!matchCronField(fields[1], cand.getUTCHours(), 0, 23)) {
+      cand.setUTCHours(cand.getUTCHours() + 1, 0, 0, 0);
+      continue;
+    }
+    if (!matchCronField(fields[0], cand.getUTCMinutes(), 0, 59)) {
+      cand.setUTCMinutes(cand.getUTCMinutes() + 1, 0, 0);
+      continue;
+    }
+    return cand;
   }
-  return new Date(base.getTime() + 24 * 3_600_000);
+  return null;
 }

@@ -113,7 +113,9 @@ export const GET = route<Ctx>(async (req, { params }) => {
       "Cross-Origin-Resource-Policy": "same-origin",
       "Cache-Control": "private, no-store",
       "X-Loom-Encrypted": "lmenc01",
-      "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
+      ...(outMime !== "application/pdf" || disp === "attachment"
+        ? { "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox" }
+        : {}),
     };
 
     const rangeHdr = req.headers.get("range");

@@ -111,23 +111,34 @@ async function isUnlocked(link: Pick<ShareLink, "id">): Promise<boolean> {
 
 // ─── rate limiting for password attempts ─────────────────────────────────────
 
+const MAX_SHARE_ATTEMPTS = 5_000;
 const g = globalThis as unknown as { __loomShareAttempts?: Map<string, { n: number; reset: number }> };
 const attempts = (g.__loomShareAttempts ??= new Map());
 
-export function checkUnlockRate(ip: string, linkId: string) {
-  const k = `${ip}|${linkId}`;
-  const now = Date.now();
-  if (attempts.size > 5_000) {
-    for (const [entryKey, v] of attempts) {
-      if (v.reset < now) attempts.delete(entryKey);
-    }
-  }
-  const cur = attempts.get(k);
+function bumpAttempt(key: string, max: number, windowMs: number, now: number) {
+  const cur = attempts.get(key);
   if (!cur || cur.reset < now) {
-    attempts.set(k, { n: 1, reset: now + 10 * 60_000 });
+    if (attempts.size >= MAX_SHARE_ATTEMPTS) {
+      for (const [entryKey, v] of attempts) {
+        if (v.reset < now) attempts.delete(entryKey);
+      }
+      while (attempts.size >= MAX_SHARE_ATTEMPTS) {
+        const oldest = attempts.keys().next().value;
+        if (oldest === undefined) break;
+        attempts.delete(oldest);
+      }
+    }
+    attempts.set(key, { n: 1, reset: now + windowMs });
     return;
   }
-  if (++cur.n > 10) throw new HttpError(429, "Too many attempts. Try again in a few minutes.");
+  if (++cur.n > max) throw new HttpError(429, "Too many attempts. Try again in a few minutes.");
+}
+
+export function checkUnlockRate(ip: string, linkId: string) {
+  const now = Date.now();
+  bumpAttempt(`${ip}|${linkId}`, 10, 10 * 60_000, now);
+  // Global per-link ceiling stops distributed brute-force attempts across spoofed/rotating IPs.
+  bumpAttempt(`link|${linkId}`, 60, 10 * 60_000, now);
 }
 
 export async function verifySharePassword(link: ShareLink, password: string): Promise<boolean> {

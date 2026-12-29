@@ -94,10 +94,28 @@ export const PUT = route<Ctx>(async (req, { params }) => {
   const plainOffset = offsetParam == null ? (decoded.enc ? encOffsetToPlainOffset(Number(s.received), decoded.enc.rawSize) : Number(s.received)) : parseInt(offsetParam, 10);
   if (!Number.isFinite(plainOffset) || plainOffset < 0) throw badRequest("Invalid offset");
 
-  const plainBuf = Buffer.from(await req.arrayBuffer());
-  if (plainBuf.length > MAX_CHUNK_BODY_BYTES) {
-    throw badRequest(`Upload chunk exceeds ${Math.round(MAX_CHUNK_BODY_BYTES / 1024 ** 2)} MiB limit`);
-  }
+  const plainBuf = await (async () => {
+    if (!req.body) return Buffer.alloc(0);
+    const reader = req.body.getReader();
+    const parts: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > MAX_CHUNK_BODY_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw badRequest(`Upload chunk exceeds ${Math.round(MAX_CHUNK_BODY_BYTES / 1024 ** 2)} MiB limit`);
+        }
+        parts.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(parts, total);
+  })();
   const totalEnc = Number(s.size);
 
   let uploadData: Buffer = plainBuf;

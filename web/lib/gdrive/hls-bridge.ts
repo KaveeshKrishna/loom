@@ -26,12 +26,15 @@ import { HLS_PROFILE } from "../hls-manager";
 import { isValidDriveId } from "./names";
 import { isLmencName } from "./e2e-file";
 
+import { HttpError } from "../http-errors";
+
 const SEGMENT_DURATION = 6;
 const IDLE_GRACE_MS = 20_000;
 const SEGMENT_WAIT_MS = 30_000;
 const SEGMENT_POLL_MS = 180;
 const JOIN_LOOKAHEAD = 4;
-const MAX_TRANSCODES = Math.max(1, parseInt(process.env.LOOM_MAX_TRANSCODES ?? "2", 10) || 2);
+const FORMAT_WHITELIST = "mov,matroska,avi,mpeg,mpegts,flv,asf,ogg,webm";
+const MAX_TRANSCODES_ENV = Math.max(1, parseInt(process.env.LOOM_MAX_TRANSCODES ?? "2", 10) || 2);
 
 interface BridgeTarget {
   accountId: string;
@@ -76,7 +79,7 @@ async function ensureLoopbackProxy(): Promise<{ port: number; register: (account
           return;
         }
         const ctrl = new AbortController();
-        req.on("close", () => ctrl.abort());
+        res.on("close", () => ctrl.abort());
         const range = typeof req.headers.range === "string" ? req.headers.range : undefined;
         const upstream = await streamDriveMedia(target.accountId, target.fileId, { range, signal: ctrl.signal });
         const headers: Record<string, string> = {};
@@ -198,7 +201,7 @@ export async function probeDriveVideo(accountId: string, fileId: string): Promis
     const out = await new Promise<string>((resolve, reject) => {
       const p = spawn(
         "ffprobe",
-        ["-nostdin", "-protocol_whitelist", "http,tcp", "-max_redirects", "0", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", url],
+        ["-nostdin", "-protocol_whitelist", "http,tcp", "-format_whitelist", FORMAT_WHITELIST, "-max_redirects", "0", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", url],
         { stdio: ["ignore", "pipe", "pipe"] }
       );
       let buf = "";
@@ -285,32 +288,38 @@ async function isSegmentValid(dir: string, name: string): Promise<boolean> {
   return stat(path.join(dir, name)).then((s) => s.size > 0, () => false);
 }
 
-function stopLruIfNeeded() {
+function countActiveTranscodes(): number {
   let active = 0;
-  let victim: DriveHlsJob | null = null;
   for (const j of activeJobs.values()) {
-    if (!j.process) continue;
-    active++;
-    if (!victim || j.lastActivityAt < victim.lastActivityAt) victim = j;
+    if (j.process) active++;
   }
-  if (active >= MAX_TRANSCODES && victim?.process) {
-    victim.process.kill("SIGTERM");
-  }
+  return active;
 }
 
 export async function getDriveHlsAsset(
   accountId: string,
   fileId: string,
   assetName: string
-): Promise<{ filePath: string; contentType: string } | null> {
+): Promise<{ filePath: string; contentType: string; size: number } | null> {
   const isInit = assetName === "init.mp4";
-  const segMatch = /^segment_(\d+)\.m4s$/.exec(assetName);
+  const segMatch = /^segment_(\d{3,6})\.m4s$/.exec(assetName);
   if (!isInit && !segMatch) return null;
+  const segIndex = segMatch ? parseInt(segMatch[1], 10) : 0;
+  if (segMatch) {
+    const canonical = `segment_${String(segIndex).padStart(Math.max(3, String(segIndex).length), "0")}.m4s`;
+    if (assetName !== canonical) return null;
+  }
 
   const meta = await prisma.gDriveMediaMeta.findUnique({
     where: { driveAccountId_fileId: { driveAccountId: accountId, fileId } },
   });
-  const versionKey = meta?.versionKey ?? (await probeDriveVideo(accountId, fileId)).versionKey;
+  const probe = meta?.versionKey && meta.durationSeconds != null ? null : await probeDriveVideo(accountId, fileId);
+  const versionKey = meta?.versionKey ?? probe!.versionKey;
+  const durationSeconds = meta?.durationSeconds ?? probe?.durationSeconds ?? null;
+  if (segMatch && durationSeconds != null && Number.isFinite(durationSeconds) && durationSeconds > 0) {
+    const maxIndex = Math.max(0, Math.ceil(durationSeconds / SEGMENT_DURATION) - 1);
+    if (segIndex > maxIndex) return null;
+  }
   const dir = cacheDirFor(accountId, fileId, versionKey);
   await mkdir(dir, { recursive: true });
 
@@ -322,11 +331,11 @@ export async function getDriveHlsAsset(
     .catch(() => {});
 
   const targetPath = path.join(dir, assetName);
-  if (await isSegmentValid(dir, assetName)) {
-    return { filePath: targetPath, contentType: isInit ? "video/mp4" : "video/iso.segment" };
+  const existingStat = await stat(targetPath).catch(() => null);
+  if (existingStat && existingStat.size > 0) {
+    return { filePath: targetPath, contentType: isInit ? "video/mp4" : "video/iso.segment", size: existingStat.size };
   }
 
-  const segIndex = segMatch ? parseInt(segMatch[1], 10) : 0;
   const jobPrefix = `${accountId}:${fileId}:${versionKey}:`;
   let job: DriveHlsJob | undefined;
   for (const j of activeJobs.values()) {
@@ -341,10 +350,13 @@ export async function getDriveHlsAsset(
   }
 
   if (!job) {
-    stopLruIfNeeded();
+    const hw = await getHardwareReport().catch(() => null);
+    const maxTranscodes = Math.max(1, hw?.limits?.maxTranscodes ?? MAX_TRANSCODES_ENV);
+    if (countActiveTranscodes() >= maxTranscodes) {
+      throw new HttpError(503, "Transcoder busy. Please retry in a moment.", { retryAfter: 2 });
+    }
     const proxy = await ensureLoopbackProxy();
     const { token, url } = proxy.register(accountId, fileId, 60 * 60_000);
-    const hw = await getHardwareReport().catch(() => null);
     const threads = Math.max(1, hw?.limits?.ffmpegThreads ?? 2);
     const startSec = segIndex * SEGMENT_DURATION;
     const initName = `init_r${segIndex}.mp4`;
@@ -354,6 +366,8 @@ export async function getDriveHlsAsset(
       "-nostdin",
       "-protocol_whitelist",
       "http,tcp",
+      "-format_whitelist",
+      FORMAT_WHITELIST,
       "-max_redirects",
       "0",
       "-hide_banner",
@@ -456,12 +470,17 @@ export async function getDriveHlsAsset(
         if (candidate !== "init.mp4") {
           await rename(path.join(dir, candidate), path.join(dir, "init.mp4")).catch(() => {});
         }
-        return { filePath: path.join(dir, "init.mp4"), contentType: "video/mp4" };
+        const initPath = path.join(dir, "init.mp4");
+        const st = await stat(initPath).catch(() => null);
+        if (st && st.size > 0) return { filePath: initPath, contentType: "video/mp4", size: st.size };
       }
-    } else if (await isSegmentValid(dir, assetName)) {
-      if (job.frontier < segIndex) job.frontier = segIndex;
-      job.lastActivityAt = Date.now();
-      return { filePath: targetPath, contentType: "video/iso.segment" };
+    } else {
+      const st = await stat(targetPath).catch(() => null);
+      if (st && st.size > 0) {
+        if (job.frontier < segIndex) job.frontier = segIndex;
+        job.lastActivityAt = Date.now();
+        return { filePath: targetPath, contentType: "video/iso.segment", size: st.size };
+      }
     }
     if (!job.process) break;
     await new Promise((r) => setTimeout(r, SEGMENT_POLL_MS));

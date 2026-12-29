@@ -18,6 +18,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="backups/loom-$STAMP.sql.gz"
 n=1
 while [ -e "$OUT" ]; do OUT="backups/loom-$STAMP-$n.sql.gz"; n=$((n + 1)); done
+trap 'rm -f "$OUT.partial"' EXIT
 
 # The database container must be running to take a dump.
 if [ -z "$($COMPOSE ps -q postgres 2>/dev/null)" ] || ! wait_healthy postgres 5; then
@@ -26,6 +27,7 @@ if [ -z "$($COMPOSE ps -q postgres 2>/dev/null)" ] || ! wait_healthy postgres 5;
   wait_healthy postgres 90 || fail "The database container didn't become healthy. Check: $COMPOSE logs postgres"
 fi
 
+umask 077
 $COMPOSE exec -T postgres pg_dump -U loom -d loom --no-owner | gzip -c > "$OUT.partial"
 
 # Verify: valid gzip, non-trivial size, and pg_dump's completion marker.
@@ -37,11 +39,13 @@ fi
 mv "$OUT.partial" "$OUT"
 chmod 600 "$OUT" 2>/dev/null || true
 
-KEEP="${LOOM_KEEP_BACKUPS:-$(env_get LOOM_KEEP_BACKUPS)}"
-KEEP="${KEEP:-10}"
-case "$KEEP" in *[!0-9]*|""|0) KEEP=10 ;; esac
-# shellcheck disable=SC2012
-ls -1t backups/loom-*.sql.gz 2>/dev/null | tail -n +"$((KEEP + 1))" | while read -r old; do rm -f "$old"; done
+if [ "${SKIP_ROTATE:-0}" != "1" ]; then
+  KEEP="${LOOM_KEEP_BACKUPS:-$(env_get LOOM_KEEP_BACKUPS)}"
+  KEEP="${KEEP:-10}"
+  case "$KEEP" in *[!0-9]*|""|0) KEEP=10 ;; esac
+  # shellcheck disable=SC2012
+  ls -1t backups/loom-*.sql.gz 2>/dev/null | tail -n +"$((KEEP + 1))" | while read -r old; do rm -f "$old"; done
+fi
 
 echo "Database backed up to $OUT ($(du -h "$OUT" | cut -f1))"
 echo "$OUT"

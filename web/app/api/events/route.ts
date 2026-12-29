@@ -48,6 +48,14 @@ export const GET = route(async (req) => {
           }
           return;
         }
+        if (user.deviceId && ev.dirs?.includes("__devices__") && (!ev.userId || ev.userId === currentScope.userId)) {
+          void prisma.device
+            .findUnique({ where: { id: user.deviceId }, select: { id: true } })
+            .then((d) => {
+              if (!d) cleanup();
+            })
+            .catch(() => {});
+        }
         const filtered = filterEventForScope(ev, currentScope);
         if (!filtered) return;
         send(`data: ${JSON.stringify(filtered)}\n\n`);
@@ -63,7 +71,11 @@ export const GET = route(async (req) => {
           /* already closed */
         }
       };
-      req.signal.addEventListener("abort", () => cleanup());
+      if (req.signal.aborted) {
+        cleanup();
+        return;
+      }
+      req.signal.addEventListener("abort", () => cleanup(), { once: true });
       send(`retry: 5000\n: connected\n\n`);
     },
     cancel() {
