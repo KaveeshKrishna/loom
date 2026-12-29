@@ -113,6 +113,11 @@ export function Onboarding() {
               />
               <span className="mt-1 block text-xs text-[hsl(var(--muted-foreground))]">Shown in Loom under Devices.</span>
             </label>
+            {url.trim().toLowerCase().startsWith("http://") && (
+              <p role="note" className="rounded-md border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning)/0.1)] px-3 py-2 text-xs text-[hsl(var(--warning))]">
+                Unencrypted HTTP — only allowed for localhost or private home-network addresses. Use HTTPS on untrusted networks.
+              </p>
+            )}
             {error && (
               <p role="alert" className="text-[13px] text-[hsl(var(--danger))]">
                 {error}

@@ -38,6 +38,7 @@ export interface Batch {
   paused: boolean;
   createdAt: number;
   finishedAt: number | null;
+  activeMs?: number;
   filesTotal: number;
   filesDone: number;
   filesFailed: number;

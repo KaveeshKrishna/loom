@@ -34,6 +34,13 @@ export function Destination() {
 
   const open = useCallback(async (p: string, fallbackToRoot = false) => {
     const seq = ++openSeq.current;
+    if (p.startsWith("gdrive://")) {
+      setListing({ path: p, folders: [], canWrite: true });
+      setPath(p);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {

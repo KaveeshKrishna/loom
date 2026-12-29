@@ -193,9 +193,11 @@ class LoomWeb(
     }
 
     private inner class Client : WebViewClient() {
+        private fun redactUrl(raw: String): String = raw.substringBefore('?').substringBefore('#')
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
-            if (request.isForMainFrame) android.util.Log.i("LoomPage", "navigate ${if (request.isRedirect) "(redirect) " else ""}${url.substringBefore("?t=")}")
+            if (request.isForMainFrame) android.util.Log.i("LoomPage", "navigate ${if (request.isRedirect) "(redirect) " else ""}${redactUrl(url)}")
             if (isSameOrigin(url)) return false
             if (url.startsWith("loom://")) return true
             openOutside(url)
@@ -204,25 +206,26 @@ class LoomWeb(
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             loading.value = true
-            android.util.Log.i("LoomPage", "start ${url.substringBefore("?t=")}")
+            android.util.Log.i("LoomPage", "start ${redactUrl(url)}")
             bridge.pageStarted()
             // Loom asks to sign in: the device token does that.
             val path = Uri.parse(url).path.orEmpty()
             if (!pairing && isSameOrigin(url) && path == "/login") {
-                val next = Uri.parse(url).getQueryParameter("next") ?: "/files"
+                val rawNext = Uri.parse(url).getQueryParameter("next")
+                val next = if (rawNext != null && Regex("^/(?![/\\\\])").containsMatchIn(rawNext)) rawNext else "/files"
                 webLogin("$server$next")
             }
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            android.util.Log.i("LoomPage", "loaded $url")
+            android.util.Log.i("LoomPage", "loaded ${redactUrl(url)}")
             if (BuildConfig.DEBUG) view.evaluateJavascript(DIAGNOSE, null)
             loading.value = false
             if (isSameOrigin(url) && !url.contains("/login") && !pairing) lastUrl = url
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            android.util.Log.w("LoomPage", "error ${error.errorCode} ${error.description} for ${request.url}")
+            android.util.Log.w("LoomPage", "error ${error.errorCode} ${error.description} for ${redactUrl(request.url.toString())}")
             if (request.isForMainFrame) failed(request.url.toString())
         }
 

@@ -169,6 +169,7 @@ pub struct BatchView {
     pub paused: bool,
     pub created_at: i64,
     pub finished_at: Option<i64>,
+    pub active_ms: i64,
     pub files_total: i64,
     pub files_done: i64,
     pub files_failed: i64,

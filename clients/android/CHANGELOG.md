@@ -1,5 +1,11 @@
 # Loom for Android: changes
 
+## 1.7.0
+
+- **Transfer durations & memory-safe streaming:** Tracks wall-clock `activeMs` (excluding paused/waiting time) in SQLite and shows `Took ...` on completed Transfers cards and completion notifications. Streams upload chunks over 4 MiB in 256 KiB slices instead of buffering up to 95 MB in heap.
+- **Google Drive partial `308` retry & wipe parity:** Fixes buffer/offset corruption on partial HTTP `308` recovery, parses Drive wipe outcomes accurately (`filesRemoved`/`foldersRemoved`/`sessionsAborted`), validates `Content-Range` starts, bounds `416` retries, slices speed-limiter bursts accurately, and resumes on cancel-dialog dismiss.
+- **Security hardening:** Restricts `ShareActivity`, `AndroidFiles.copyIn`, and drag-and-drop strictly to `content://` URIs; replaces global `usesCleartextTraffic="true"` with HTTPS-only `network_security_config.xml` (debug allows `10.0.2.2`/`127.0.0.1`); enforces HTTPS on `setLan`; redacts query strings from WebView logs and validates `next` redirects; fails closed in `Updates.sameSigner()`; strips bidi filename characters; and fixes the `signOutLocally()` DB-deletion race while wiping `incoming/`, `partial/`, and `WebStorage`.
+
 ## 1.6.2
 
 - **Encrypted `.lmenc` downloads save with original filename, extension & MIME type:** Parses RFC 5987 `Content-Disposition` headers (`filename*=UTF-8''...` / `filename="..."`, path-traversal & FAT/exFAT-reserved-name sanitized) on Google Drive downloads and WebView download events while keeping `.part` resume files stable, sets `MediaStore` `MIME_TYPE` from the decrypted extension, updates Transfers batch/item titles to the decrypted filename immediately, trusts decrypted `Content-Range`/`Content-Length` sizes, and clearly shows **Decrypting & downloading** / **Decrypting** / **Decrypted** states.

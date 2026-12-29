@@ -761,7 +761,7 @@ async fn network_speed_test_returns_valid_metrics() {
     let (token, _, _) = pair(&base).await;
     let tmp = tempfile::tempdir().unwrap();
     let e = engine_at(&base, &token, &tmp.path().join("q.db"), settings()).await;
-    let report = e.api().network_test().await.unwrap();
+    let report = e.api().network_test(true).await.unwrap();
     assert!(report.internet_latency_ms.is_some());
     assert!(report.download_mbps > 0.0);
     assert!(report.upload_mbps > 0.0);

@@ -211,7 +211,11 @@ class Api(config: ServerConfig, private val userAgent: String) {
 
     /** Use (or stop using) a LAN address. Takes effect after the next probe. */
     fun setLan(l: LanConfig?) {
-        lan = l?.let { (it.url.toHttpUrlOrNull() ?: throw LoomException.Permanent("Bad LAN address")) to lanClient(it.caPem) }
+        lan = l?.let {
+            val parsed = it.url.toHttpUrlOrNull() ?: throw LoomException.Permanent("Bad LAN address")
+            if (!parsed.isHttps) throw LoomException.Permanent("LAN address must use HTTPS")
+            parsed to lanClient(it.caPem)
+        }
         cfg = cfg.copy(lan = l)
         lanOk.set(false)
         lanProbedAt.set(0)
@@ -642,7 +646,7 @@ class Api(config: ServerConfig, private val userAgent: String) {
                         val k = pair.substringBefore('=')
                         val v = pair.substringAfter('=', "")
                         if (k == "exportMime" && v.isNotEmpty()) {
-                            val decoded = java.net.URLDecoder.decode(v, "UTF-8")
+                            val decoded = java.net.URLDecoder.decode(v.replace("+", "%2B"), "UTF-8")
                             sb.append("&exportMime=").append(q(decoded))
                         }
                     }

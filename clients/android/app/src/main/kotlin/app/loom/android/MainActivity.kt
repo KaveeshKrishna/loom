@@ -496,7 +496,7 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
             DropHelper.Options.Builder().setHighlightColor(getColor(R.color.loom_blue)).setHighlightCornerRadiusPx(0).build(),
         ) { _, payload ->
             val clip = payload.clip
-            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.filter { it.scheme == "content" }
             val loc = location
             when {
                 uris.isEmpty() -> return@configureView payload

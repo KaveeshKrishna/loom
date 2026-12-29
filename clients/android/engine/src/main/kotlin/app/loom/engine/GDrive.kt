@@ -161,6 +161,7 @@ internal class GDriveUploader(
                     return item.remotePath
                 }
             } else {
+                var offsetResets = 0
                 while (offset < item.size) {
                     if (c.stop.stopped) throw Stopped()
                     val take = minOf(chunkSize, item.size - offset).toInt()
@@ -187,6 +188,7 @@ internal class GDriveUploader(
                             c.meter.moved(item.batchId, (offset - prev).coerceAtLeast(0L))
                             onProgress(offset)
                             sent = true
+                            offsetResets = 0
                             break
                         } catch (e: CancellationException) {
                             throw e
@@ -208,12 +210,28 @@ internal class GDriveUploader(
                                     return item.remotePath
                                 }
                                 if (probe.received >= offset + take) {
-                                    offset = probe.received
+                                    val prev = offset
+                                    offset = probe.received.coerceAtMost(item.size)
+                                    c.meter.moved(item.batchId, (offset - prev).coerceAtLeast(0L))
+                                    onProgress(offset)
+                                    sent = true
+                                    offsetResets = 0
+                                    break
+                                }
+                                if (probe.received != offset) {
+                                    offsetResets++
+                                    if (offsetResets > 8) {
+                                        throw LoomException.Transient("Upload server kept resetting offset")
+                                    }
+                                    val prev = offset
+                                    offset = probe.received.coerceAtMost(item.size)
+                                    if (offset > prev) {
+                                        c.meter.moved(item.batchId, offset - prev)
+                                    }
                                     onProgress(offset)
                                     sent = true
                                     break
                                 }
-                                offset = probe.received
                             }
                         }
                     }
@@ -283,9 +301,8 @@ suspend fun Api.gdriveAbortSession(accountId: String, sessionId: String) {
     runCatching { jsonCallPublic("DELETE", "/api/gdrive/accounts/$accountId/upload/sessions/$sessionId") }
 }
 
-suspend fun Api.gdriveWipeBatch(accountId: String, batchId: String) {
-    jsonCallPublic("POST", "/api/gdrive/accounts/$accountId/upload/wipe", buildJsonObject { put("batchId", JsonPrimitive(batchId)) })
-}
+suspend fun Api.gdriveWipeBatch(accountId: String, batchId: String): kotlinx.serialization.json.JsonObject =
+    jsonCallPublic("POST", "/api/gdrive/accounts/$accountId/upload/wipe", buildJsonObject { put("batchId", JsonPrimitive(batchId)) }).jsonObject
 
 suspend fun Api.gdriveMkdir(accountId: String, parentId: String, name: String, batchId: String? = null): String {
     val body = buildJsonObject {

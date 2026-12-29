@@ -137,7 +137,11 @@ fn is_hidden_system(_m: &std::fs::Metadata) -> bool {
 
 /// A name that's valid on Windows (Loom runs on Linux, where `a:b?.txt` is fine).
 pub fn safe_local_name(name: &str) -> String {
-    let mut s: String = name.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c }).collect();
+    let mut s: String = name
+        .chars()
+        .filter(|c| !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 32 { '_' } else { c })
+        .collect();
     while s.ends_with('.') || s.ends_with(' ') {
         s.pop();
     }

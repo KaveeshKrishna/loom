@@ -81,7 +81,10 @@ pub fn reload_main(a: &AppRef, path: Option<String>) {
         // Sign the window in with this device (reuses its session if it has one).
         let url = match a.engine().map(|e| e.api().clone()) {
             Some(api) => match api.web_login().await {
-                Ok(p) => format!("{server}{p}&next={}", url::form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>()),
+                Ok(p) => {
+                    let sep = if p.contains('?') { '&' } else { '?' };
+                    format!("{server}{p}{sep}next={}", url::form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>())
+                }
                 Err(loom_engine::Error::Transient(e)) => {
                     tracing::warn!("Loom isn't reachable ({e})");
                     show_offline(&a);
@@ -223,7 +226,8 @@ pub async fn handle_navigation(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedRe
             a.page_failed.store(false, Ordering::SeqCst);
             continue;
         }
-        tracing::warn!(url = %nav.url, status = nav.status, ok = nav.ok, "Loom's page didn't load");
+        let redacted = nav.url.split(['?', '#']).next().unwrap_or(&nav.url);
+        tracing::warn!(url = %redacted, status = nav.status, ok = nav.ok, "Loom's page didn't load");
         a.page_ready.store(false, Ordering::SeqCst);
         a.page_failed.store(true, Ordering::SeqCst);
         if !healthy(&server).await {

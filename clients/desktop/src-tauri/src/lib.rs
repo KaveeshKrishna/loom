@@ -308,8 +308,8 @@ pub async fn start_engine(a: &AppRef) -> bool {
         }
     };
     *a.engine.lock().unwrap() = Some(engine.clone());
-    tauri::async_runtime::spawn(forward_snapshots(a.clone(), engine.clone()));
-    tauri::async_runtime::spawn(forward_events(a.clone(), engine.clone()));
+    tauri::async_runtime::spawn(forward_snapshots(Arc::downgrade(a), engine.clone()));
+    tauri::async_runtime::spawn(forward_events(Arc::downgrade(a), engine.clone()));
     // Refresh who we are, keep reported appVersion current, and verify device still exists.
     let a2 = a.clone();
     tauri::async_runtime::spawn(async move {
@@ -353,33 +353,45 @@ pub fn push_to_page(a: &AppRef, snap: &Snapshot) {
     }
 }
 
-async fn forward_snapshots(a: AppRef, engine: Engine) {
+async fn forward_snapshots(weak: std::sync::Weak<App>, engine: Engine) {
     let mut rx = engine.subscribe();
     loop {
+        let Some(a) = weak.upgrade() else { break };
         let snap: Snapshot = rx.borrow_and_update().clone();
         let busy = snap.active + snap.queued + snap.waiting > 0 && !snap.all_paused;
         let _ = a.handle.emit("snapshot", &snap);
         push_to_page(&a, &snap);
         a.awake.set(busy && a.config.lock().unwrap().settings.keep_awake);
         update_tray(&a, &snap);
+        drop(a);
         if rx.changed().await.is_err() {
             break;
         }
     }
 }
 
-async fn forward_events(a: AppRef, engine: Engine) {
+async fn forward_events(weak: std::sync::Weak<App>, engine: Engine) {
     let mut rx = engine.events();
     while let Ok(ev) = rx.recv().await {
+        let Some(a) = weak.upgrade() else { break };
         let _ = a.handle.emit("engine-event", &ev);
         let (title, body) = match &ev {
-            Event::BatchFinished { title, direction, done, failed, .. } => {
+            Event::BatchFinished { batch_id, title, direction, done, failed, .. } => {
                 main_window::notify_page_refresh(&a);
                 let verb = if *direction == loom_engine::Direction::Upload { "Uploaded" } else { "Downloaded" };
-                if *failed > 0 {
-                    (format!("{title}: {failed} file{} failed", if *failed == 1 { "" } else { "s" }), "Open Transfers to retry them.".to_string())
+                let dur_ms = engine.batches(true).ok().and_then(|list| list.into_iter().find(|b| b.id == *batch_id)).map(|b| b.active_ms).unwrap_or(0);
+                let dur_suffix = if dur_ms > 0 {
+                    let s = dur_ms / 1000;
+                    if s < 60 { format!(" · {}s", s.max(1)) }
+                    else if s < 3600 { format!(" · {}m {}s", s / 60, s % 60) }
+                    else { format!(" · {}h {}m", s / 3600, (s % 3600) / 60) }
                 } else {
-                    (format!("{verb} {title}"), format!("{done} file{}", if *done == 1 { "" } else { "s" }))
+                    String::new()
+                };
+                if *failed > 0 {
+                    (format!("{title}: {failed} file{} failed", if *failed == 1 { "" } else { "s" }), format!("Open Transfers to retry them.{dur_suffix}"))
+                } else {
+                    (format!("{verb} {title}"), format!("{done} file{}{dur_suffix}", if *done == 1 { "" } else { "s" }))
                 }
             }
             Event::ConflictsFound { count, .. } => (

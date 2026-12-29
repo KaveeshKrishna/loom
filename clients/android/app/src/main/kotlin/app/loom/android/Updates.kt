@@ -188,13 +188,11 @@ class Updates(private val app: LoomApp) {
     private fun sameSigner(apk: File): Boolean {
         val pm = app.packageManager
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
-        val mine = signers(pm.getPackageInfo(app.packageName, flags)) ?: return true
+        val mine = signers(pm.getPackageInfo(app.packageName, flags)) ?: return false
         val archive = pm.getPackageArchiveInfo(apk.path, flags) ?: return false
         if (archive.packageName != app.packageName) return false
-        // Some Android versions can't read an archive's signers; Android itself
-        // still refuses to install an update signed with another key.
-        val theirs = signers(archive) ?: return true
-        return mine.intersect(theirs).isNotEmpty()
+        val theirs = signers(archive) ?: return false
+        return mine.isNotEmpty() && theirs.isNotEmpty() && mine.intersect(theirs).isNotEmpty()
     }
 
     /** "Install when idle": go ahead once nothing is being transferred. */

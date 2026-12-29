@@ -43,3 +43,15 @@ export function fileName(path: string): string {
 export function folderLabel(path: string): string {
   return path ? path.split("/").join(" › ") : "Home";
 }
+
+export function duration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  if (ms < 1000) return "< 1s";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  return rem > 0 ? `${h}h ${m}m ${rem}s` : `${h}h ${m}m`;
+}

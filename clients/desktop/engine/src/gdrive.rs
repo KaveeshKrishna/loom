@@ -154,14 +154,8 @@ impl Api {
             .await?;
         let status = res.status();
         if !status.is_success() {
-            let text = res.text().await.unwrap_or_default();
-            if status.as_u16() == 401 {
-                return Err(Error::SignedOut);
-            }
-            if status.as_u16() == 429 || status.is_server_error() {
-                return Err(Error::Transient(format!("HTTP {status}: {text}")));
-            }
-            return Err(Error::Permanent(format!("HTTP {status}: {text}")));
+            let body = res.json::<serde_json::Value>().await.unwrap_or_default();
+            return Err(crate::api::classify(status, &body));
         }
         res.json::<DriveChunkResult>().await.map_err(|e| Error::Transient(e.to_string()))
     }
@@ -355,12 +349,18 @@ pub async fn upload_gdrive_item(
                 return Ok(start.remote_path.clone());
             }
         } else {
+            let mut offset_resets = 0u32;
             while offset < size {
                 if opts.cancel.is_cancelled() {
                     return Err(Error::Transient("Cancelled".into()));
                 }
                 let take = (size - offset).min(chunk_size) as usize;
-                let data = match read_slice(&start.local_path, offset, take) {
+                let path = start.local_path.clone();
+                let data = match tokio::task::spawn_blocking(move || read_slice(&path, offset, take))
+                    .await
+                    .map_err(|e| Error::Transient(e.to_string()))
+                    .and_then(|r| r)
+                {
                     Ok(buf) => buf,
                     Err(e) => {
                         api.gdrive_abort_session(&target.account_id, &sid).await;
@@ -378,6 +378,7 @@ pub async fn upload_gdrive_item(
                             opts.meter.moved(start.batch_id, offset.saturating_sub(prev));
                             on_progress(offset);
                             sent = true;
+                            offset_resets = 0;
                             break;
                         }
                         Err(e) => {
@@ -398,12 +399,28 @@ pub async fn upload_gdrive_item(
                                     return Ok(start.remote_path.clone());
                                 }
                                 if st.received >= offset + take as u64 {
-                                    offset = st.received;
+                                    let prev = offset;
+                                    offset = st.received.min(size);
+                                    opts.meter.moved(start.batch_id, offset.saturating_sub(prev));
+                                    on_progress(offset);
+                                    sent = true;
+                                    offset_resets = 0;
+                                    break;
+                                }
+                                if st.received != offset {
+                                    offset_resets += 1;
+                                    if offset_resets > 8 {
+                                        return Err(Error::Transient("Upload server kept resetting offset".into()));
+                                    }
+                                    let prev = offset;
+                                    offset = st.received.min(size);
+                                    if offset > prev {
+                                        opts.meter.moved(start.batch_id, offset - prev);
+                                    }
                                     on_progress(offset);
                                     sent = true;
                                     break;
                                 }
-                                offset = st.received;
                             }
                         }
                     }

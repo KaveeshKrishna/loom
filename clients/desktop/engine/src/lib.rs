@@ -94,6 +94,7 @@ struct Shared {
     checking: Mutex<HashSet<BatchId>>,
     ensured_dirs: Mutex<HashSet<(BatchId, String)>>,
     capabilities: Mutex<HashSet<String>>,
+    active_since: Mutex<HashMap<BatchId, std::time::Instant>>,
     shutdown: AtomicBool,
 }
 
@@ -147,6 +148,7 @@ impl Engine {
                 checking: Mutex::new(HashSet::new()),
                 ensured_dirs: Mutex::new(HashSet::new()),
                 capabilities: Mutex::new(HashSet::new()),
+                active_since: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
             }),
         };
@@ -225,9 +227,11 @@ impl Engine {
                 if cfg.instance_id.as_deref() != Some(info.instance_id.as_str()) {
                     self.s.api.set_instance_id(Some(info.instance_id.clone()));
                 }
-                let lan = info.lan.filter(|_| self.settings().use_lan).map(|l| LanConfig { url: l.url, ca_pem: l.ca_pem });
+                let lan_info = info.lan.filter(|_| self.settings().use_lan);
+                let pin = lan_info.as_ref().map(|l| l.ca_sha256.clone());
+                let lan = lan_info.map(|l| LanConfig { url: l.url, ca_pem: l.ca_pem });
                 if cfg.lan != lan {
-                    if let Err(e) = self.s.api.set_lan(lan) {
+                    if let Err(e) = self.s.api.set_lan_pinned(lan, pin.as_deref()) {
                         tracing::warn!("LAN details from the server are unusable: {e}");
                     }
                 }
@@ -469,9 +473,46 @@ impl Engine {
 
     // ── controls ─────────────────────────────────────────────────────────────
 
+    fn note_batch_running(&self, batch: BatchId) {
+        self.s.active_since.lock().unwrap().entry(batch).or_insert_with(std::time::Instant::now);
+    }
+
+    fn flush_batch_active(&self, batch: BatchId, keep_running: bool) {
+        let elapsed_ms = {
+            let mut map = self.s.active_since.lock().unwrap();
+            if keep_running {
+                if let Some(t0) = map.get_mut(&batch) {
+                    let ms = t0.elapsed().as_millis() as i64;
+                    if ms > 0 {
+                        *t0 = std::time::Instant::now();
+                    }
+                    ms
+                } else {
+                    0
+                }
+            } else {
+                map.remove(&batch).map(|t0| t0.elapsed().as_millis() as i64).unwrap_or(0)
+            }
+        };
+        if elapsed_ms > 0 {
+            let _ = self.s.store.add_active_ms(batch, elapsed_ms);
+        }
+    }
+
+    fn flush_all_active(&self, keep_running: bool) {
+        let ids: Vec<BatchId> = self.s.active_since.lock().unwrap().keys().copied().collect();
+        for id in ids {
+            self.flush_batch_active(id, keep_running);
+        }
+    }
+
     /// Pause one batch, or everything (None). Running transfers stop at the
     /// next chunk and continue from there on resume.
     pub fn pause(&self, batch: Option<BatchId>) -> Result<()> {
+        match batch {
+            Some(id) => self.flush_batch_active(id, false),
+            None => self.flush_all_active(false),
+        }
         self.s.store.set_paused(batch, true)?;
         if batch.is_none() {
             self.s.all_paused.store(true, Ordering::SeqCst);
@@ -534,24 +575,28 @@ impl Engine {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let (remote_batch_id, sessions) = self.s.store.wipe_cancel(batch)?;
+            let (remote_batch_id, sessions) = self.s.store.batch_sessions_and_remote_id(batch)?;
             let outcome = if let Some(ref target) = drive_target {
+                let mut aborted = 0u64;
                 for s in &sessions {
                     self.s.api.gdrive_abort_session(&target.account_id, s).await;
+                    aborted += 1;
                 }
                 if let Some(ref bid) = remote_batch_id {
-                    let v = self.s.api.gdrive_wipe_batch(&target.account_id, bid).await.unwrap_or_default();
+                    let v = self.s.api.gdrive_wipe_batch(&target.account_id, bid).await?;
                     WipeOutcome {
                         deleted_files: v.get("filesRemoved").and_then(|x| x.as_u64()).unwrap_or(0),
                         deleted_dirs: v.get("foldersRemoved").and_then(|x| x.as_u64()).unwrap_or(0),
-                        cancelled_sessions: v.get("sessionsAborted").and_then(|x| x.as_u64()).unwrap_or(0),
+                        cancelled_sessions: v.get("sessionsAborted").and_then(|x| x.as_u64()).unwrap_or(aborted),
                     }
                 } else {
-                    WipeOutcome::default()
+                    WipeOutcome { cancelled_sessions: aborted, ..WipeOutcome::default() }
                 }
             } else {
                 self.s.api.wipe_batch(remote_batch_id.as_deref(), &sessions).await?
             };
+            self.flush_batch_active(batch, false);
+            let _ = self.s.store.wipe_cancel(batch)?;
             self.s.ensured_dirs.lock().unwrap().retain(|(b, _)| *b != batch);
             self.publish();
             return Ok(outcome);
@@ -648,6 +693,7 @@ impl Engine {
         for r in self.s.running.lock().unwrap().values() {
             r.cancel.cancel();
         }
+        self.flush_all_active(false);
         for (id, (_, bytes)) in self.s.meter.live() {
             let _ = self.s.store.set_progress(id, bytes);
         }
@@ -679,6 +725,7 @@ impl Engine {
                 let mut cache = self.s.ensured_dirs.lock().unwrap();
                 for (batch_id, ..) in &done {
                     cache.retain(|(b, _)| b != batch_id);
+                    self.flush_batch_active(*batch_id, false);
                 }
             }
             for (batch_id, title, direction, done, failed, skipped) in done {
@@ -701,6 +748,7 @@ impl Engine {
             }
             let cancel = CancelFlag::default();
             self.s.running.lock().unwrap().insert(item.id, Running { cancel: cancel.clone(), batch: item.batch_id });
+            self.note_batch_running(item.batch_id);
             let _ = self.s.store.set_state(item.id, ItemState::Running, None);
             let e = self.clone();
             tokio::spawn(async move { e.work(item, cancel).await });
@@ -728,7 +776,12 @@ impl Engine {
         let store = &self.s.store;
         let _ = store.set_progress(item.id, bytes);
         self.s.meter.untrack(item.id);
-        self.s.running.lock().unwrap().remove(&item.id);
+        let still_running = {
+            let mut running = self.s.running.lock().unwrap();
+            running.remove(&item.id);
+            running.values().any(|r| r.batch == item.batch_id)
+        };
+        self.flush_batch_active(item.batch_id, still_running);
         match result {
             Ok(Ok(path)) => {
                 let _ = store.finish(item.id, Some(&path));

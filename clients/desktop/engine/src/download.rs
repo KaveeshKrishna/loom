@@ -49,7 +49,7 @@ pub fn free_name(target: &Path) -> PathBuf {
 }
 
 /// Percent-decode raw UTF-8 bytes without turning `+` into space (RFC 5987).
-fn pct_decode_utf8(input: &str) -> Option<String> {
+pub(crate) fn pct_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -180,6 +180,7 @@ impl DownloadCtx {
         let mut expected_size = item.size;
         let mut display_name = item.display_name.clone();
         let mut is_encrypted = item.encrypted;
+        let mut range_resets = 0u32;
         loop {
             let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
             if is_export || (offset > 0 && etag.is_none()) {
@@ -212,6 +213,30 @@ impl DownloadCtx {
                 if expected_size > 0 && offset as i64 == expected_size {
                     break;
                 }
+                range_resets += 1;
+                if range_resets > 2 {
+                    return Err(Error::Transient("Server rejected download byte range repeatedly".into()));
+                }
+                tokio::fs::remove_file(&part).await.ok();
+                etag = None;
+                continue;
+            }
+            let content_range_start = if status == StatusCode::PARTIAL_CONTENT {
+                res.headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|cr| cr.strip_prefix("bytes "))
+                    .and_then(|rest| rest.split(['-', '/']).next())
+                    .and_then(|s| s.parse::<u64>().ok())
+            } else {
+                None
+            };
+            let append = status == StatusCode::PARTIAL_CONTENT && offset > 0 && content_range_start == Some(offset);
+            if status == StatusCode::PARTIAL_CONTENT && offset > 0 && !append {
+                range_resets += 1;
+                if range_resets > 2 {
+                    return Err(Error::Transient("Server returned mismatched Content-Range start".into()));
+                }
                 tokio::fs::remove_file(&part).await.ok();
                 etag = None;
                 continue;
@@ -237,7 +262,7 @@ impl DownloadCtx {
                     }
                 }
             }
-            let mut file = if status == StatusCode::PARTIAL_CONTENT && offset > 0 {
+            let mut file = if append {
                 tokio::fs::OpenOptions::new().append(true).open(&part).await?
             } else {
                 // A full answer: the file changed in Loom, or this is the start.

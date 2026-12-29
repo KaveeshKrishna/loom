@@ -335,8 +335,25 @@ impl Api {
 
     /// Use (or stop using) a LAN address. Takes effect after the next probe.
     pub fn set_lan(&self, lan: Option<LanConfig>) -> Result<()> {
+        self.set_lan_pinned(lan, None)
+    }
+
+    /// Use (or stop using) a LAN address, optionally verifying the CA's SHA-256 hex digest.
+    pub fn set_lan_pinned(&self, lan: Option<LanConfig>, expected_sha256: Option<&str>) -> Result<()> {
         let client = match &lan {
-            Some(l) => Some((Url::parse(&l.url).map_err(|e| Error::Permanent(e.to_string()))?, lan_client(&self.inner.user_agent, &l.ca_pem)?)),
+            Some(l) => {
+                let parsed = Url::parse(&l.url).map_err(|e| Error::Permanent(e.to_string()))?;
+                if parsed.scheme() != "https" {
+                    return Err(Error::Permanent("LAN address must use HTTPS".into()));
+                }
+                if let Some(pin) = expected_sha256.filter(|s| !s.is_empty()) {
+                    let got = sha256_hex(l.ca_pem.as_bytes());
+                    if !got.eq_ignore_ascii_case(pin) {
+                        return Err(Error::Permanent("LAN certificate fingerprint mismatch".into()));
+                    }
+                }
+                Some((parsed, lan_client(&self.inner.user_agent, &l.ca_pem)?))
+            }
             None => None,
         };
         *self.inner.lan.write().unwrap() = client;
@@ -483,7 +500,7 @@ impl Api {
         Ok(())
     }
 
-    pub async fn network_test(&self) -> Result<NetworkTestReport> {
+    pub async fn network_test(&self, use_lan: bool) -> Result<NetworkTestReport> {
         // Refresh client info so we always inspect current LAN status from the server.
         let mut lan_configured = self.inner.lan.read().unwrap().is_some();
         let mut lan_url: Option<String> = self.inner.cfg.read().unwrap().lan.as_ref().map(|l| l.url.clone());
@@ -494,7 +511,9 @@ impl Api {
             if let Some(l) = info.lan {
                 lan_configured = true;
                 lan_url = Some(l.url.clone());
-                let _ = self.set_lan(Some(LanConfig { url: l.url, ca_pem: l.ca_pem }));
+                if use_lan {
+                    let _ = self.set_lan(Some(LanConfig { url: l.url, ca_pem: l.ca_pem }));
+                }
             } else {
                 lan_configured = false;
                 lan_url = None;
@@ -507,7 +526,7 @@ impl Api {
         let mut lan_latency_ms: Option<u64> = None;
         let mut lan_error: Option<String> = None;
 
-        let lan_target = { self.inner.lan.read().unwrap().clone() };
+        let lan_target = if use_lan { self.inner.lan.read().unwrap().clone() } else { None };
         if let Some((url, client)) = lan_target {
             let t0 = Instant::now();
             match client.get(url.join("/api/client/info").map_err(|e| Error::Permanent(e.to_string()))?).timeout(LAN_PROBE_TIMEOUT).send().await {
@@ -813,10 +832,7 @@ impl Api {
                 for pair in raw_q.split('&') {
                     if let Some((k, v)) = pair.split_once('=') {
                         if k == "exportMime" && !v.is_empty() {
-                            let decoded = url::form_urlencoded::parse(format!("m={v}").as_bytes())
-                                .next()
-                                .map(|(_, val)| val.into_owned())
-                                .unwrap_or_else(|| v.to_string());
+                            let decoded = crate::download::pct_decode_utf8(v).unwrap_or_else(|| v.to_string());
                             let enc = q(&decoded).replace('+', "%20");
                             ep.push_str(&format!("&exportMime={enc}"));
                         }
@@ -859,7 +875,7 @@ impl Api {
 }
 
 /// Turn a non-success answer into an error the engine knows how to handle.
-fn classify(status: StatusCode, body: &serde_json::Value) -> Error {
+pub(crate) fn classify(status: StatusCode, body: &serde_json::Value) -> Error {
     let msg = body.get("error").and_then(|e| e.as_str()).map(String::from);
     match status.as_u16() {
         401 => Error::SignedOut,
@@ -934,9 +950,29 @@ mod tests {
             Api::download_endpoint("gdrive://acc_1/doc_3?exportMime=application/pdf&x=1").unwrap(),
             "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf"
         );
+        assert_eq!(
+            Api::download_endpoint("gdrive://acc_1/doc_4?exportMime=application/vnd.custom+xml").unwrap(),
+            "/api/gdrive/accounts/acc_1/files/doc_4/serve?download=1&exportMime=application%2Fvnd.custom%2Bxml"
+        );
         assert!(Api::download_endpoint("gdrive://badonly").is_err());
         assert!(Api::download_endpoint("gdrive://../admin/files").is_err());
         assert!(Api::download_endpoint("gdrive://acc_1/a/b").is_err());
+    }
+
+    #[test]
+    fn set_lan_enforces_https_and_ca_pin() {
+        let api = Api::new(
+            ServerConfig { public_url: "https://loom.example.com".into(), token: "t".into(), instance_id: None, lan: None },
+            "LoomTest/1.0",
+        )
+        .unwrap();
+        assert!(api.set_lan(Some(LanConfig { url: "http://192.168.1.5:8443".into(), ca_pem: "invalid".into() })).is_err());
+        assert!(api
+            .set_lan_pinned(
+                Some(LanConfig { url: "https://192.168.1.5:8443".into(), ca_pem: "not-matching".into() }),
+                Some("0000000000000000000000000000000000000000000000000000000000000000")
+            )
+            .is_err());
     }
 }
 

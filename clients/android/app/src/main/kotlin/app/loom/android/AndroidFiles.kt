@@ -213,6 +213,7 @@ class AndroidFiles(private val context: Context) : JvmFiles() {
         val used = HashSet<String>()
         return uris.mapIndexedNotNull { i, uri ->
             progress(i)
+            if (uri.scheme != "content") return@mapIndexedNotNull null
             runCatching {
                 var name = safeLocalName(queryName(uri) ?: "Shared file")
                 var n = 1

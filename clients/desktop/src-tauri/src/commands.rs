@@ -65,21 +65,41 @@ pub struct ServerCheck {
     error: Option<String>,
 }
 
+fn is_private_or_local_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        };
+    }
+    false
+}
+
 /// "loom.example.com" → "https://loom.example.com" (no path, no trailing slash).
-fn normalize_url(input: &str) -> Option<String> {
+/// Allows `http://` only for loopback / RFC1918 / `*.local` hosts.
+fn normalize_url(input: &str) -> Result<String, String> {
     let s = input.trim();
     let with_scheme = if s.contains("://") { s.to_string() } else { format!("https://{s}") };
-    let u = url::Url::parse(&with_scheme).ok()?;
-    if !matches!(u.scheme(), "https" | "http") || u.host_str().is_none() {
-        return None;
+    let u = url::Url::parse(&with_scheme).map_err(|_| "That isn't a web address.".to_string())?;
+    let host = u.host_str().ok_or_else(|| "That isn't a web address.".to_string())?;
+    match u.scheme() {
+        "https" => {}
+        "http" if is_private_or_local_host(host) => {}
+        "http" => return Err("Use HTTPS for public Loom addresses. Plain HTTP is only allowed on localhost or your private home network.".into()),
+        _ => return Err("That isn't a web address.".into()),
     }
-    Some(u.origin().ascii_serialization())
+    Ok(u.origin().ascii_serialization())
 }
 
 #[tauri::command]
 async fn check_server(url: String) -> ServerCheck {
-    let Some(url) = normalize_url(&url) else {
-        return ServerCheck { ok: false, url, version: None, error: Some("That isn't a web address.".into()) };
+    let url = match normalize_url(&url) {
+        Ok(u) => u,
+        Err(e) => return ServerCheck { ok: false, url, version: None, error: Some(e) },
     };
     let fail = |url: &str, e: &str| ServerCheck { ok: false, url: url.to_string(), version: None, error: Some(e.to_string()) };
     let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
@@ -111,7 +131,7 @@ pub struct Pairing {
 #[tauri::command]
 async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -> R<Pairing> {
     let a = a.inner().clone();
-    let url = normalize_url(&url).ok_or("That isn't a web address.")?;
+    let url = normalize_url(&url)?;
     let mut raw = [0u8; 32];
     rand::Rng::fill(&mut rand::thread_rng(), &mut raw);
     let token = format!("loomd_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
@@ -132,7 +152,11 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
     let pair_id = body["pairId"].as_str().unwrap_or_default().to_string();
     let secret_str = body["secret"].as_str().unwrap_or_default().to_string();
     let check_code = body["checkCode"].as_str().unwrap_or_default().to_string();
-    let approve = format!("{url}{}", body["approvePath"].as_str().unwrap_or_default());
+    let approve_path = body["approvePath"].as_str().unwrap_or_default();
+    if !approve_path.starts_with('/') || approve_path.starts_with("//") || approve_path.starts_with("/\\") {
+        return Err("Loom returned an invalid approval path.".into());
+    }
+    let approve = format!("{url}{approve_path}");
     {
         let mut c = a.config.lock().unwrap();
         c.server_url = Some(url.clone());
@@ -147,7 +171,13 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
     }
     let a2 = a.clone();
     let task = tauri::async_runtime::spawn(async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10 * 60);
         loop {
+            if std::time::Instant::now() >= deadline {
+                on_top(&a2, false);
+                let _ = a2.handle.emit("pairing", "expired");
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
             let res = client.post(format!("{url}/api/devices/pair/poll")).json(&serde_json::json!({ "pairId": pair_id, "secret": secret_str })).send().await;
             let Ok(res) = res else { continue };
@@ -155,17 +185,17 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
             let body: serde_json::Value = res.json().await.unwrap_or_default();
             match (code, body.get("status").and_then(|s| s.as_str())) {
                 (200, Some("approved")) => {
-                    {
-                        let mut c = a2.config.lock().unwrap();
-                        c.device_id = body["device"]["id"].as_str().map(String::from);
-                        c.apply_user_json(&body["user"]);
-                        c.save(&a2.config_path);
-                    }
                     if !secret::set(&url, &token) {
                         tracing::error!("couldn't store the device token");
                         on_top(&a2, false);
                         let _ = a2.handle.emit("pairing", "error");
                         return;
+                    }
+                    {
+                        let mut c = a2.config.lock().unwrap();
+                        c.device_id = body["device"]["id"].as_str().map(String::from);
+                        c.apply_user_json(&body["user"]);
+                        c.save(&a2.config_path);
                     }
                     crate::start_engine(&a2).await;
                     crate::apply_windows_settings(&a2);
@@ -199,7 +229,7 @@ async fn start_pairing(a: State<'_, AppRef>, url: String, device_name: String) -
 #[tauri::command]
 async fn login_with_password(a: State<'_, AppRef>, url: String, email: String, password: String, device_name: String) -> R<()> {
     let a = a.inner().clone();
-    let url = normalize_url(&url).ok_or("That isn't a web address.")?;
+    let url = normalize_url(&url)?;
     let mut raw = [0u8; 32];
     rand::Rng::fill(&mut rand::thread_rng(), &mut raw);
     let token = format!("loomd_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
@@ -224,6 +254,9 @@ async fn login_with_password(a: State<'_, AppRef>, url: String, email: String, p
     if !status.is_success() {
         return Err(body.get("error").and_then(|e| e.as_str()).unwrap_or("Invalid email or password").to_string());
     }
+    if !secret::set(&url, &token) {
+        return Err("Could not save device credentials in Windows Credential Manager".into());
+    }
     {
         let mut c = a.config.lock().unwrap();
         c.server_url = Some(url.clone());
@@ -231,9 +264,6 @@ async fn login_with_password(a: State<'_, AppRef>, url: String, email: String, p
         c.device_id = body["device"]["id"].as_str().map(String::from);
         c.apply_user_json(&body["user"]);
         c.save(&a.config_path);
-    }
-    if !secret::set(&url, &token) {
-        return Err("Could not save device credentials in Windows Credential Manager".into());
     }
     crate::start_engine(&a).await;
     crate::apply_windows_settings(&a);
@@ -347,7 +377,8 @@ async fn cancel_wipe(a: State<'_, AppRef>, batch_id: BatchId, wipe: bool) -> R<W
 
 #[tauri::command]
 async fn test_network(a: State<'_, AppRef>) -> R<NetworkTestReport> {
-    let report = engine(&a)?.api().network_test().await.map_err(|e| e.to_string())?;
+    let use_lan = a.config.lock().unwrap().settings.use_lan;
+    let report = engine(&a)?.api().network_test(use_lan).await.map_err(|e| e.to_string())?;
     let api_cfg = engine(&a)?.api().config();
     {
         let mut c = a.config.lock().unwrap();

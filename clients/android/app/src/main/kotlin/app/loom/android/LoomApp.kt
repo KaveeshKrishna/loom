@@ -118,10 +118,18 @@ class LoomApp : Application(), Configuration.Provider {
         val e = _engine.value
         _engine.value = null
         engineJobs.forEach { it.cancel() }
-        scope.launch(Dispatchers.IO) { e?.shutdown() }
-        File(filesDir, "transfers.db").let { listOf(it, File("$it-wal"), File("$it-shm")) }.forEach { it.delete() }
+        val db = File(filesDir, "transfers.db")
+        val incoming = File(filesDir, "incoming")
+        val partial = File(getExternalFilesDir(null) ?: filesDir, "partial")
+        scope.launch(Dispatchers.IO) {
+            runCatching { e?.shutdown() }
+            listOf(db, File("${db.path}-wal"), File("${db.path}-shm")).forEach { runCatching { it.delete() } }
+            runCatching { incoming.deleteRecursively() }
+            runCatching { partial.deleteRecursively() }
+        }
         config.signOut()
         android.webkit.CookieManager.getInstance().removeAllCookies(null)
+        android.webkit.WebStorage.getInstance().deleteAllData()
         Notifications.cancelProgress(this)
     }
 
@@ -139,9 +147,12 @@ class LoomApp : Application(), Configuration.Provider {
                 e.events.collect { ev ->
                     when (ev) {
                         is EngineEvent.BatchFinished -> {
-                            Notifications.finished(this@LoomApp, ev)
+                            launch(Dispatchers.IO) {
+                                val dur = runCatching { e.batches(true).firstOrNull { it.id == ev.batchId }?.activeMs ?: 0L }.getOrDefault(0L)
+                                Notifications.finished(this@LoomApp, ev, dur)
+                                files.cleanIncoming(e.openLocalPaths())
+                            }
                             _pageRefresh.tryEmit(Unit)
-                            launch(Dispatchers.IO) { files.cleanIncoming(e.openLocalPaths()) }
                         }
                         is EngineEvent.ConflictsFound -> Notifications.conflicts(this@LoomApp, ev.count)
                         is EngineEvent.SignedOut -> Notifications.signedOut(this@LoomApp)

@@ -165,6 +165,26 @@ class UnitTest {
         val updated = s.items(b, 0, 10).single()
         assertEquals("vacation.jpg", updated.displayName)
         assertTrue(updated.encrypted)
+        s.addActiveMs(b, 4200L)
+        s.addActiveMs(b, 800L)
+        assertEquals(5000L, s.batches(true).single { it.id == b }.activeMs)
         s.close()
+    }
+
+    @Test
+    fun phase4SecurityAndBidiChecks() {
+        assertEquals("report.pdf", safeLocalName("rep\u202E\u200Eort.pdf"))
+        assertEquals(
+            "/api/gdrive/accounts/acc_1/files/doc_4/serve?download=1&exportMime=application%2Fvnd.custom%2Bxml",
+            Api.downloadEndpoint("gdrive://acc_1/doc_4?exportMime=application/vnd.custom+xml"),
+        )
+        val api = Api(ServerConfig("https://loom.example.com", "tok"), "LoomTest/1.0")
+        var rejected = false
+        try {
+            api.setLan(LanConfig("http://192.168.1.5:8443", "invalid"))
+        } catch (_: LoomException.Permanent) {
+            rejected = true
+        }
+        assertTrue(rejected)
     }
 }

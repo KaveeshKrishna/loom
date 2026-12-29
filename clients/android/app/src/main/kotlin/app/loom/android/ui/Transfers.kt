@@ -233,7 +233,13 @@ fun TransfersScreen(engine: Engine, wide: Boolean, onBack: (() -> Unit)?, onShow
     }
     resolving?.let { id -> ConflictDialog(engine, id) { resolving = null } }
     cancelTarget?.let { target ->
-        Dialog(onDismissRequest = { if (!wiping) cancelTarget = null }) {
+        Dialog(onDismissRequest = {
+            if (!wiping) {
+                val id = target.id
+                cancelTarget = null
+                engine.resume(id)
+            }
+        }) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -369,12 +375,16 @@ private fun stateLine(b: BatchView): String {
     return when {
         b.scanning -> "Looking through the folder… ${b.filesTotal} files so far"
         b.state == "cancelled" -> "Cancelled"
-        b.finished && b.filesFailed > 0 -> "${b.filesDone} of $files done · ${b.filesFailed} failed"
+        b.finished && b.filesFailed > 0 -> buildString {
+            append("${b.filesDone} of $files done · ${b.filesFailed} failed")
+            if (b.activeMs > 0L) append(" · Took ${Format.duration(b.activeMs)}")
+        }
         b.finished -> buildString {
             append(if (b.direction == Direction.Upload) "Uploaded " else "Downloaded ")
             append(files)
             if (b.filesSkipped > 0) append(" · ${b.filesSkipped} skipped")
             if (b.bytesTotal > 0) append(" · ${Format.bytes(b.bytesTotal)}")
+            if (b.activeMs > 0L) append(" · Took ${Format.duration(b.activeMs)}")
         }
         b.filesConflict > 0 -> "${b.filesConflict} already in Loom · waiting for your decision"
         b.paused -> "Paused · ${Format.bytes(b.bytesDone)} of ${Format.bytes(b.bytesTotal)}"

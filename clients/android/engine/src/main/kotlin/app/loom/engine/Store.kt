@@ -129,8 +129,12 @@ class Store private constructor(private val conn: SQLiteConnection) {
     private fun init() = synchronized(lock) {
         conn.execSQL("PRAGMA busy_timeout = 5000")
         for (s in SCHEMA) conn.prepare(s).use { st -> while (st.step()) Unit }
-        if (rows("PRAGMA table_info(batches)") { it.getText(1) }.none { it == "remote_batch_id" }) {
+        val batchColumns = rows("PRAGMA table_info(batches)") { it.getText(1) }
+        if (batchColumns.none { it == "remote_batch_id" }) {
             exec("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT")
+        }
+        if (batchColumns.none { it == "active_ms" }) {
+            exec("ALTER TABLE batches ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0")
         }
         val itemColumns = rows("PRAGMA table_info(items)") { it.getText(1) }
         if (itemColumns.none { it == "display_name" }) {
@@ -450,6 +454,12 @@ class Store private constructor(private val conn: SQLiteConnection) {
         Unit
     }
 
+    fun addActiveMs(batch: BatchId, deltaMs: Long) = locked {
+        if (deltaMs <= 0L) return@locked
+        exec("UPDATE batches SET active_ms = active_ms + ? WHERE id = ?", deltaMs, batch)
+        Unit
+    }
+
     /** Record server-supplied decrypted filename / encryption flag for a download. */
     fun setDownloadMeta(id: ItemId, batchId: BatchId, displayName: String?, encrypted: Boolean) = locked {
         tx {
@@ -526,7 +536,8 @@ class Store private constructor(private val conn: SQLiteConnection) {
                  COUNT(i.id), SUM(i.state = 'done'), SUM(i.state = 'failed'), SUM(i.state = 'conflict'), SUM(i.state = 'skipped'),
                  COALESCE(SUM(CASE WHEN i.state IN ('skipped', 'cancelled') THEN 0 ELSE i.size END), 0),
                  COALESCE(SUM(CASE WHEN i.state = 'done' THEN i.size WHEN i.state IN ('skipped', 'cancelled') THEN 0 ELSE i.bytes_done END), 0),
-                 (SELECT error FROM items e WHERE e.batch_id = b.id AND e.state IN ('failed', 'waiting') AND e.error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
+                 (SELECT error FROM items e WHERE e.batch_id = b.id AND e.state IN ('failed', 'waiting') AND e.error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1),
+                 b.active_ms
                FROM batches b LEFT JOIN items i ON i.batch_id = b.id AND i.kind != 'dir'
                ${if (includeFinished) "" else "WHERE b.state NOT IN ('done', 'cancelled')"}
                GROUP BY b.id ORDER BY b.id DESC LIMIT 500""",
@@ -542,6 +553,7 @@ class Store private constructor(private val conn: SQLiteConnection) {
                 paused = it.lng(6) != 0L,
                 createdAt = it.getLong(7),
                 finishedAt = it.lngOrNull(8),
+                activeMs = it.lng(18),
                 filesTotal = it.lng(10),
                 filesDone = it.lng(11),
                 filesFailed = it.lng(12),

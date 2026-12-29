@@ -177,10 +177,15 @@ internal class Uploader(
                     val index = todo.removeAt(pos)
                     val offset = index * chunkSize
                     val len = minOf(chunkSize, size - offset).toInt()
-                    val data = ByteArray(len)
-                    withContext(Dispatchers.IO) { c.files.read(item.localPath, offset, data, len) }
-                    val sha = sha256Hex(data)
-                    inFlight += async(Dispatchers.IO) { sendChunk(item.batchId, session, index, data, sha, progress) }
+                    if (len <= 4 * 1024 * 1024) {
+                        val data = ByteArray(len)
+                        withContext(Dispatchers.IO) { c.files.read(item.localPath, offset, data, len) }
+                        val sha = sha256Hex(data)
+                        inFlight += async(Dispatchers.IO) { sendChunk(item.batchId, session, index, data, sha, progress) }
+                    } else {
+                        val sha = withContext(Dispatchers.IO) { hashSlice(item.localPath, offset, len) }
+                        inFlight += async(Dispatchers.IO) { sendChunkStreamed(item.batchId, session, index, item.localPath, offset, len, sha, progress) }
+                    }
                 }
                 if (inFlight.isEmpty()) {
                     if (c.stop.stopped) throw Stopped()
@@ -214,6 +219,61 @@ internal class Uploader(
             }
         } finally {
             inFlight.forEach { it.cancel() }
+        }
+    }
+
+    private fun hashSlice(path: String, offset: Long, len: Int): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val tmp = ByteArray(minOf(256 * 1024, len))
+        var pos = 0
+        while (pos < len) {
+            if (c.stop.stopped) throw Stopped()
+            val n = minOf(tmp.size, len - pos)
+            c.files.read(path, offset + pos, tmp, n)
+            md.update(tmp, 0, n)
+            pos += n
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private suspend fun sendChunkStreamed(
+        batch: BatchId,
+        session: String,
+        index: Long,
+        path: String,
+        offset: Long,
+        len: Int,
+        sha: String,
+        progress: AtomicLong,
+    ): Sent {
+        val sent = AtomicLong()
+        val body = object : RequestBody() {
+            override fun contentType() = OCTETS
+            override fun contentLength() = len.toLong()
+            override fun writeTo(sink: BufferedSink) {
+                progress.addAndGet(-sent.getAndSet(0))
+                val step = if (c.limiter.rate > 0) 64 * 1024 else 256 * 1024
+                val tmp = ByteArray(minOf(step, len))
+                var o = 0
+                while (o < len) {
+                    if (c.stop.stopped) throw java.io.IOException("stopped")
+                    val n = minOf(tmp.size, len - o)
+                    c.files.read(path, offset + o, tmp, n)
+                    c.limiter.take(n)
+                    sink.write(tmp, 0, n)
+                    c.meter.moved(batch, n.toLong())
+                    progress.addAndGet(n.toLong())
+                    sent.addAndGet(n.toLong())
+                    o += n
+                }
+            }
+        }
+        return try {
+            Sent(index, c.api.putChunk(session, index, sha) { body }, null, sent.get())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Sent(index, null, if (c.stop.stopped) Stopped() else e.asLoom(), sent.get())
         }
     }
 
@@ -267,6 +327,7 @@ internal class Downloader(private val c: Ctx) {
         var etag = item.etag
         var displayName = item.displayName
         var isEncrypted = item.encrypted
+        var rangeResets = 0
         while (true) {
             var offset = if (part.exists()) part.length() else 0L
             if (isExport || (offset > 0 && etag == null)) offset = 0
@@ -284,6 +345,23 @@ internal class Downloader(private val c: Ctx) {
                 if (res.code == 416) {
                     // Already have everything (or the file shrank).
                     if (expectedSize > 0 && offset == expectedSize) return finish(item, part, displayName)
+                    if (++rangeResets > 2) throw LoomException.Transient("Server rejected download byte range repeatedly")
+                    part.delete()
+                    etag = null
+                    return@use
+                }
+                val contentRangeStart = if (res.code == 206) {
+                    res.header("Content-Range")
+                        ?.removePrefix("bytes ")
+                        ?.substringBefore('-')
+                        ?.substringBefore('/')
+                        ?.toLongOrNull()
+                } else {
+                    null
+                }
+                val append = res.code == 206 && offset > 0 && contentRangeStart == offset
+                if (res.code == 206 && offset > 0 && !append) {
+                    if (++rangeResets > 2) throw LoomException.Transient("Server returned mismatched Content-Range start")
                     part.delete()
                     etag = null
                     return@use
@@ -300,7 +378,6 @@ internal class Downloader(private val c: Ctx) {
                         c.store.setSize(item.id, total)
                     }
                 }
-                val append = res.code == 206 && offset > 0
                 if (!append) progress.set(0) // a full answer: the file changed in Loom, or this is the start
                 if (newEtag != etag) {
                     etag = newEtag

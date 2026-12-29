@@ -9,25 +9,27 @@ class Limiter(rate: Long) {
     private var tokens = rate.toDouble()
     private var last = System.nanoTime()
 
-    /** Wait until [n] bytes may be sent. */
+    /** Wait until [n] bytes may be sent (slices requests larger than the 1s burst). */
     fun take(n: Int) {
-        while (true) {
+        var remaining = n.toDouble()
+        while (remaining > 0.0) {
             val r = rate
             if (r <= 0) return
+            val burst = r.toDouble().coerceAtLeast(1.0)
+            val want = minOf(remaining, burst)
             val waitMs = synchronized(this) {
                 val now = System.nanoTime()
-                val burst = r.toDouble() // up to one second's worth
                 tokens = minOf(burst, tokens + (now - last) / 1e9 * r)
                 last = now
-                if (tokens >= n || n > burst) {
-                    tokens -= n
+                if (tokens >= want) {
+                    tokens -= want
+                    remaining -= want
                     0L
                 } else {
-                    ((n - tokens) / r * 1000).toLong().coerceIn(1, 500)
+                    ((want - tokens) / r * 1000).toLong().coerceIn(1, 500)
                 }
             }
-            if (waitMs == 0L) return
-            Thread.sleep(waitMs)
+            if (waitMs > 0L) Thread.sleep(waitMs)
         }
     }
 }

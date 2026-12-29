@@ -99,6 +99,7 @@ class Engine private constructor(
     private val checking = ConcurrentHashMap.newKeySet<BatchId>()
     private val ensuredDirs = ConcurrentHashMap.newKeySet<Pair<BatchId, String>>()
     @Volatile private var canMkdirReuse = true
+    private val activeSince = ConcurrentHashMap<BatchId, Long>()
     private val shutdown = AtomicBoolean(false)
 
     private fun poke() {
@@ -434,11 +435,32 @@ class Engine private constructor(
 
     // ── controls ─────────────────────────────────────────────────────────────
 
+    private fun noteBatchRunning(batch: BatchId) {
+        activeSince.putIfAbsent(batch, System.currentTimeMillis())
+    }
+
+    private fun flushBatchActive(batch: BatchId, keepRunning: Boolean) {
+        val now = System.currentTimeMillis()
+        val elapsed = if (keepRunning) {
+            val prev = activeSince.put(batch, now) ?: return
+            (now - prev).coerceAtLeast(0L)
+        } else {
+            val prev = activeSince.remove(batch) ?: return
+            (now - prev).coerceAtLeast(0L)
+        }
+        if (elapsed > 0L) store.addActiveMs(batch, elapsed)
+    }
+
+    private fun flushAllActive(keepRunning: Boolean) {
+        for (id in activeSince.keys.toList()) flushBatchActive(id, keepRunning)
+    }
+
     /**
      * Pause one batch, or everything (null). Running transfers stop at the
      * next chunk and continue from there on resume.
      */
     fun pause(batch: BatchId?) {
+        if (batch != null) flushBatchActive(batch, false) else flushAllActive(false)
         store.setPaused(batch, true)
         if (batch == null) {
             allPaused.set(true)
@@ -484,17 +506,28 @@ class Engine private constructor(
         val outcome = if (wiped) {
             val (sessions, remoteId) = store.batchSessionsAndRemoteId(batch)
             if (driveTarget != null) {
-                for (s in sessions) runCatching { api.gdriveAbortSession(driveTarget.accountId, s) }
-                if (remoteId != null) {
-                    runCatching { api.gdriveWipeBatch(driveTarget.accountId, remoteId) }
+                var aborted = 0L
+                for (s in sessions) {
+                    runCatching { api.gdriveAbortSession(driveTarget.accountId, s) }
+                    aborted++
                 }
-                WipeOutcome()
+                if (remoteId != null) {
+                    val o = api.gdriveWipeBatch(driveTarget.accountId, remoteId)
+                    WipeOutcome(
+                        deletedFiles = o["filesRemoved"].long() ?: o["deletedFiles"].long() ?: 0L,
+                        deletedDirs = o["foldersRemoved"].long() ?: o["deletedDirs"].long() ?: 0L,
+                        cancelledSessions = o["sessionsAborted"].long() ?: o["cancelledSessions"].long() ?: aborted,
+                    )
+                } else {
+                    WipeOutcome(cancelledSessions = aborted)
+                }
             } else {
                 api.wipeBatch(remoteId, sessions)
             }
         } else {
             WipeOutcome()
         }
+        if (wiped) flushBatchActive(batch, false)
         val sessions = if (wiped) {
             store.wipeCancel(batch)
             emptyList()
@@ -558,6 +591,7 @@ class Engine private constructor(
     suspend fun shutdown() {
         shutdown.set(true)
         for (r in running.values) r.stop.stop()
+        flushAllActive(false)
         for ((id, v) in meter.live()) store.setProgress(id, v.second)
         repeat(50) {
             if (running.isEmpty()) return@repeat
@@ -580,6 +614,7 @@ class Engine private constructor(
         // Batches with nothing left: tell the app.
         for (b in store.finishBatches()) {
             ensuredDirs.removeIf { it.first == b.id }
+            flushBatchActive(b.id, false)
             emit(EngineEvent.BatchFinished(b.id, b.title, b.direction, b.done, b.failed, b.skipped))
         }
         if (signedOut.get() || allPaused.get() || offline.get() || waitingForWifi()) {
@@ -592,6 +627,7 @@ class Engine private constructor(
         for (item in store.pick(free, running.keys, uploadsAllowed = !diskFull.get())) {
             val stop = StopFlag()
             store.setState(item.id, ItemState.Running)
+            noteBatchRunning(item.batchId)
             val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) { work(item, stop) }
             running[item.id] = Running(stop, item.batchId, job)
             job.start()
@@ -612,6 +648,7 @@ class Engine private constructor(
         store.setProgress(item.id, progress.get())
         meter.untrack(item.id)
         running.remove(item.id)
+        flushBatchActive(item.batchId, running.values.any { it.batch == item.batchId })
         val e = result.exceptionOrNull()?.let { if (it is Stopped || stop.stopped) Stopped() else it.asLoom() }
         when {
             e == null -> store.finish(item.id, result.getOrNull())

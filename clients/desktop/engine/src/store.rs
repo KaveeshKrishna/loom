@@ -129,6 +129,7 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE batches ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN display_name TEXT", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0", []);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -141,6 +142,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE batches ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN display_name TEXT", []);
         let _ = conn.execute("ALTER TABLE items ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0", []);
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
@@ -544,6 +546,25 @@ impl Store {
         })
     }
 
+    pub fn add_active_ms(&self, batch: BatchId, delta_ms: i64) -> Result<()> {
+        if delta_ms <= 0 {
+            return Ok(());
+        }
+        self.with(|c| c.execute("UPDATE batches SET active_ms = active_ms + ? WHERE id = ?", params![delta_ms, batch]).map(|_| ()))
+    }
+
+    pub fn batch_sessions_and_remote_id(&self, batch: BatchId) -> Result<(Option<String>, Vec<String>)> {
+        self.with(|c| {
+            let remote_id: Option<String> = c
+                .query_row("SELECT remote_batch_id FROM batches WHERE id = ?", [batch], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let mut st = c.prepare("SELECT session_id FROM items WHERE batch_id = ? AND session_id IS NOT NULL")?;
+            let sessions = st.query_map([batch], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((remote_id, sessions))
+        })
+    }
+
     /// Cancel a batch cleanly and return `(remote_batch_id, all_known_session_ids)`
     /// so the server can permanently wipe all uploaded files and newly created folders.
     pub fn wipe_cancel(&self, batch: BatchId) -> Result<(Option<String>, Vec<String>)> {
@@ -574,7 +595,8 @@ impl Store {
                    COUNT(i.id), SUM(i.state = 'done'), SUM(i.state = 'failed'), SUM(i.state = 'conflict'), SUM(i.state = 'skipped'),
                    COALESCE(SUM(CASE WHEN i.state IN ('skipped', 'cancelled') THEN 0 ELSE i.size END), 0),
                    COALESCE(SUM(CASE WHEN i.state = 'done' THEN i.size WHEN i.state IN ('skipped', 'cancelled') THEN 0 ELSE i.bytes_done END), 0),
-                   (SELECT error FROM items e WHERE e.batch_id = b.id AND e.state IN ('failed', 'waiting') AND e.error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1)
+                   (SELECT error FROM items e WHERE e.batch_id = b.id AND e.state IN ('failed', 'waiting') AND e.error IS NOT NULL ORDER BY e.updated_at DESC LIMIT 1),
+                   b.active_ms
                  FROM batches b LEFT JOIN items i ON i.batch_id = b.id AND i.kind = 'file'
                  {}
                  GROUP BY b.id ORDER BY b.id DESC LIMIT 500",
@@ -596,6 +618,7 @@ impl Store {
                         paused: r.get(6)?,
                         created_at: r.get(7)?,
                         finished_at: r.get(8)?,
+                        active_ms: r.get::<_, Option<i64>>(18)?.unwrap_or(0),
                         files_total: r.get(10)?,
                         files_done: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
                         files_failed: r.get::<_, Option<i64>>(12)?.unwrap_or(0),

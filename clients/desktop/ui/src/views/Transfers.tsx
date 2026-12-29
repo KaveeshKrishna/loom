@@ -10,7 +10,7 @@ import {
   Settings as SettingsIcon, FolderOpen, ExternalLink, Wifi, CloudOff, LogIn, HardDrive, Upload, FolderUp, MoreHorizontal, Trash2, FileWarning, Download,
 } from "lucide-react";
 import { api, listen, type Batch, type Item, type Snapshot, type UpdateStatus, type WipeOutcome } from "../lib/ipc";
-import { bytes, speed, timeLeft, count, ago, fileName, folderLabel } from "../lib/format";
+import { bytes, speed, timeLeft, count, ago, fileName, folderLabel, duration } from "../lib/format";
 import { Button, Dialog, IconButton, Progress, cx } from "../components/ui";
 import { ConflictDialog } from "./ConflictDialog";
 import { SettingsView } from "./Settings";
@@ -159,7 +159,11 @@ export function TransfersWindow() {
         <Dialog
           title={cancelTarget.direction === "upload" ? `Cancel upload “${cancelTarget.title}”?` : `Cancel download “${cancelTarget.title}”?`}
           onClose={() => {
-            if (!wiping) setCancelTarget(null);
+            if (!wiping) {
+              const id = cancelTarget.id;
+              setCancelTarget(null);
+              api.resume(id).then(refresh);
+            }
           }}
           footer={
             <div className="flex flex-wrap justify-end gap-2 w-full">
@@ -505,6 +509,7 @@ function BatchRow({
               {bytes(b.bytesDone)} of {bytes(b.bytesTotal)}
             </span>
             {!done && b.bytesPerSecond > 0 && <span>{timeLeft(b.bytesTotal - b.bytesDone, b.bytesPerSecond)}</span>}
+            {done && (b.activeMs ?? 0) > 0 && <span>Took {duration(b.activeMs!)}</span>}
             {done && b.finishedAt && <span>{ago(b.finishedAt)}</span>}
           </p>
           {b.filesFailed > 0 && b.lastError && (

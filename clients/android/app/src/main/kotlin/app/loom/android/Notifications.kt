@@ -103,7 +103,7 @@ object Notifications {
         )
     }
 
-    fun finished(c: Context, e: EngineEvent.BatchFinished) {
+    fun finished(c: Context, e: EngineEvent.BatchFinished, durationMs: Long = 0L) {
         // Only worth a buzz when the app isn't on screen.
         if (LoomApp.of(c).visible) return
         val verb = if (e.direction == Direction.Upload) "Uploaded" else "Downloaded"
@@ -111,6 +111,7 @@ object Notifications {
         val parts = buildList {
             add("${e.done} ${plural(e.done, "file")}")
             if (e.skipped > 0) add("${e.skipped} skipped")
+            if (durationMs > 0L) add("Took ${Format.duration(durationMs)}")
         }
         event(c, ID_FINISHED, title, parts.joinToString(" · "))
     }
@@ -159,5 +160,17 @@ object Format {
             i++
         }
         return if (v >= 100) "%.0f %s".format(v, units[i]) else "%.1f %s".format(v, units[i])
+    }
+
+    fun duration(ms: Long): String {
+        if (ms <= 0L) return "0s"
+        if (ms < 1000L) return "< 1s"
+        val s = ms / 1000L
+        if (s < 60L) return "${s}s"
+        if (s < 3600L) return "${s / 60L}m ${s % 60L}s"
+        val h = s / 3600L
+        val m = (s % 3600L) / 60L
+        val rem = s % 60L
+        return if (rem > 0L) "${h}h ${m}m ${rem}s" else "${h}h ${m}m"
     }
 }

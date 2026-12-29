@@ -36,7 +36,7 @@ mod imp {
             key.set_value("Icon", &format!("\"{}\",0", exe()))?;
             key.set_value("MultiSelectModel", &"Player")?;
             let (cmd, _) = key.create_subkey("command")?;
-            let arg = if background { "%V" } else { "%1" };
+            let arg = if background { r"%V\." } else { "%1" };
             cmd.set_value("", &format!("\"{}\" --upload \"{arg}\"", exe()))?;
         }
         Ok(())

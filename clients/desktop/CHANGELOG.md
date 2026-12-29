@@ -4,6 +4,12 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.8.0
+
+- **Transfer durations & reliability:** Tracks wall-clock `active_ms` (excluding paused/waiting time) in SQLite and shows `Took ...` on completed Transfers rows and completion notifications.
+- **Google Drive partial `308` retry fix & upload hardening:** Fixes buffer/offset corruption on partial HTTP `308` recovery, calls `classify()` + `spawn_blocking` in `gdrive_put_chunk`, runs `api.wipe_batch` *before* local `wipe_cancel`, enforces HTTPS + `ca_sha256` on `set_lan`, respects `use_lan` in network tests, fixes `exportMime` `+` decoding, bounds `416` retries and validates `Content-Range` starts, and slices speed-limiter bursts accurately.
+- **Security & desktop polish:** Restricts plain `http://` pairing to loopback/RFC1918/`*.local` with a warning banner, validates `approvePath`, saves device tokens before `config.json`, adds a 10-minute pairing deadline, redacts query strings from navigation logs, breaks `forward_snapshots`/`forward_events` `Arc` cycles, strips bidi filename characters, fixes `Directory\Background` `"%V\."` and `reload_main` `?`/`&`, resumes on cancel-dialog dismiss, and guards `gdrive://` destinations.
+
 ## 1.7.2
 
 - **Encrypted `.lmenc` downloads save with original filename & extension:** Parses RFC 5987 `Content-Disposition` headers (`filename*=UTF-8''...` / `filename="..."`, path-traversal & reserved-name sanitized) on Google Drive downloads while keeping `.loomdownload` partial resume files stable, updates Transfers batch/item titles to the decrypted filename immediately, trusts decrypted `Content-Range`/`Content-Length` sizes, and clearly shows **Decrypting & downloading** / **Decrypting** / **Decrypted** states.

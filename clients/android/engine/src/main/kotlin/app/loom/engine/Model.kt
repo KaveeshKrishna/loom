@@ -111,6 +111,7 @@ data class BatchView(
     val paused: Boolean,
     val createdAt: Long,
     val finishedAt: Long?,
+    val activeMs: Long = 0,
     val filesTotal: Long,
     val filesDone: Long,
     val filesFailed: Long,
@@ -214,6 +215,7 @@ data class WipeOutcome(
     val deletedFiles: Long = 0,
     val deletedDirs: Long = 0,
     val keptExisting: Long = 0,
+    val cancelledSessions: Long = 0,
 )
 
 /** Live LAN vs Internet reachability + speed benchmark from Settings. */

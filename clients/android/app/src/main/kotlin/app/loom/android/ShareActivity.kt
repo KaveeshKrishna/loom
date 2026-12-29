@@ -81,7 +81,7 @@ class ShareActivity : ComponentActivity() {
         Intent.ACTION_SEND_MULTIPLE ->
             (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
         else -> emptyList()
-    }
+    }.filter { it.scheme == "content" }
 
     /** The sharing app's permission ends with this screen, so the files are copied first. */
     private fun upload(app: LoomApp, dest: String, uris: List<Uri>) {

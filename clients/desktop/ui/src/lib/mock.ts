@@ -60,12 +60,12 @@ const batches: Batch[] =
         },
         {
           id: 2, direction: "upload", title: "Wallpapers", remoteDir: "Photos", localDir: null, state: "done", paused: false,
-          createdAt: now - 26 * 3600_000, finishedAt: now - 25 * 3600_000, filesTotal: 64, filesDone: 64, filesFailed: 0, filesConflict: 0, filesSkipped: 0,
+          createdAt: now - 26 * 3600_000, finishedAt: now - 25 * 3600_000, activeMs: 84_000, filesTotal: 64, filesDone: 64, filesFailed: 0, filesConflict: 0, filesSkipped: 0,
           bytesTotal: 380 * MB, bytesDone: 380 * MB, bytesPerSecond: 0, scanning: false, lastError: null,
         },
         {
           id: 1, direction: "download", title: "Wedding album", remoteDir: "Photos", localDir: "C:\\Users\\Alex\\Downloads\\Loom", state: "done", paused: false,
-          createdAt: now - 3 * 86_400_000, finishedAt: now - 3 * 86_400_000 + 600_000, filesTotal: 412, filesDone: 412, filesFailed: 0, filesConflict: 0, filesSkipped: 0,
+          createdAt: now - 3 * 86_400_000, finishedAt: now - 3 * 86_400_000 + 600_000, activeMs: 542_000, filesTotal: 412, filesDone: 412, filesFailed: 0, filesConflict: 0, filesSkipped: 0,
           bytesTotal: 3.4 * GB, bytesDone: 3.4 * GB, bytesPerSecond: 0, scanning: false, lastError: null,
         },
       ];

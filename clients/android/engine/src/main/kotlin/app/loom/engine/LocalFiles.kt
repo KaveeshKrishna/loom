@@ -47,7 +47,9 @@ fun skipName(name: String): Boolean {
 
 /** A name that's valid on Android's storage (FAT/exFAT SD cards are the strictest). */
 fun safeLocalName(name: String): String {
-    var s = name.map { c -> if (c in "<>:\"/\\|?*" || c.code < 32) '_' else c }.joinToString("")
+    var s = name.filterNot { it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' || it == '\u200E' || it == '\u200F' || it == '\u061C' }
+        .map { c -> if (c in "<>:\"/\\|?*" || c.code < 32) '_' else c }
+        .joinToString("")
     s = s.trimEnd('.', ' ')
     if (s.isEmpty() || s == "." || s == "..") return "_"
     if (Regex("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\.|$)", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
