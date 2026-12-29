@@ -11,14 +11,20 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async () => {
   await requireOwner();
-  const [accounts, members, stripes, snapshots, runs, mountStatus] = await Promise.all([
+  const [accounts, members, stripes, snapshotGroups, runs, mountStatus] = await Promise.all([
     prisma.googleDriveAccount.findMany({ orderBy: { createdAt: "asc" } }),
     prisma.backupPoolMember.findMany(),
     prisma.backupStripe.groupBy({ by: ["status"], _count: true }),
-    prisma.backupSnapshot.count({ where: { status: { in: ["COMPLETE", "DEGRADED"] } } }),
+    prisma.backupSnapshot.groupBy({ by: ["status"], _count: { _all: true } }),
     prisma.backupRun.count({ where: { status: { in: ["PENDING", "RUNNING", "PAUSED"] } } }),
     getStorageMountStatus({ includeWriters: false }),
   ]);
+  const snapCountOf = (st: string) => snapshotGroups.find((g) => g.status === st)?._count._all ?? 0;
+  const snapshots = snapCountOf("COMPLETE") + snapCountOf("DEGRADED");
+  const incompleteSnapshots = snapCountOf("INCOMPLETE") + snapCountOf("BUILDING");
+  const failedSnapshots = snapCountOf("FAILED");
+  const prunedSnapshots = snapCountOf("PRUNED");
+  const totalSnapshots = snapshotGroups.reduce((s, g) => s + g._count._all, 0);
 
   let totalLimit = BigInt(0);
   let totalUsedOther = BigInt(0);
@@ -40,10 +46,10 @@ export const GET = route(async () => {
 
   for (const acc of accounts) {
     if (acc.status === "NEEDS_REAUTH") needsReauthCount++;
-    if (acc.lastSuccessAt && now - acc.lastSuccessAt.getTime() > 150 * 86_400_000) inactivityRiskCount++;
-
     const accMembers = memberByAcc.get(acc.id) ?? [];
     if (accMembers.length === 0) continue;
+    const refTime = acc.lastSuccessAt?.getTime() ?? acc.createdAt.getTime();
+    if (now - refTime > 150 * 86_400_000) inactivityRiskCount++;
 
     const backupUsed = accMembers.reduce((s, m) => s + m.usedByBackupBytes, BigInt(0));
     const activeMembers = accMembers.filter((m) => m.state === "ACTIVE");
@@ -92,6 +98,10 @@ export const GET = route(async () => {
         connectedAccounts: accounts.length,
         pooledAccounts: new Set(members.map((m) => m.driveAccountId)).size,
         snapshotCount: snapshots,
+        incompleteSnapshotCount: incompleteSnapshots,
+        failedSnapshotCount: failedSnapshots,
+        prunedSnapshotCount: prunedSnapshots,
+        totalSnapshotCount: totalSnapshots,
         activeRuns: runs,
         needsReauthCount,
         inactivityRiskCount,

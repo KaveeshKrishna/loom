@@ -20,7 +20,31 @@ async function ownJob(id: string) {
 
 export const GET = route<Ctx>(async (_req, { params }) => {
   const job = await ownJob((await params).id);
-  return NextResponse.json({ id: job.id, kind: job.type, status: job.status, progress: job.progress, error: job.error, payload: job.payload });
+  const start = job.startedAt ?? job.createdAt;
+  const durationMs =
+    job.activeMs > 0
+      ? job.activeMs
+      : job.completedAt
+        ? Math.max(0, job.completedAt.getTime() - start.getTime())
+        : job.status === "COMPLETED" || job.status === "FAILED" || job.status === "CANCELLED"
+          ? Math.max(0, job.updatedAt.getTime() - start.getTime())
+          : job.status === "RUNNING"
+            ? Math.max(0, Date.now() - start.getTime())
+            : null;
+  return NextResponse.json({
+    id: job.id,
+    kind: job.type,
+    status: job.status,
+    progress: job.progress,
+    error: job.error,
+    payload: job.payload,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+    activeMs: job.activeMs,
+    durationMs,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  });
 });
 
 export const PATCH = route<Ctx>(async (req, { params }) => {

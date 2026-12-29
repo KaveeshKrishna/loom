@@ -128,6 +128,7 @@ function unwrapDek(wrapped: string, kek: Buffer): Buffer {
   const parts = wrapped.split(".");
   if (parts.length !== 3) throw new Error("Invalid wrapped DEK format");
   const [iv, tag, enc] = parts.map((p) => Buffer.from(p, "base64url"));
+  if (iv.length !== 12 || tag.length !== 16) throw new Error("Invalid wrapped DEK IV/tag length");
   const decipher = crypto.createDecipheriv("aes-256-gcm", kek, iv);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(enc), decipher.final()]);
@@ -152,6 +153,7 @@ export function decryptAndDecompressChunk(ciphertextWithTag: Buffer, dek: Buffer
   let buf = ciphertextWithTag;
   if (dek) {
     if (!nonceHex) throw new Error("Encrypted chunk is missing its AES-GCM nonce metadata");
+    if (!/^[0-9a-fA-F]{24}$/.test(nonceHex)) throw new Error("Invalid AES-GCM nonce length");
     if (buf.length < 16) throw new Error("Encrypted chunk truncated");
     const iv = Buffer.from(nonceHex, "hex");
     const tag = buf.subarray(buf.length - 16);

@@ -43,20 +43,31 @@ export const GET = route<Ctx>(async (req, { params }) => {
   }
 
   let affectedFiles: string[] = [];
+  let affectedFileCount = 0;
   if (endangeredHashes.size > 0) {
     const latestSnap = await prisma.backupSnapshot.findFirst({
       where: { repositoryId: id, status: { in: ["COMPLETE", "DEGRADED"] } },
       orderBy: { createdAt: "desc" },
     });
     if (latestSnap) {
-      const entries = await prisma.backupSnapshotEntry.findMany({
-        where: { snapshotId: latestSnap.id, type: "FILE" },
-        select: { relativePath: true, chunkHashes: true },
-      });
-      affectedFiles = entries
-        .filter((e) => ((e.chunkHashes as { h: string }[]) ?? []).some((ref) => endangeredHashes.has(ref.h)))
-        .map((e) => e.relativePath)
-        .slice(0, 200);
+      let cursor: string | undefined;
+      while (true) {
+        const entries = await prisma.backupSnapshotEntry.findMany({
+          where: { snapshotId: latestSnap.id, type: "FILE" },
+          select: { id: true, relativePath: true, chunkHashes: true },
+          orderBy: { id: "asc" },
+          take: 500,
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        });
+        if (entries.length === 0) break;
+        for (const e of entries) {
+          if (((e.chunkHashes as { h: string }[]) ?? []).some((ref) => endangeredHashes.has(ref.h))) {
+            affectedFileCount++;
+            if (affectedFiles.length < 200) affectedFiles.push(e.relativePath);
+          }
+        }
+        cursor = entries[entries.length - 1].id;
+      }
     }
   }
 
@@ -67,7 +78,7 @@ export const GET = route<Ctx>(async (req, { params }) => {
       totalBytes: packs.reduce((acc, p) => acc + p.storedSize, BigInt(0)).toString(),
       degradedOnlyPacks,
       unrecoverablePacks,
-      affectedFileCount: affectedFiles.length,
+      affectedFileCount,
       affectedFiles,
     })
   );

@@ -21,8 +21,16 @@ export const POST = route(async (req) => {
   let body: { action?: unknown; profile?: unknown } = {};
   try {
     const text = await req.text();
-    if (text.trim()) body = JSON.parse(text);
-  } catch {
+    if (text.trim()) {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        body = parsed as { action?: unknown; profile?: unknown };
+      } else {
+        throw badRequest("JSON body must be an object");
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message === "JSON body must be an object") throw err;
     throw badRequest("Invalid JSON body");
   }
 
@@ -99,7 +107,10 @@ export const GET = route(async () => {
 
   return NextResponse.json(
     {
-      jobs,
+      jobs: jobs.map((j) => ({
+        ...j,
+        durationMs: j.startedAt && j.completedAt ? Math.max(0, j.completedAt.getTime() - j.startedAt.getTime()) : null,
+      })),
       scannerStatus,
       scannerOnline: Date.now() - lastBeat < 90_000,
       processing: { pending: count("PENDING"), running: count("RUNNING"), failedLast24h: failedRecent },

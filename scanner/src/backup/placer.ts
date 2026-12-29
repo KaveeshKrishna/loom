@@ -19,6 +19,7 @@ export interface PoolAccountCandidate {
   label: string;
   state: "ACTIVE" | "DRAINING" | "OFFLINE";
   status: "CONNECTED" | "NEEDS_REAUTH" | "DISABLED" | "ERROR";
+  scopeMode?: "FULL" | "READONLY";
   quotaLimitBytes: bigint | null;
   quotaUsedBytes: bigint; // live total (Gmail + Photos + Drive + Trash)
   usedByBackupBytes: bigint;
@@ -46,6 +47,9 @@ export function computeAccountHeadroom(c: PoolAccountCandidate, now = new Date()
   }
   if (c.status !== "CONNECTED") {
     return { driveAccountId: c.driveAccountId, eligible: false, reason: `Account status: ${c.status}`, availableBytes: BigInt(0), dailyRemainingBytes: BigInt(0) };
+  }
+  if (c.scopeMode === "READONLY") {
+    return { driveAccountId: c.driveAccountId, eligible: false, reason: "Account is read-only", availableBytes: BigInt(0), dailyRemainingBytes: BigInt(0) };
   }
 
   const windowActive = c.uploadedWindowResetAt && c.uploadedWindowResetAt.getTime() > now.getTime();

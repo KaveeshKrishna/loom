@@ -127,7 +127,7 @@ export const GET = route(async () => {
       if (!p.enabled) return false;
       if (p.scopeMode === "FULL_LIBRARY") {
         const exc = Array.isArray(p.excludePatterns) ? (p.excludePatterns as string[]) : [];
-        if (exc.length > 0 && matchesExclude(relPath, exc)) return false;
+        if (exc.length > 0 && (matchesExclude(relPath, exc) || matchesExclude(`${relPath}/`, exc))) return false;
         return true;
       }
       const inc = Array.isArray(p.includePaths) ? (p.includePaths as string[]) : [];
@@ -185,6 +185,14 @@ export const GET = route(async () => {
     };
   });
 
+  const healthySnapCounts = await prisma.backupSnapshot.groupBy({
+    by: ["repositoryId"],
+    where: { status: { in: ["COMPLETE", "DEGRADED"] } },
+    _count: { _all: true },
+  });
+  const healthySnapMap = new Map<string, number>();
+  for (const g of healthySnapCounts) healthySnapMap.set(g.repositoryId, g._count._all);
+
   const mappedRepos = repos.map((r) => ({
     id: r.id,
     name: r.name,
@@ -194,7 +202,8 @@ export const GET = route(async () => {
     encryptionEnabled: r.encryptionEnabled,
     encryptionKeyMode: r.encryptionKeyMode,
     compressionCodec: r.compressionCodec,
-    snapshotCount: r._count.snapshots,
+    snapshotCount: healthySnapMap.get(r.id) ?? 0,
+    totalSnapshotCount: r._count.snapshots,
     packCount: r._count.packs,
     degradedStripes: degradedMap.get(r.id) ?? 0,
     active: activeRuns.some((run) => run.repositoryId === r.id && run.status !== "PAUSED"),

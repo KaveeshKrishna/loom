@@ -11,9 +11,14 @@ const DRIVE_API = process.env.LOOM_GDRIVE_API_BASE?.replace(/\/+$/, "") || "http
 const DRIVE_UPLOAD_API = process.env.LOOM_GDRIVE_UPLOAD_BASE?.replace(/\/+$/, "") || "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_TOKEN_URL = process.env.LOOM_GDRIVE_TOKEN_URL || "https://oauth2.googleapis.com/token";
 const ALLOW_TEST_HOSTS = process.env.LOOM_GDRIVE_ALLOW_TEST_HOSTS === "1";
-const USER_AGENT = "LoomVault/3.3.1";
+const USER_AGENT = "LoomVault/3.4.0";
 const DAY_MS = 86_400_000;
 const CHUNK_ALIGN = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB)
+
+export async function isDriveGloballyEnabled(): Promise<boolean> {
+  const row = await prisma.systemStatus.findUnique({ where: { key: "gdrive_enabled" } }).catch(() => null);
+  return row?.value !== "false";
+}
 
 function deriveGDriveKey(purpose: string): Buffer {
   const dedicated = process.env.LOOM_GDRIVE_ENCRYPTION_KEY?.trim();
@@ -95,6 +100,9 @@ async function getAccessToken(accountId: string, force = false): Promise<string>
     }
     if (!clientId || !clientSecret) throw new Error("OAuth client credentials missing");
 
+    if (!isAllowedHost(OAUTH_TOKEN_URL)) {
+      throw new Error(`Blocked non-Google OAuth token URL: ${OAUTH_TOKEN_URL}`);
+    }
     const res = await fetch(OAUTH_TOKEN_URL, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT },
@@ -131,21 +139,24 @@ async function sleep(ms: number) {
   await new Promise((r) => setTimeout(r, ms));
 }
 
-async function gdFetch(accountId: string, url: string, init: RequestInit = {}, retry = true): Promise<Response> {
+async function gdFetch(accountId: string, url: string, init: RequestInit = {}, retry = true, timeoutMs = 45_000): Promise<Response> {
   if (!isAllowedHost(url)) throw new Error(`Blocked non-Google URL: ${url}`);
   let token = await getAccessToken(accountId);
   let refreshed = false;
   const maxAttempts = retry ? 5 : 1;
 
   let hasAuth = true;
-  let curHeadersInit = init.headers;
+  const curHeadersInit = init.headers;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const headers = new Headers(curHeadersInit);
     if (hasAuth) headers.set("Authorization", `Bearer ${token}`);
     headers.set("User-Agent", USER_AGENT);
-    const res = await fetch(url, { ...init, headers, redirect: "manual" });
-    if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+    const timeoutSig = AbortSignal.timeout(timeoutMs);
+    const sig = init.signal ? AbortSignal.any([init.signal, timeoutSig]) : timeoutSig;
+    const res = await fetch(url, { ...init, headers, redirect: "manual", signal: sig });
+    if (res.status >= 300 && res.status < 400 && res.status !== 308 && res.headers.get("location")) {
       const next = new URL(res.headers.get("location")!, url).toString();
+      await res.body?.cancel().catch(() => {});
       if (!isAllowedHost(next)) throw new Error("Blocked non-Google redirect");
       if (new URL(next).origin !== new URL(url).origin) {
         hasAuth = false;
@@ -154,11 +165,13 @@ async function gdFetch(accountId: string, url: string, init: RequestInit = {}, r
       continue;
     }
     if (res.status === 401 && !refreshed) {
+      await res.body?.cancel().catch(() => {});
       refreshed = true;
       token = await getAccessToken(accountId, true);
       continue;
     }
     if (attempt < maxAttempts - 1 && (res.status === 429 || res.status >= 500)) {
+      await res.body?.cancel().catch(() => {});
       const ra = Number(res.headers.get("retry-after"));
       const delay = Number.isFinite(ra) && ra > 0 ? Math.min(30_000, ra * 1000) : Math.min(20_000, 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 500));
       await sleep(delay);
@@ -255,7 +268,7 @@ export async function uploadPackBuffer(
         method: "PUT",
         headers: { "Content-Type": "application/octet-stream", "Content-Range": contentRange, "Content-Length": String(chunk.length) },
         body: new Uint8Array(chunk),
-      });
+      }, true, 120_000);
       if (res.status === 200 || res.status === 201) {
         uploadedFile = (await res.json()) as { id: string; md5Checksum?: string; size?: string };
         break;
@@ -316,7 +329,7 @@ export async function uploadPackBuffer(
 }
 
 export async function downloadPackBuffer(accountId: string, fileId: string): Promise<Buffer> {
-  const res = await gdFetch(accountId, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`);
+  const res = await gdFetch(accountId, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`, {}, true, 180_000);
   if (!res.ok) throw new Error(`Failed to download pack ${fileId} (${res.status})`);
   return Buffer.from(await res.arrayBuffer());
 }
@@ -387,7 +400,7 @@ export async function putDriveResumableChunk(
       "Content-Length": String(data.length),
     },
     body: new Uint8Array(data),
-  });
+  }, true, 120_000);
   if (res.status === 200 || res.status === 201) {
     const file = (await res.json()) as { id: string; size?: string };
     const now = new Date();

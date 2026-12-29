@@ -1,13 +1,16 @@
 /**
- * GET   /api/backups/runs/:id — run details/progress (Owner only)
- * PATCH /api/backups/runs/:id { action: "pause"|"resume"|"cancel" }
+ * GET   /api/backups/runs/:id — run details/progress/duration (Owner only)
+ * PATCH /api/backups/runs/:id { action: "pause"|"resume"|"cancel"|"retry", passphrase? }
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, conflict, notFound, toJson } from "@/lib/http";
+import { encryptSecret } from "@/lib/gdrive/crypto";
 import { notifyScanner } from "@/lib/jobs";
 
 type Ctx = { params: Promise<{ id: string }> };
+
+const LIVE_HEARTBEAT_WINDOW_MS = 30_000;
 
 function scrubPayload(payload: unknown): Record<string, unknown> {
   if (!payload || typeof payload !== "object") return {};
@@ -17,12 +20,20 @@ function scrubPayload(payload: unknown): Record<string, unknown> {
   return p;
 }
 
+function durationOf(r: { status: string; activeMs: number; startedAt: Date | null; completedAt: Date | null; stats: unknown }): number | null {
+  const st = (r.stats ?? {}) as Record<string, unknown>;
+  if (typeof st.durationMs === "number" && st.durationMs >= 0) return st.durationMs;
+  if (r.activeMs > 0) return r.activeMs;
+  if (r.startedAt && r.completedAt) return Math.max(0, r.completedAt.getTime() - r.startedAt.getTime());
+  return null;
+}
+
 export const GET = route<Ctx>(async (_req, { params }) => {
   await requireOwner();
   const { id } = await params;
   const run = await prisma.backupRun.findUnique({ where: { id } });
   if (!run) throw notFound("Backup run not found");
-  return NextResponse.json(toJson({ run: { ...run, payload: scrubPayload(run.payload) } }));
+  return NextResponse.json(toJson({ run: { ...run, payload: scrubPayload(run.payload), durationMs: durationOf(run) } }));
 });
 
 export const PATCH = route<Ctx>(async (req, { params }) => {
@@ -30,21 +41,60 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   const { id } = await params;
   const existing = await prisma.backupRun.findUnique({ where: { id } });
   if (!existing) throw notFound("Backup run not found");
-  const { action } = await readJson<{ action?: unknown }>(req);
-  // Resume restores RUNNING if the worker had already started this run (otherwise PENDING).
+  const body = await readJson<{ action?: unknown; passphrase?: unknown }>(req);
+  const action = body.action;
+
+  if (action === "retry") {
+    if (existing.status !== "FAILED" && existing.status !== "CANCELLED") {
+      throw conflict("Only failed or cancelled runs can be retried.");
+    }
+    const existingPayload = scrubPayload(existing.payload);
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "backup_repositories" WHERE id = ${existing.repositoryId} FOR UPDATE`;
+      const active = await tx.backupRun.count({
+        where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
+      });
+      if (active > 0) throw conflict("Another backup or maintenance run is already active or paused for this vault.");
+      return tx.backupRun.update({
+        where: { id },
+        data: {
+          status: "PENDING",
+          workerId: null,
+          attemptCount: 0,
+          nextAttemptAt: null,
+          completedAt: null,
+          error: null,
+          payload: {
+            ...existingPayload,
+            ...(existing.snapshotId ? { resumeSnapshotId: existing.snapshotId } : {}),
+            ...(typeof body.passphrase === "string" && body.passphrase
+              ? { passphraseEnc: encryptSecret(body.passphrase, "backup-run-passphrase") }
+              : {}),
+          } as object,
+        },
+      });
+    });
+    await notifyScanner();
+    return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload), durationMs: durationOf(updated) } }));
+  }
+
+  // If resuming a PAUSED run whose worker exited (restart / stale heartbeat), transition to PENDING so the scanner re-claims it!
+  const workerAlive =
+    Boolean(existing.workerId) &&
+    Boolean(existing.heartbeatAt) &&
+    Date.now() - existing.heartbeatAt!.getTime() < LIVE_HEARTBEAT_WINDOW_MS;
   const nextStatus =
     action === "pause"
       ? "PAUSED"
       : action === "resume"
-        ? existing.startedAt
+        ? workerAlive
           ? "RUNNING"
           : "PENDING"
         : action === "cancel"
           ? "CANCELLED"
           : null;
-  if (!nextStatus) throw badRequest("action must be pause, resume, or cancel");
+  if (!nextStatus) throw badRequest("action must be pause, resume, cancel, or retry");
 
-  // Guard state transitions so finished runs can never be replayed accidentally.
   if (existing.status === "COMPLETED" || existing.status === "FAILED" || existing.status === "CANCELLED") {
     throw conflict(`Cannot ${String(action)} a run that is already ${existing.status.toLowerCase()}.`);
   }
@@ -60,7 +110,8 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     where: { id, status: existing.status },
     data: {
       status: nextStatus,
-      ...(nextStatus === "CANCELLED" ? { completedAt: new Date() } : {}),
+      ...(nextStatus === "PENDING" ? { workerId: null, nextAttemptAt: null } : {}),
+      ...(nextStatus === "CANCELLED" ? { completedAt: new Date(), workerId: null } : {}),
       ...(nextPayload !== undefined ? { payload: nextPayload as object } : {}),
     },
   });
@@ -68,7 +119,6 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     throw conflict("Run state changed concurrently. Refresh and try again.");
   }
   const updated = await prisma.backupRun.findUniqueOrThrow({ where: { id } });
-  // If cancelling a queued or paused DRAIN before the worker finishes, restore its prior ACTIVE/OFFLINE state right away.
   if (nextStatus === "CANCELLED" && existing.kind === "DRAIN" && existing.status !== "RUNNING") {
     const p = (existing.payload ?? {}) as Record<string, unknown>;
     const drainAccId = typeof p.driveAccountId === "string" ? p.driveAccountId : "";
@@ -83,5 +133,5 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     }
   }
   if (nextStatus === "PENDING" || nextStatus === "RUNNING") await notifyScanner();
-  return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload) } }));
+  return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload), durationMs: durationOf(updated) } }));
 });

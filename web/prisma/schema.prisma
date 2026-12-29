@@ -76,6 +76,7 @@ model Session {
 
   @@index([userId])
   @@index([deviceId])
+  @@index([expiresAt])
   @@map("sessions")
 }
 
@@ -107,6 +108,7 @@ model Verification {
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
 
+  @@index([identifier, expiresAt])
   @@map("verifications")
 }
 
@@ -160,6 +162,7 @@ model ContentIdentity {
   videoCaches VideoCache[]
 
   @@unique([size, fastHash])
+  @@index([createdAt])
   @@map("content_identities")
 }
 
@@ -364,6 +367,7 @@ model ScanJob {
   user           User?       @relation(fields: [requestedBy], references: [id])
 
   @@index([status, type, requestedAt])
+  @@index([type, status, completedAt])
   @@map("scan_jobs")
 }
 
@@ -407,6 +411,7 @@ model AuditLog {
   user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([timestamp])
+  @@index([userId])
   @@map("audit_logs")
 }
 
@@ -453,20 +458,23 @@ model TrashItem {
 // ─────────────────────────────────────────────
 
 model BackgroundJob {
-  id          String   @id @default(cuid())
-  // COPY, MOVE, FOLDER_DELETE, UPLOAD_FINALIZE
+  id          String    @id @default(cuid())
+  // COPY, MOVE, FOLDER_DELETE, UPLOAD_FINALIZE, GDRIVE_*
   type        String
-  // PENDING, RUNNING, COMPLETED, FAILED, CANCELLED
+  // PENDING, RUNNING, PAUSED, COMPLETED, FAILED, CANCELLED
   status      String
   // Operation-specific payload (source, dest, fileNodeIds, etc.)
   payload     Json
   error       String?
-  progress    Int      @default(0)  // 0–100
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  progress    Int       @default(0)  // 0–100
+  activeMs    Int       @default(0)
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
   userId      String
 
-  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, status])
   @@map("background_jobs")
@@ -525,6 +533,7 @@ model UploadSession {
   @@index([userId, batchId])
   @@index([deviceId])
   @@index([expiresAt])
+  @@index([updatedAt])
   @@map("upload_sessions")
 }
 
@@ -823,6 +832,7 @@ model GDriveOAuthState {
   oauthClient        GDriveOAuthClient? @relation(fields: [oauthClientId], references: [id], onDelete: SetNull)
 
   @@index([expiresAt])
+  @@index([userId])
   @@map("gdrive_oauth_states")
 }
 
@@ -855,6 +865,8 @@ model GDriveUploadSession {
   @@index([driveAccountId, userId])
   @@index([driveAccountId, batchId])
   @@index([expiresAt])
+  @@index([status, updatedAt])
+  @@index([userId])
   @@map("gdrive_upload_sessions")
 }
 
@@ -930,6 +942,7 @@ enum BackupPlacementStrategy {
 
 enum BackupSnapshotStatus {
   BUILDING
+  INCOMPLETE
   COMPLETE
   DEGRADED
   PRUNED
@@ -1099,6 +1112,9 @@ model BackupSnapshot {
   modifiedCount    Int                   @default(0)
   unchangedCount   Int                   @default(0)
   deletedCount     Int                   @default(0)
+  filesTotal       Int                   @default(0)
+  attemptCount     Int                   @default(0)
+  lastCheckpointAt DateTime?
   durationMs       Int?
   manifestDriveIds Json                  @default("[]")
   manifestFileIds  Json                  @default("[]")
@@ -1110,9 +1126,11 @@ model BackupSnapshot {
   repository       BackupRepository      @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
   policy           BackupPolicy?         @relation(fields: [policyId], references: [id], onDelete: SetNull)
   entries          BackupSnapshotEntry[]
+  fileCheckpoints  BackupFileCheckpoint[]
   runs             BackupRun[]
 
   @@index([repositoryId, createdAt])
+  @@index([repositoryId, status])
   @@index([policyId])
   @@map("backup_snapshots")
 }
@@ -1142,6 +1160,7 @@ model BackupPack {
   shardIndex     Int                @default(0)
   driveAccountId String
   driveFileId    String
+  driveFileName  String?
   driveMd5       String?
   rawSize        BigInt             @default(0)
   storedSize     BigInt             @default(0)
@@ -1205,28 +1224,51 @@ model BackupSnapshotEntry {
   @@map("backup_snapshot_entries")
 }
 
-model BackupRun {
-  id           String          @id @default(cuid())
-  repositoryId String
-  policyId     String?
-  snapshotId   String?
-  kind         BackupRunKind
-  status       BackupRunStatus @default(PENDING)
-  payload      Json            @default("{}")
-  progress     Int             @default(0)
-  stats        Json            @default("{}")
-  error        String?
-  requestedBy  String?
-  startedAt    DateTime?
-  completedAt  DateTime?
-  heartbeatAt  DateTime?
-  createdAt    DateTime        @default(now())
+model BackupFileCheckpoint {
+  id             String         @id @default(cuid())
+  snapshotId     String
+  relativePath   String
+  sourceVersion  String?
+  committedBytes BigInt         @default(0)
+  chunkRefs      Json           @default("[]")
+  updatedAt      DateTime       @updatedAt
 
-  repository   BackupRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
-  policy       BackupPolicy?    @relation(fields: [policyId], references: [id], onDelete: SetNull)
-  snapshot     BackupSnapshot?  @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
+  snapshot       BackupSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+
+  @@unique([snapshotId, relativePath])
+  @@index([snapshotId])
+  @@map("backup_file_checkpoints")
+}
+
+model BackupRun {
+  id            String          @id @default(cuid())
+  repositoryId  String
+  policyId      String?
+  snapshotId    String?
+  kind          BackupRunKind
+  status        BackupRunStatus @default(PENDING)
+  payload       Json            @default("{}")
+  progress      Int             @default(0)
+  stats         Json            @default("{}")
+  error         String?
+  requestedBy   String?
+  activeMs      Int             @default(0)
+  attemptCount  Int             @default(0)
+  maxAttempts   Int             @default(3)
+  nextAttemptAt DateTime?
+  workerId      String?
+  startedAt     DateTime?
+  completedAt   DateTime?
+  heartbeatAt   DateTime?
+  createdAt     DateTime        @default(now())
+
+  repository    BackupRepository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  policy        BackupPolicy?    @relation(fields: [policyId], references: [id], onDelete: SetNull)
+  snapshot      BackupSnapshot?  @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
 
   @@index([status, createdAt])
   @@index([repositoryId, createdAt])
+  @@index([policyId])
+  @@index([snapshotId])
   @@map("backup_runs")
 }

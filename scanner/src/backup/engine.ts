@@ -15,9 +15,10 @@
  */
 
 import fs from "fs/promises";
-import { createReadStream, createWriteStream } from "fs";
+import { constants as fsConstants, createWriteStream } from "fs";
 import path from "path";
 import crypto from "crypto";
+import mime from "mime-types";
 import type { BackupPack, BackupRepository, BackupRun, Prisma } from "@prisma/client";
 import { prisma, log, MEDIA_ROOT, TRASH_DIR, isIgnoredName, sourceVersionOf, publishChange } from "../common.js";
 import { streamFastCdcChunks, sha256Buf } from "./chunker.js";
@@ -28,6 +29,10 @@ import { decryptGDriveSecret, deleteDrivePack, downloadPackBuffer, ensureDriveFo
 import { buildAlignedLmencHeader, buildLmencStorageName, encryptLmencBlock, lmencCiphertextSize } from "./e2e-file.js";
 
 const PACK_MAGIC = Buffer.from("LMVP01");
+const INTRA_FILE_CHECKPOINT_BYTES = 128 * 1024 * 1024;
+const CHECKPOINT_ENTRY_INTERVAL = 25;
+const CHECKPOINT_TIME_INTERVAL_MS = 30_000;
+const READ_HIGH_WATER_MARK = 1024 * 1024; // 1 MiB stream buffer
 
 /** Linear-time wildcard matcher (ReDoS-immune). */
 function globMatch(pat: string, str: string): boolean {
@@ -162,18 +167,19 @@ async function indexRestoredFile(relPath: string, size: number, mtime: Date, isD
   }
   const name = parts[parts.length - 1];
   const parentPath = norm.includes("/") ? norm.slice(0, norm.lastIndexOf("/")) : "";
-  const sv = sourceVersionOf(size, Math.floor(mtime.getTime()));
+  const sv = sourceVersionOf(size, mtime.getTime());
+  const mimeType = (mime.lookup(name) || null) as string | null;
   const existing = await prisma.fileNode.findFirst({ where: { relativePath: norm, inTrash: false }, select: { id: true } });
   if (existing) {
     const updated = await prisma.fileNode.update({
       where: { id: existing.id },
-      data: { name, parentPath, type: "FILE", size: BigInt(size), modifiedAt: mtime, sourceVersion: sv, inTrash: false, contentIdentityId: null, browserCompatible: null },
+      data: { name, parentPath, type: "FILE", size: BigInt(size), mimeType, modifiedAt: mtime, sourceVersion: sv, inTrash: false, contentIdentityId: null, browserCompatible: null },
       select: { id: true },
     });
     return updated.id;
   }
   const created = await prisma.fileNode.create({
-    data: { name, relativePath: norm, parentPath, type: "FILE", size: BigInt(size), modifiedAt: mtime, sourceVersion: sv, inTrash: false },
+    data: { name, relativePath: norm, parentPath, type: "FILE", size: BigInt(size), mimeType, modifiedAt: mtime, sourceVersion: sv, inTrash: false },
     select: { id: true },
   });
   return created.id;
@@ -272,6 +278,7 @@ async function loadPoolCandidates(repositoryId: string, refreshLive = true): Pro
       label: m.driveAccount.label,
       state: m.state,
       status: m.driveAccount.status,
+      scopeMode: m.driveAccount.scopeMode,
       quotaLimitBytes: limit,
       quotaUsedBytes: usage,
       usedByBackupBytes: m.usedByBackupBytes,
@@ -400,7 +407,8 @@ async function flushStripe(
               shardIndex: 0,
               driveAccountId: dest.driveAccountId,
               driveFileId: up.fileId,
-              driveMd5: up.md5,
+              driveFileName: packName,
+              driveMd5: up.md5 ?? null,
               rawSize: BigInt(pack.rawSize),
               storedSize: BigInt(up.size),
               chunkCount: pack.chunks.length,
@@ -455,10 +463,10 @@ async function flushStripe(
         const u2 = up2;
         await prisma.$transaction(async (tx) => {
           const p1 = await tx.backupPack.create({
-            data: { repositoryId: repo.id, stripeId: stripe.id, role: "DATA", shardIndex: 0, driveAccountId: d1.driveAccountId, driveFileId: u1.fileId, driveMd5: u1.md5 ?? null, rawSize: BigInt(pack.rawSize), storedSize: BigInt(u1.size), chunkCount: pack.chunks.length },
+            data: { repositoryId: repo.id, stripeId: stripe.id, role: "DATA", shardIndex: 0, driveAccountId: d1.driveAccountId, driveFileId: u1.fileId, driveFileName: `${packName}.0`, driveMd5: u1.md5 ?? null, rawSize: BigInt(pack.rawSize), storedSize: BigInt(u1.size), chunkCount: pack.chunks.length },
           });
           await tx.backupPack.create({
-            data: { repositoryId: repo.id, stripeId: stripe.id, role: "MIRROR", shardIndex: 1, driveAccountId: d2.driveAccountId, driveFileId: u2.fileId, driveMd5: u2.md5 ?? null, rawSize: BigInt(pack.rawSize), storedSize: BigInt(u2.size), chunkCount: pack.chunks.length },
+            data: { repositoryId: repo.id, stripeId: stripe.id, role: "MIRROR", shardIndex: 1, driveAccountId: d2.driveAccountId, driveFileId: u2.fileId, driveFileName: `${packName}.1`, driveMd5: u2.md5 ?? null, rawSize: BigInt(pack.rawSize), storedSize: BigInt(u2.size), chunkCount: pack.chunks.length },
           });
           await tx.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: d1.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(u1.size) } } });
           await tx.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: d2.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(u2.size) } } });
@@ -525,12 +533,13 @@ async function flushStripe(
       const dest = targets[i];
       const pack = packs[i];
       const folderId = await ensureBackupFolderForMember(repo, dest as PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null });
-      const up = await uploadPackBuffer(dest.driveAccountId, folderId, `stripe_${stripe.id}_d${i}.lmvp`, pack.buffer, bandwidthBps);
+      const dataFileName = `stripe_${stripe.id}_d${i}.lmvp`;
+      const up = await uploadPackBuffer(dest.driveAccountId, folderId, dataFileName, pack.buffer, bandwidthBps);
       uploadedForRollback.push({ accountId: dest.driveAccountId, fileId: up.fileId });
 
       const createdPack = await prisma.$transaction(async (tx) => {
         const cp = await tx.backupPack.create({
-          data: { repositoryId: repo.id, stripeId: stripe.id, role: "DATA", shardIndex: i, driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveMd5: up.md5, rawSize: BigInt(pack.rawSize), storedSize: BigInt(up.size), chunkCount: pack.chunks.length },
+          data: { repositoryId: repo.id, stripeId: stripe.id, role: "DATA", shardIndex: i, driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveFileName: dataFileName, driveMd5: up.md5 ?? null, rawSize: BigInt(pack.rawSize), storedSize: BigInt(up.size), chunkCount: pack.chunks.length },
         });
         await tx.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(up.size) } } });
         for (const ch of pack.chunks) {
@@ -555,12 +564,13 @@ async function flushStripe(
       const dest = targets[packs.length + p];
       const buf = parityShards[p];
       const folderId = await ensureBackupFolderForMember(repo, dest as PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null });
-      const up = await uploadPackBuffer(dest.driveAccountId, folderId, `stripe_${stripe.id}_p${p}.lmvp`, buf, bandwidthBps);
+      const parityFileName = `stripe_${stripe.id}_p${p}.lmvp`;
+      const up = await uploadPackBuffer(dest.driveAccountId, folderId, parityFileName, buf, bandwidthBps);
       uploadedForRollback.push({ accountId: dest.driveAccountId, fileId: up.fileId });
 
       const createdParity = await prisma.$transaction(async (tx) => {
         const cp = await tx.backupPack.create({
-          data: { repositoryId: repo.id, stripeId: stripe.id, role: "PARITY", shardIndex: packs.length + p, driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveMd5: up.md5, rawSize: BigInt(buf.length), storedSize: BigInt(up.size), chunkCount: 0 },
+          data: { repositoryId: repo.id, stripeId: stripe.id, role: "PARITY", shardIndex: packs.length + p, driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveFileName: parityFileName, driveMd5: up.md5 ?? null, rawSize: BigInt(buf.length), storedSize: BigInt(up.size), chunkCount: 0 },
         });
         await tx.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(up.size) } } });
         return cp;
@@ -579,7 +589,9 @@ async function flushStripe(
     if (committedPackIds.length > 0) {
       // Restore any chunks that existed before this stripe rather than deleting them,
       // and delete only brand-new chunks pointing to the rolled-back packs.
+      const priorIds = new Set<string>();
       for (const prior of priorChunks.values()) {
+        priorIds.add(prior.id);
         if (prior.packId && committedPackIds.includes(prior.packId)) continue;
         await prisma.backupChunk
           .updateMany({
@@ -588,7 +600,14 @@ async function flushStripe(
           })
           .catch(() => {});
       }
-      await prisma.backupChunk.deleteMany({ where: { packId: { in: committedPackIds } } }).catch(() => {});
+      await prisma.backupChunk
+        .deleteMany({
+          where: {
+            packId: { in: committedPackIds },
+            ...(priorIds.size > 0 ? { id: { notIn: [...priorIds] } } : {}),
+          },
+        })
+        .catch(() => {});
       await prisma.backupPack.deleteMany({ where: { id: { in: committedPackIds } } }).catch(() => {});
     }
     for (const inc of committedIncrements) {
@@ -608,27 +627,39 @@ async function syncManifestQuorum(
   dek: Buffer | null,
   candidates: (PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null })[]
 ): Promise<string[]> {
-  const [snap, packs] = await Promise.all([
+  const [snap, packs, stripes] = await Promise.all([
     prisma.backupSnapshot.findUniqueOrThrow({ where: { id: snapshotId } }),
     prisma.backupPack.findMany({ where: { repositoryId: repo.id } }),
+    prisma.backupStripe.findMany({ where: { repositoryId: repo.id } }),
   ]);
 
-  const jsonParts: string[] = [
-    `{"format":"loomvault-manifest-v1","repository":${JSON.stringify({
-      id: repo.id,
-      name: repo.name,
-      redundancyMode: repo.redundancyMode,
-      dataShards: repo.dataShards,
-      parityShards: repo.parityShards,
-      encryptionEnabled: repo.encryptionEnabled,
-      salt: repo.salt,
-      wrappedDekPassphraseEnc: repo.wrappedDekPassphraseEnc,
-    })},"snapshot":${JSON.stringify({
-      id: snap.id,
-      createdAt: snap.createdAt.toISOString(),
-      fileCount: snap.fileCount,
-      rawBytes: snap.rawBytes.toString(),
-    })},"entries":[`,
+  const chunksOut: Buffer[] = [
+    Buffer.from(
+      `{"format":"loomvault-manifest-v2","repository":${JSON.stringify({
+        id: repo.id,
+        name: repo.name,
+        redundancyMode: repo.redundancyMode,
+        dataShards: repo.dataShards,
+        parityShards: repo.parityShards,
+        encryptionEnabled: repo.encryptionEnabled,
+        salt: repo.salt,
+        wrappedDekPassphraseEnc: repo.wrappedDekPassphraseEnc,
+      })},"snapshot":${JSON.stringify({
+        id: snap.id,
+        createdAt: snap.createdAt.toISOString(),
+        fileCount: snap.fileCount,
+        rawBytes: snap.rawBytes.toString(),
+      })},"stripes":${JSON.stringify(
+        stripes.map((st) => ({
+          id: st.id,
+          redundancyMode: st.redundancyMode,
+          dataShards: st.dataShards,
+          parityShards: st.parityShards,
+          shardSizeBytes: st.shardSizeBytes.toString(),
+        }))
+      )},"entries":[`,
+      "utf8"
+    ),
   ];
 
   let entryCursor: string | undefined;
@@ -641,8 +672,9 @@ async function syncManifestQuorum(
       ...(entryCursor ? { cursor: { id: entryCursor }, skip: 1 } : {}),
     });
     if (batch.length === 0) break;
+    const part: string[] = [];
     for (const e of batch) {
-      jsonParts.push(
+      part.push(
         `${firstEntry ? "" : ","}${JSON.stringify({
           relativePath: e.relativePath,
           type: e.type,
@@ -654,22 +686,28 @@ async function syncManifestQuorum(
       );
       firstEntry = false;
     }
+    chunksOut.push(Buffer.from(part.join(""), "utf8"));
     entryCursor = batch[batch.length - 1].id;
   }
 
-  jsonParts.push(
-    `],"packs":${JSON.stringify(
-      packs.map((p) => ({
-        id: p.id,
-        stripeId: p.stripeId,
-        role: p.role,
-        shardIndex: p.shardIndex,
-        driveAccountId: p.driveAccountId,
-        driveFileId: p.driveFileId,
-        storedSize: p.storedSize.toString(),
-        rawSize: p.rawSize.toString(),
-      }))
-    )},"chunks":[`
+  chunksOut.push(
+    Buffer.from(
+      `],"packs":${JSON.stringify(
+        packs.map((p) => ({
+          id: p.id,
+          stripeId: p.stripeId,
+          role: p.role,
+          shardIndex: p.shardIndex,
+          driveAccountId: p.driveAccountId,
+          driveFileId: p.driveFileId,
+          driveFileName: p.driveFileName ?? null,
+          driveMd5: p.driveMd5 ?? null,
+          storedSize: p.storedSize.toString(),
+          rawSize: p.rawSize.toString(),
+        }))
+      )},"chunks":[`,
+      "utf8"
+    )
   );
 
   let chunkCursor: string | undefined;
@@ -682,8 +720,9 @@ async function syncManifestQuorum(
       ...(chunkCursor ? { cursor: { id: chunkCursor }, skip: 1 } : {}),
     });
     if (batch.length === 0) break;
+    const part: string[] = [];
     for (const c of batch) {
-      jsonParts.push(
+      part.push(
         `${firstChunk ? "" : ","}${JSON.stringify({
           sha256: c.sha256,
           rawSize: c.rawSize,
@@ -697,18 +736,19 @@ async function syncManifestQuorum(
       );
       firstChunk = false;
     }
+    chunksOut.push(Buffer.from(part.join(""), "utf8"));
     chunkCursor = batch[batch.length - 1].id;
   }
-  jsonParts.push("]}");
+  chunksOut.push(Buffer.from("]}", "utf8"));
 
-  let payload = Buffer.from(jsonParts.join(""), "utf8");
-  jsonParts.length = 0;
+  let payload = Buffer.concat(chunksOut);
+  chunksOut.length = 0;
   if (dek) {
     const enc = encryptChunk(payload, dek);
     payload = Buffer.concat([
       Buffer.from(
         JSON.stringify({
-          v: 1,
+          v: 2,
           enc: "aes-256-gcm",
           n: enc.nonceHex,
           salt: repo.salt,
@@ -720,8 +760,16 @@ async function syncManifestQuorum(
   }
 
   const eligible = candidates
-    .filter((c) => computeAccountHeadroom(c).eligible)
-    .slice(0, Math.max(1, repo.manifestQuorum));
+    .map((c) => ({ c, hr: computeAccountHeadroom(c) }))
+    .filter((x) => x.hr.eligible && x.hr.availableBytes >= BigInt(payload.length))
+    .sort((a, b) => (a.hr.availableBytes > b.hr.availableBytes ? -1 : a.hr.availableBytes < b.hr.availableBytes ? 1 : b.c.priority - a.c.priority))
+    .slice(0, Math.max(1, repo.manifestQuorum))
+    .map((x) => x.c);
+
+  const oldManifests = Array.isArray(snap.manifestFileIds)
+    ? (snap.manifestFileIds as { accountId: string; fileId: string; size?: number }[])
+    : [];
+
   const syncedAccountIds: string[] = [];
   const manifestFileIds: { accountId: string; fileId: string; size: number }[] = [];
   for (const m of eligible) {
@@ -745,11 +793,46 @@ async function syncManifestQuorum(
       log("WARN", `Manifest quorum sync failed on ${m.label}`, { error: String(err) });
     }
   }
-  await prisma.backupSnapshot.update({
-    where: { id: snapshotId },
-    data: { manifestDriveIds: syncedAccountIds, manifestFileIds },
-  });
+  if (manifestFileIds.length > 0) {
+    await prisma.backupSnapshot.update({
+      where: { id: snapshotId },
+      data: { manifestDriveIds: syncedAccountIds, manifestFileIds },
+    });
+    // Clean superseded manifest copies after the new quorum succeeded.
+    for (const old of oldManifests) {
+      if (!old?.accountId || !old?.fileId) continue;
+      if (manifestFileIds.some((nm) => nm.fileId === old.fileId)) continue;
+      const del = await deleteDrivePack(old.accountId, old.fileId).then(() => true, () => false);
+      if (del && typeof old.size === "number" && old.size > 0) {
+        await decUsedBackupBytes(repo.id, old.accountId, BigInt(old.size));
+      }
+    }
+  }
   return syncedAccountIds;
+}
+
+async function refreshLiveManifests(
+  repo: BackupRepository,
+  dek: Buffer | null,
+  candidates: (PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null })[]
+): Promise<number> {
+  if (repo.encryptionEnabled && !dek) return 0;
+  const liveSnaps = await prisma.backupSnapshot.findMany({
+    where: { repositoryId: repo.id, status: { in: ["COMPLETE", "DEGRADED"] } },
+    select: { id: true },
+    orderBy: { createdAt: "desc" },
+    take: 50,
+  });
+  let refreshed = 0;
+  for (const s of liveSnaps) {
+    try {
+      await syncManifestQuorum(repo, s.id, dek, candidates);
+      refreshed++;
+    } catch (err) {
+      log("WARN", `Manifest refresh failed for snapshot ${s.id}`, { error: String(err) });
+    }
+  }
+  return refreshed;
 }
 
 async function downloadVerifiedPack(pack: { driveAccountId: string; driveFileId: string; storedSize: bigint; driveMd5: string | null }): Promise<Buffer> {
@@ -827,7 +910,7 @@ async function assertMediaMounted(): Promise<void> {
   const entries = await fs.readdir(MEDIA_ROOT).catch((err) => {
     throw new Error(`Media storage (${MEDIA_ROOT}) is unreadable (${(err as NodeJS.ErrnoException).code ?? "error"}). Drive may be detached.`);
   });
-  const liveCount = entries.filter((n) => n !== "." && n !== "..").length;
+  const liveCount = entries.filter((n) => n !== "." && n !== ".." && !isIgnoredName(n)).length;
   if (liveCount === 0) {
     const indexed = await prisma.fileNode.count({ where: { inTrash: false, type: "FILE" } });
     if (indexed > 0) {
@@ -838,9 +921,11 @@ async function assertMediaMounted(): Promise<void> {
   }
 }
 
-async function waitIfPausedOrCancelled(runId: string): Promise<"continue" | "cancelled"> {
+async function waitIfPausedOrCancelled(runId: string, isStopping?: () => boolean): Promise<"continue" | "cancelled" | "stopping"> {
+  if (isStopping?.()) return "stopping";
   let wasPaused = false;
   while (true) {
+    if (isStopping?.()) return "stopping";
     const r = await prisma.backupRun.findUnique({ where: { id: runId }, select: { status: true } });
     if (!r || r.status === "CANCELLED") return "cancelled";
     if (r.status !== "PAUSED") {
@@ -900,9 +985,10 @@ function gfsKeepSet(
   return keep;
 }
 
-async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; packsDeleted: number; reclaimedBytes: bigint }> {
+async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; packsDeleted: number; reclaimedBytes: bigint; deleteFailures: number }> {
+  // Preserve chunks referenced by COMPLETE, DEGRADED, BUILDING, AND resumable INCOMPLETE snapshots!
   const liveSnaps = await prisma.backupSnapshot.findMany({
-    where: { repositoryId: repoId, status: { in: ["COMPLETE", "DEGRADED", "BUILDING"] } },
+    where: { repositoryId: repoId, status: { in: ["COMPLETE", "DEGRADED", "BUILDING", "INCOMPLETE"] } },
     select: { id: true },
   });
   const liveHashes = new Set<string>();
@@ -921,6 +1007,14 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
         for (const ref of (e.chunkHashes as { h: string }[]) ?? []) liveHashes.add(ref.h);
       }
       cursor = entries[entries.length - 1].id;
+    }
+    // Also keep chunks referenced by intra-file checkpoints of BUILDING/INCOMPLETE snapshots.
+    const fcps = await prisma.backupFileCheckpoint.findMany({
+      where: { snapshotId: s.id },
+      select: { chunkRefs: true },
+    });
+    for (const fcp of fcps) {
+      for (const ref of (fcp.chunkRefs as { h: string }[]) ?? []) liveHashes.add(ref.h);
     }
   }
 
@@ -946,16 +1040,22 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
     chunksDeleted += res.count;
   }
 
-  // Stripe-aware pack sweep:
-  //  - Standalone (no stripeId) DATA packs with 0 chunks are deleted directly.
-  //  - Striped packs (DATA + PARITY + MIRROR) are deleted together ONLY when ALL DATA packs in that stripe have 0 chunks.
+  // Stripe-aware pack sweep — ONLY remove DB rows & decrement usage when Google Drive confirms deletion (or 404)!
   let packsDeleted = 0;
+  let deleteFailures = 0;
   let reclaimedBytes = BigInt(0);
   const standaloneEmpty: BackupPack[] = await prisma.backupPack.findMany({
     where: { repositoryId: repoId, stripeId: null, chunks: { none: {} } },
   });
   for (const ep of standaloneEmpty) {
-    await deleteDrivePack(ep.driveAccountId, ep.driveFileId).catch(() => {});
+    const deleted = await deleteDrivePack(ep.driveAccountId, ep.driveFileId).then(() => true, (err) => {
+      log("WARN", `GC failed to delete standalone pack ${ep.driveFileId}`, { error: String(err) });
+      return false;
+    });
+    if (!deleted) {
+      deleteFailures++;
+      continue;
+    }
     await decUsedBackupBytes(repoId, ep.driveAccountId, ep.storedSize);
     await prisma.backupPack.delete({ where: { id: ep.id } });
     reclaimedBytes += ep.storedSize;
@@ -970,24 +1070,38 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
     const dataPacks = st.packs.filter((p) => p.role === "DATA");
     const allDataEmpty = dataPacks.every((p) => p._count.chunks === 0);
     if (!allDataEmpty) continue;
+    let stripeAllDeleted = true;
     for (const p of st.packs) {
-      await deleteDrivePack(p.driveAccountId, p.driveFileId).catch(() => {});
+      const deleted = await deleteDrivePack(p.driveAccountId, p.driveFileId).then(() => true, (err) => {
+        log("WARN", `GC failed to delete stripe pack ${p.driveFileId}`, { error: String(err) });
+        return false;
+      });
+      if (!deleted) {
+        deleteFailures++;
+        stripeAllDeleted = false;
+        continue;
+      }
       await decUsedBackupBytes(repoId, p.driveAccountId, p.storedSize);
       await prisma.backupPack.delete({ where: { id: p.id } });
       reclaimedBytes += p.storedSize;
       packsDeleted++;
     }
-    await prisma.backupStripe.delete({ where: { id: st.id } }).catch(() => {});
+    if (stripeAllDeleted) {
+      await prisma.backupStripe.delete({ where: { id: st.id } }).catch(() => {});
+    }
   }
 
-  // Delete tracked manifest files for PRUNED snapshots and decrement member usage cleanly.
+  // Delete tracked manifest files & leftover entry rows for PRUNED snapshots; keep only failed manifest refs for retry!
   const prunedSnaps = await prisma.backupSnapshot.findMany({
     where: { repositoryId: repoId, status: "PRUNED" },
     select: { id: true, manifestFileIds: true },
   });
   for (const ps of prunedSnaps) {
+    await prisma.backupSnapshotEntry.deleteMany({ where: { snapshotId: ps.id } }).catch(() => {});
+    await prisma.backupFileCheckpoint.deleteMany({ where: { snapshotId: ps.id } }).catch(() => {});
     const files = Array.isArray(ps.manifestFileIds) ? (ps.manifestFileIds as { accountId: string; fileId: string; size?: number }[]) : [];
     if (files.length === 0) continue;
+    const remaining: { accountId: string; fileId: string; size?: number }[] = [];
     for (const mf of files) {
       if (!mf?.accountId || !mf?.fileId) continue;
       let sz = typeof mf.size === "number" && mf.size > 0 ? BigInt(mf.size) : BigInt(0);
@@ -996,23 +1110,54 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
         if (st?.size) sz = BigInt(st.size);
       }
       const deleted = await deleteDrivePack(mf.accountId, mf.fileId).then(() => true, () => false);
-      if (deleted && sz > BigInt(0)) {
-        await decUsedBackupBytes(repoId, mf.accountId, sz);
-        reclaimedBytes += sz;
+      if (deleted) {
+        if (sz > BigInt(0)) {
+          await decUsedBackupBytes(repoId, mf.accountId, sz);
+          reclaimedBytes += sz;
+        }
+      } else {
+        deleteFailures++;
+        remaining.push(mf);
       }
     }
-    await prisma.backupSnapshot.update({ where: { id: ps.id }, data: { manifestFileIds: [] } }).catch(() => {});
+    await prisma.backupSnapshot.update({ where: { id: ps.id }, data: { manifestFileIds: remaining } }).catch(() => {});
   }
 
-  return { chunksDeleted, packsDeleted, reclaimedBytes };
+  return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures };
 }
 
-export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?: boolean } | void> {
+export async function runBackupJob(
+  run: BackupRun,
+  opts?: { isStopping?: () => boolean }
+): Promise<{ skippedNoChanges?: boolean } | void> {
   const repo = await prisma.backupRepository.findUniqueOrThrow({ where: { id: run.repositoryId } });
   const payload = (run.payload ?? {}) as Record<string, unknown>;
   const startedAt = Date.now();
+  const baseActiveMs = run.activeMs ?? 0;
+  const elapsedActiveMs = () => baseActiveMs + Math.max(0, Date.now() - startedAt);
+  const runDurationMs = () => Math.max(0, Date.now() - startedAt);
   const beat = async (progress: number, stats: Record<string, unknown>) => {
-    await prisma.backupRun.update({ where: { id: run.id }, data: { progress, stats: stats as object, heartbeatAt: new Date() } }).catch(() => {});
+    await prisma.backupRun
+      .update({
+        where: { id: run.id },
+        data: { progress, stats: stats as object, activeMs: elapsedActiveMs(), heartbeatAt: new Date() },
+      })
+      .catch(() => {});
+  };
+  const requeueIfStopping = async (sig: "continue" | "cancelled" | "stopping") => {
+    if (sig === "stopping") {
+      await prisma.backupRun
+        .update({
+          where: { id: run.id },
+          data: {
+            status: "PENDING",
+            workerId: null,
+            activeMs: elapsedActiveMs(),
+            attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
+          },
+        })
+        .catch(() => {});
+    }
   };
 
   if (run.kind === "BACKUP") {
@@ -1024,7 +1169,6 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     const bandwidthBps = policy?.bandwidthLimitMbps ? policy.bandwidthLimitMbps * 1024 * 1024 : 0;
 
     const candidates = await loadPoolCandidates(repo.id, true);
-    const activeEligible = candidates.filter((c) => computeAccountHeadroom(c).eligible);
     const minRequired =
       repo.redundancyMode === "NONE" ? 1 : repo.redundancyMode === "MIRROR_2X" ? 2 : repo.redundancyMode === "XOR_PARITY" ? 2 : 1 + Math.max(1, repo.parityShards);
     const fullWidth =
@@ -1033,6 +1177,11 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         : repo.redundancyMode === "MIRROR_2X"
           ? 2
           : Math.max(1, repo.dataShards) + (repo.redundancyMode === "XOR_PARITY" ? 1 : Math.max(1, repo.parityShards));
+    const minPackBytes = BigInt(Math.min(repo.packTargetBytes, 8 * 1024 * 1024));
+    const activeEligible = candidates.filter((c) => {
+      const hr = computeAccountHeadroom(c);
+      return hr.eligible && hr.availableBytes >= minPackBytes;
+    });
     if (activeEligible.length < minRequired) {
       const reasons = candidates
         .map((c) => {
@@ -1041,7 +1190,7 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         })
         .join("; ");
       throw new Error(
-        `Vault "${repo.name}" (${repo.redundancyMode} ${repo.dataShards}+${repo.parityShards}) requires at least ${minRequired} active eligible Google Drive account(s), but only ${activeEligible.length} available.${reasons ? ` (${reasons})` : ""} Add another Drive in Vaults → Manage Pool, or downgrade redundancy.`
+        `Vault "${repo.name}" (${repo.redundancyMode} ${repo.dataShards}+${repo.parityShards}) requires at least ${minRequired} active eligible writable Google Drive account(s), but only ${activeEligible.length} available.${reasons ? ` (${reasons})` : ""} Add another Drive in Vaults → Manage Pool, or downgrade redundancy.`
       );
     }
     const degradedPlacementWarning =
@@ -1051,8 +1200,24 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     if (degradedPlacementWarning) {
       log("WARN", degradedPlacementWarning, { repoId: repo.id });
     }
+
+    // Resume into the existing BUILDING/INCOMPLETE snapshot when retrying or resuming!
+    let existingSnap: Awaited<ReturnType<typeof prisma.backupSnapshot.findUnique>> = null;
+    const resumeSnapId = typeof payload.resumeSnapshotId === "string" ? payload.resumeSnapshotId : run.snapshotId;
+    if (resumeSnapId) {
+      const cand = await prisma.backupSnapshot.findUnique({ where: { id: resumeSnapId } });
+      if (cand && cand.repositoryId === repo.id && (cand.status === "BUILDING" || cand.status === "INCOMPLETE")) {
+        existingSnap = cand;
+      }
+    }
+
     const prevSnap = await prisma.backupSnapshot.findFirst({
-      where: { repositoryId: repo.id, ...(policy ? { policyId: policy.id } : {}), status: { in: ["COMPLETE", "DEGRADED"] } },
+      where: {
+        repositoryId: repo.id,
+        ...(policy ? { policyId: policy.id } : {}),
+        status: { in: ["COMPLETE", "DEGRADED"] },
+        ...(existingSnap ? { id: { not: existingSnap.id } } : {}),
+      },
       orderBy: { createdAt: "desc" },
     });
     const prevMap = new Map<string, { type: "FILE" | "DIRECTORY"; sourceVersion: string | null; sha256: string | null; chunkHashes: unknown; fileMode: number | null }>();
@@ -1079,16 +1244,27 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
       }
     }
 
-    const items: { rel: string; parent: string; name: string; isDir: boolean; size: number; mtimeMs: number; mode: number }[] = [];
+    const rawItems: { rel: string; parent: string; name: string; isDir: boolean; size: number; mtimeMs: number; mode: number }[] = [];
     const missingPaths: string[] = [];
     const mediaResolved = path.resolve(MEDIA_ROOT);
     if (policy?.scopeMode === "SELECTED_FOLDERS") {
       if (includePaths.length === 0) {
         throw new Error("Policy scope is Specific folders, but no folders are selected.");
       }
-      for (const p of includePaths) {
-        const clean = p.trim().replace(/^\/+|\/+$/g, "");
-        if (!clean) continue;
+      // Deduplicate & drop nested includePaths already covered by an ancestor in the same policy.
+      const normalizedIncludes = [...new Set(includePaths.map((p) => p.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean))].sort();
+      const topIncludes: string[] = [];
+      for (const clean of normalizedIncludes) {
+        if (topIncludes.some((anc) => clean === anc || clean.startsWith(anc + "/"))) continue;
+        topIncludes.push(clean);
+      }
+      for (const clean of topIncludes) {
+        const segs = clean.split("/");
+        if (segs.some((s) => s === ".." || isIgnoredName(s))) {
+          missingPaths.push(clean);
+          continue;
+        }
+        if (matchesExclude(clean, excludePatterns)) continue;
         const resolved = path.resolve(MEDIA_ROOT, clean);
         if (!resolved.startsWith(mediaResolved + path.sep)) {
           missingPaths.push(clean);
@@ -1101,25 +1277,35 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           continue;
         }
         if (st.isDirectory()) {
-          items.push({ rel: clean, parent: path.posix.dirname(clean) === "." ? "" : path.posix.dirname(clean), name: path.posix.basename(clean), isDir: true, size: 0, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 });
-          await walkMedia(clean, excludePatterns, items);
+          rawItems.push({ rel: clean, parent: path.posix.dirname(clean) === "." ? "" : path.posix.dirname(clean), name: path.posix.basename(clean), isDir: true, size: 0, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 });
+          await walkMedia(clean, excludePatterns, rawItems);
         } else if (st.isFile()) {
-          items.push({ rel: clean, parent: path.posix.dirname(clean) === "." ? "" : path.posix.dirname(clean), name: path.posix.basename(clean), isDir: false, size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 });
+          rawItems.push({ rel: clean, parent: path.posix.dirname(clean) === "." ? "" : path.posix.dirname(clean), name: path.posix.basename(clean), isDir: false, size: st.size, mtimeMs: st.mtimeMs, mode: st.mode & 0o777 });
         }
       }
       if (missingPaths.length > 0) {
-        throw new Error(`Missing folder(s) on disk — backup aborted to avoid creating an empty snapshot: ${missingPaths.join(", ")}`);
+        throw new Error(`Missing or invalid folder(s) on disk — backup aborted to avoid creating an empty snapshot: ${missingPaths.join(", ")}`);
       }
     } else {
-      await walkMedia("", excludePatterns, items);
+      await walkMedia("", excludePatterns, rawItems);
     }
 
-    if (items.filter((i) => !i.isDir).length === 0 && (prevSnap?.fileCount ?? 0) > 0) {
+    // Deduplicate items by relativePath so overlapping policy entries can never hit P2002.
+    const seenItemRels = new Set<string>();
+    const items: typeof rawItems = [];
+    for (const it of rawItems) {
+      if (seenItemRels.has(it.rel)) continue;
+      seenItemRels.add(it.rel);
+      items.push(it);
+    }
+
+    const totalFiles = items.filter((i) => !i.isDir).length;
+    if (totalFiles === 0 && (prevSnap?.fileCount ?? 0) > 0) {
       throw new Error("Backup walk found 0 files, whereas the previous snapshot had files — aborting to protect existing snapshots.");
     }
 
-    // Skip creating empty/duplicate snapshot & run entries when nothing changed since the previous snapshot.
-    if (prevSnap) {
+    // Skip creating empty/duplicate snapshot & run entries when nothing changed since the previous complete snapshot.
+    if (prevSnap && !existingSnap) {
       let hasChanges = false;
       let matchedPrev = 0;
       const seenCur = new Set<string>();
@@ -1137,8 +1323,9 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
             break;
           }
         } else {
-          const sv = sourceVersionOf(it.size, Math.floor(it.mtimeMs));
-          if (prev.type !== "FILE" || prev.sourceVersion !== sv) {
+          const sv = sourceVersionOf(it.size, it.mtimeMs);
+          const svFloor = sourceVersionOf(it.size, Math.floor(it.mtimeMs));
+          if (prev.type !== "FILE" || (prev.sourceVersion !== sv && prev.sourceVersion !== svFloor)) {
             hasChanges = true;
             break;
           }
@@ -1173,39 +1360,116 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
       }
     }
 
-    const snapshot = await prisma.backupSnapshot.create({
-      data: {
-        repositoryId: repo.id,
-        policyId: policy?.id ?? null,
-        parentSnapshotId: prevSnap?.id ?? null,
-        status: "BUILDING",
-        note: typeof payload.note === "string" ? payload.note.slice(0, 200) : null,
-      },
-    });
+    const snapshot = existingSnap
+      ? await prisma.backupSnapshot.update({
+          where: { id: existingSnap.id },
+          data: { status: "BUILDING", filesTotal: totalFiles, attemptCount: { increment: 1 }, lastCheckpointAt: new Date() },
+        })
+      : await prisma.backupSnapshot.create({
+          data: {
+            repositoryId: repo.id,
+            policyId: policy?.id ?? null,
+            parentSnapshotId: prevSnap?.id ?? null,
+            status: "BUILDING",
+            filesTotal: totalFiles,
+            attemptCount: 1,
+            note: typeof payload.note === "string" ? payload.note.slice(0, 200) : null,
+          },
+        });
     await prisma.backupRun.update({ where: { id: run.id }, data: { snapshotId: snapshot.id } });
 
+    // Load already-checkpointed entries for this snapshot so resume skips finished files with ZERO SSD reads!
+    const checkpointedMap = new Map<string, { type: string; sourceVersion: string | null; size: bigint; changeKind: string }>();
+    if (existingSnap) {
+      let cpCursor: string | undefined;
+      while (true) {
+        const batch = await prisma.backupSnapshotEntry.findMany({
+          where: { snapshotId: snapshot.id },
+          select: { id: true, relativePath: true, type: true, sourceVersion: true, size: true, changeKind: true },
+          orderBy: { id: "asc" },
+          take: 500,
+          ...(cpCursor ? { cursor: { id: cpCursor }, skip: 1 } : {}),
+        });
+        if (batch.length === 0) break;
+        for (const e of batch) checkpointedMap.set(e.relativePath, e);
+        cpCursor = batch[batch.length - 1].id;
+      }
+      if (checkpointedMap.size > 0) {
+        log("INFO", `Resuming snapshot ${snapshot.id} with ${checkpointedMap.size} checkpointed entries`);
+      }
+    }
+
+    const prevSnapUploadedBytes = existingSnap ? existingSnap.uploadedBytes : BigInt(0);
+    const prevSnapDurationMs = existingSnap?.durationMs ?? 0;
+
+    // Track stats across checkpointed + newly processed entries cleanly.
+    const seenPaths = new Set<string>();
+    const knownChunkHashes = new Set<string>(
+      (await prisma.backupChunk.findMany({ where: { repositoryId: repo.id }, select: { sha256: true } })).map((c) => c.sha256)
+    );
+    const pendingChunkHashes = new Set<string>();
+    const entryBatch: Prisma.BackupSnapshotEntryCreateManyInput[] = [];
+
+    let fileCount = 0;
+    let dirCount = 0;
+    let rawBytes = BigInt(0);
+    let dedupedBytes = existingSnap ? existingSnap.dedupedBytes : BigInt(0);
+    let compressedBytes = existingSnap ? existingSnap.compressedBytes : BigInt(0);
+    let uploadedBytes = 0;
+    let addedCount = 0;
+    let modifiedCount = 0;
+    let unchangedCount = 0;
+    let processedFiles = 0;
+    let lastCheckpointTime = Date.now();
+    let activeLargeFileCheckpoint: { rel: string; sv: string; committedBytes: number; chunkRefs: { h: string; s: number }[] } | null = null;
+
+    const persistSnapshotStats = async () => {
+      const totalUploaded = prevSnapUploadedBytes + BigInt(uploadedBytes);
+      await prisma.backupSnapshot
+        .update({
+          where: { id: snapshot.id },
+          data: {
+            fileCount,
+            dirCount,
+            filesTotal: totalFiles,
+            rawBytes,
+            dedupedBytes,
+            compressedBytes,
+            uploadedBytes: totalUploaded,
+            addedCount,
+            modifiedCount,
+            unchangedCount,
+            durationMs: prevSnapDurationMs + runDurationMs(),
+            lastCheckpointAt: new Date(),
+          },
+        })
+        .catch(() => {});
+    };
+
+    const flushEntries = async (forceStats = false) => {
+      if (entryBatch.length > 0) {
+        const batch = entryBatch.splice(0, entryBatch.length);
+        await prisma.backupSnapshotEntry.createMany({ data: batch, skipDuplicates: true });
+      }
+      if (forceStats || Date.now() - lastCheckpointTime >= CHECKPOINT_TIME_INTERVAL_MS) {
+        lastCheckpointTime = Date.now();
+        await persistSnapshotStats();
+      }
+    };
+
+    const saveLargeFileCheckpoint = async () => {
+      if (!activeLargeFileCheckpoint) return;
+      const fcp = activeLargeFileCheckpoint;
+      await prisma.backupFileCheckpoint
+        .upsert({
+          where: { snapshotId_relativePath: { snapshotId: snapshot.id, relativePath: fcp.rel } },
+          update: { sourceVersion: fcp.sv, committedBytes: BigInt(fcp.committedBytes), chunkRefs: fcp.chunkRefs as object },
+          create: { snapshotId: snapshot.id, relativePath: fcp.rel, sourceVersion: fcp.sv, committedBytes: BigInt(fcp.committedBytes), chunkRefs: fcp.chunkRefs as object },
+        })
+        .catch(() => {});
+    };
+
     try {
-      const seenPaths = new Set<string>();
-      const knownChunkHashes = new Set<string>(
-        (await prisma.backupChunk.findMany({ where: { repositoryId: repo.id }, select: { sha256: true } })).map((c) => c.sha256)
-      );
-      const pendingChunkHashes = new Set<string>();
-      const entryBatch: Prisma.BackupSnapshotEntryCreateManyInput[] = [];
-      const flushEntries = async () => {
-        if (entryBatch.length === 0) return;
-        await prisma.backupSnapshotEntry.createMany({ data: entryBatch.splice(0, entryBatch.length) });
-      };
-
-      let fileCount = 0;
-      let dirCount = 0;
-      let rawBytes = BigInt(0);
-      let dedupedBytes = BigInt(0);
-      let compressedBytes = BigInt(0);
-      let uploadedBytes = 0;
-      let addedCount = 0;
-      let modifiedCount = 0;
-      let unchangedCount = 0;
-
       let currentChunks: PendingChunk[] = [];
       let currentPackLen = PACK_MAGIC.length;
       const readyPacks: PendingPack[] = [];
@@ -1214,7 +1478,11 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
 
       const flushReady = async (force = false) => {
         while (readyPacks.length > 0) {
-          const eligibleNow = candidates.filter((c) => computeAccountHeadroom(c).eligible).length;
+          const neededBytes = BigInt(readyPacks[0].buffer.length);
+          const eligibleNow = candidates.filter((c) => {
+            const hr = computeAccountHeadroom(c);
+            return hr.eligible && hr.availableBytes >= neededBytes;
+          }).length;
           const effWidth =
             repo.redundancyMode === "NONE" || repo.redundancyMode === "MIRROR_2X"
               ? 1
@@ -1224,6 +1492,9 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           const res = await flushStripe(repo, batch, candidates, bandwidthBps);
           uploadedBytes += res.uploadedBytes;
           for (const p of batch) for (const c of p.chunks) { knownChunkHashes.add(c.sha256); pendingChunkHashes.delete(c.sha256); }
+          // Checkpoint immediately after every committed stripe so resume never loses uploaded progress!
+          await saveLargeFileCheckpoint();
+          await flushEntries(true);
         }
       };
 
@@ -1236,33 +1507,106 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         await flushReady(forceStripe);
       };
 
-      const totalFiles = items.filter((i) => !i.isDir).length;
-      let processedFiles = 0;
+      const handleStopSignal = async (signal: "cancelled" | "stopping") => {
+        // Flush finished entries and snapshot stats before exiting; on clean SIGTERM keep run PENDING without burning an attempt!
+        await saveLargeFileCheckpoint();
+        await flushEntries(true);
+        await prisma.backupSnapshot
+          .update({
+            where: { id: snapshot.id },
+            data: {
+              status: "INCOMPLETE",
+              lastCheckpointAt: new Date(),
+              ...(signal === "cancelled" ? { completedAt: new Date() } : {}),
+            },
+          })
+          .catch(() => {});
+        if (signal === "stopping") {
+          await prisma.backupRun
+            .update({
+              where: { id: run.id },
+              data: {
+                status: "PENDING",
+                workerId: null,
+                activeMs: elapsedActiveMs(),
+                attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
+                stats: {
+                  snapshotId: snapshot.id,
+                  filesDone: processedFiles,
+                  filesTotal: totalFiles,
+                  rawBytes: rawBytes.toString(),
+                  dedupedBytes: dedupedBytes.toString(),
+                  uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
+                  checkpointed: true,
+                },
+              },
+            })
+            .catch(() => {});
+        } else {
+          await prisma.backupRun
+            .update({
+              where: { id: run.id },
+              data: {
+                workerId: null,
+                activeMs: elapsedActiveMs(),
+                stats: {
+                  snapshotId: snapshot.id,
+                  filesDone: processedFiles,
+                  filesTotal: totalFiles,
+                  rawBytes: rawBytes.toString(),
+                  dedupedBytes: dedupedBytes.toString(),
+                  uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
+                },
+              },
+            })
+            .catch(() => {});
+        }
+      };
+
       let lastCancelCheck = 0;
 
       for (const it of items) {
-        if (Date.now() - lastCancelCheck > 1000) {
+        if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") {
-            await prisma.backupSnapshot.update({ where: { id: snapshot.id }, data: { status: "FAILED", completedAt: new Date() } });
+          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          if (sig !== "continue") {
+            await handleStopSignal(sig);
             return;
           }
         }
         seenPaths.add(it.rel);
+        const sv = sourceVersionOf(it.size, it.mtimeMs);
+        const svFloor = sourceVersionOf(it.size, Math.floor(it.mtimeMs));
+        const cp = checkpointedMap.get(it.rel);
+
         if (it.isDir) {
           dirCount++;
-          entryBatch.push({ snapshotId: snapshot.id, relativePath: it.rel, parentPath: it.parent, name: it.name, type: "DIRECTORY", size: BigInt(0), modifiedAt: new Date(it.mtimeMs), changeKind: prevMap.has(it.rel) ? "UNCHANGED" : "ADDED", fileMode: it.mode });
-          if (entryBatch.length >= 200) await flushEntries();
+          if (!cp) {
+            entryBatch.push({ snapshotId: snapshot.id, relativePath: it.rel, parentPath: it.parent, name: it.name, type: "DIRECTORY", size: BigInt(0), modifiedAt: new Date(it.mtimeMs), changeKind: prevMap.has(it.rel) ? "UNCHANGED" : "ADDED", fileMode: it.mode });
+            if (entryBatch.length >= CHECKPOINT_ENTRY_INTERVAL || Date.now() - lastCheckpointTime >= CHECKPOINT_TIME_INTERVAL_MS) {
+              await flushEntries();
+            }
+          }
+          continue;
+        }
+
+        // Already checkpointed in this exact snapshot -> skip without reading a single byte from SSD!
+        if (cp && cp.type === "FILE" && (cp.sourceVersion === sv || cp.sourceVersion === svFloor)) {
+          fileCount++;
+          processedFiles++;
+          rawBytes += BigInt(it.size);
+          if (cp.changeKind === "ADDED") addedCount++;
+          else if (cp.changeKind === "MODIFIED") modifiedCount++;
+          else unchangedCount++;
           continue;
         }
 
         fileCount++;
         processedFiles++;
         rawBytes += BigInt(it.size);
-        const sv = sourceVersionOf(it.size, Math.floor(it.mtimeMs));
         const prev = prevMap.get(it.rel);
 
-        if (prev && prev.sourceVersion === sv) {
+        if (prev && (prev.sourceVersion === sv || prev.sourceVersion === svFloor)) {
           unchangedCount++;
           dedupedBytes += BigInt(it.size);
           entryBatch.push({
@@ -1279,33 +1623,61 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
             changeKind: "UNCHANGED",
             fileMode: it.mode,
           });
-          if (entryBatch.length >= 200) await flushEntries();
+          if (entryBatch.length >= CHECKPOINT_ENTRY_INTERVAL || Date.now() - lastCheckpointTime >= CHECKPOINT_TIME_INTERVAL_MS) {
+            await flushEntries();
+          }
           continue;
         }
 
+        // Streaming chunking & immediate pack sealing (ZERO whole-file RAM buffering!).
+        const absFile = path.join(MEDIA_ROOT, it.rel);
+        await realpathInsideMedia(absFile, mediaResolved);
         const fileHash = crypto.createHash("sha256");
         const chunkRefs: { h: string; s: number }[] = [];
-        const fileChunksToCommit: PendingChunk[] = [];
-        const filePendingHashes: string[] = [];
         let fileCompressedDelta = BigInt(0);
         let fileDedupedDelta = BigInt(0);
+        let fileBytesRead = 0;
         let vanished = false;
-        const stream = createReadStream(path.join(MEDIA_ROOT, it.rel));
+        const isLargeFile = it.size >= INTRA_FILE_CHECKPOINT_BYTES;
+        if (isLargeFile) {
+          activeLargeFileCheckpoint = { rel: it.rel, sv, committedBytes: 0, chunkRefs };
+        }
+
+        let fh: fs.FileHandle | null = null;
         try {
+          fh = await fs.open(absFile, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+          const stream = fh.createReadStream({ highWaterMark: READ_HIGH_WATER_MARK, autoClose: true });
           for await (const chunk of streamFastCdcChunks(stream, { minBytes: repo.chunkMinBytes, avgBytes: repo.chunkAvgBytes, maxBytes: repo.chunkMaxBytes })) {
-            if (Date.now() - lastCancelCheck > 1000) {
+            if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
               lastCancelCheck = Date.now();
-              if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") {
+              const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+              if (sig !== "continue") {
                 stream.destroy();
-                await prisma.backupSnapshot.update({ where: { id: snapshot.id }, data: { status: "FAILED", completedAt: new Date() } });
+                await handleStopSignal(sig);
                 return;
               }
             }
             fileHash.update(chunk.data);
+            fileBytesRead += chunk.rawSize;
             chunkRefs.push({ h: chunk.sha256, s: chunk.rawSize });
+            if (activeLargeFileCheckpoint) activeLargeFileCheckpoint.committedBytes = fileBytesRead;
 
-            if (knownChunkHashes.has(chunk.sha256) || pendingChunkHashes.has(chunk.sha256) || filePendingHashes.includes(chunk.sha256)) {
+            if (knownChunkHashes.has(chunk.sha256) || pendingChunkHashes.has(chunk.sha256)) {
               fileDedupedDelta += BigInt(chunk.rawSize);
+              if (Date.now() - lastCheckpointTime >= CHECKPOINT_TIME_INTERVAL_MS) {
+                await beat(
+                  totalFiles > 0 ? Math.min(92, Math.floor((processedFiles / totalFiles) * 90)) : 50,
+                  {
+                    currentFile: it.rel,
+                    filesDone: processedFiles,
+                    filesTotal: totalFiles,
+                    rawBytes: rawBytes.toString(),
+                    dedupedBytes: (dedupedBytes + fileDedupedDelta).toString(),
+                    uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
+                  }
+                );
+                lastCheckpointTime = Date.now();
+              }
               continue;
             }
 
@@ -1319,8 +1691,11 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
               nonceHex = enc.nonceHex;
             }
 
-            filePendingHashes.push(chunk.sha256);
-            fileChunksToCommit.push({
+            if (currentPackLen + finalPayload.length > repo.packTargetBytes && currentChunks.length > 0) {
+              await sealCurrentPack(false);
+            }
+            pendingChunkHashes.add(chunk.sha256);
+            currentChunks.push({
               sha256: chunk.sha256,
               rawSize: chunk.rawSize,
               storedSize: comp.data.length,
@@ -1328,15 +1703,28 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
               nonceHex,
               payload: finalPayload,
             });
+            currentPackLen += finalPayload.length;
           }
+          fh = null; // autoClose closed the descriptor
         } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            log("WARN", `File vanished during backup walk, skipping: ${it.rel}`);
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "ENOENT" || code === "ELOOP") {
+            log("WARN", `File skipped during backup walk (${code}): ${it.rel}`);
             vanished = true;
           } else {
             throw err;
           }
+        } finally {
+          if (fh) await fh.close().catch(() => {});
         }
+
+        activeLargeFileCheckpoint = null;
+        if (isLargeFile) {
+          await prisma.backupFileCheckpoint
+            .deleteMany({ where: { snapshotId: snapshot.id, relativePath: it.rel } })
+            .catch(() => {});
+        }
+
         if (vanished) {
           fileCount--;
           rawBytes -= BigInt(it.size);
@@ -1346,14 +1734,6 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         else addedCount++;
         dedupedBytes += fileDedupedDelta;
         compressedBytes += fileCompressedDelta;
-        for (const pc of fileChunksToCommit) {
-          if (currentPackLen + pc.payload.length > repo.packTargetBytes && currentChunks.length > 0) {
-            await sealCurrentPack(false);
-          }
-          pendingChunkHashes.add(pc.sha256);
-          currentChunks.push(pc);
-          currentPackLen += pc.payload.length;
-        }
 
         entryBatch.push({
           snapshotId: snapshot.id,
@@ -1369,58 +1749,109 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           changeKind: prev ? "MODIFIED" : "ADDED",
           fileMode: it.mode,
         });
-        if (entryBatch.length >= 200) await flushEntries();
+        if (entryBatch.length >= CHECKPOINT_ENTRY_INTERVAL || Date.now() - lastCheckpointTime >= CHECKPOINT_TIME_INTERVAL_MS) {
+          await flushEntries();
+        }
 
         const pct = totalFiles > 0 ? Math.min(92, Math.floor((processedFiles / totalFiles) * 90)) : 50;
-        await beat(pct, { currentFile: it.rel, filesDone: processedFiles, filesTotal: totalFiles, rawBytes: rawBytes.toString(), dedupedBytes: dedupedBytes.toString(), uploadedBytes });
+        await beat(pct, {
+          currentFile: it.rel,
+          filesDone: processedFiles,
+          filesTotal: totalFiles,
+          rawBytes: rawBytes.toString(),
+          dedupedBytes: dedupedBytes.toString(),
+          uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
+        });
       }
 
-      await flushEntries();
+      await flushEntries(true);
       await sealCurrentPack(true);
+      await prisma.backupFileCheckpoint.deleteMany({ where: { snapshotId: snapshot.id } }).catch(() => {});
 
       let deletedCount = 0;
       for (const [k, v] of prevMap.entries()) {
         if (v.type === "FILE" && !seenPaths.has(k)) deletedCount++;
       }
 
-      const durationMs = Date.now() - startedAt;
       await prisma.backupSnapshot.update({
         where: { id: snapshot.id },
         data: {
           status: "COMPLETE",
           fileCount,
           dirCount,
+          filesTotal: totalFiles,
           rawBytes,
           dedupedBytes,
           compressedBytes,
-          uploadedBytes: BigInt(uploadedBytes),
+          uploadedBytes: prevSnapUploadedBytes + BigInt(uploadedBytes),
           addedCount,
           modifiedCount,
           unchangedCount,
           deletedCount,
-          durationMs,
-          completedAt: new Date(),
+          lastCheckpointAt: new Date(),
         },
       });
       await syncManifestQuorum(repo, snapshot.id, dek, candidates);
+
       let prunedCount = 0;
       if (policy?.autoPruneAfterBackup && fileCount > 0) {
         const snaps = await prisma.backupSnapshot.findMany({ where: { policyId: policy.id } });
         const keep = gfsKeepSet(snaps, policy);
-        const toPrune = snaps.filter((s) => !keep.has(s.id) && s.status !== "PRUNED" && s.status !== "BUILDING").map((s) => s.id);
+        const toPrune = snaps.filter((s) => !keep.has(s.id) && s.status !== "PRUNED" && s.status !== "BUILDING" && s.status !== "INCOMPLETE").map((s) => s.id);
         if (toPrune.length > 0) {
-          await prisma.backupSnapshot.updateMany({ where: { id: { in: toPrune } }, data: { status: "PRUNED" } });
+          await prisma.$transaction([
+            prisma.backupSnapshotEntry.deleteMany({ where: { snapshotId: { in: toPrune } } }),
+            prisma.backupFileCheckpoint.deleteMany({ where: { snapshotId: { in: toPrune } } }),
+            prisma.backupSnapshot.updateMany({ where: { id: { in: toPrune } }, data: { status: "PRUNED" } }),
+          ]);
           prunedCount = toPrune.length;
           await runGcSweep(repo.id).catch(() => {});
         }
       }
+
+      // Capture final durationMs AFTER manifest quorum sync + optional auto-prune!
+      const totalSnapDurationMs = prevSnapDurationMs + runDurationMs();
+      const totalActiveMs = elapsedActiveMs();
+      const totalUploadedFinal = prevSnapUploadedBytes + BigInt(uploadedBytes);
+      await prisma.backupSnapshot.update({
+        where: { id: snapshot.id },
+        data: { durationMs: totalSnapDurationMs, completedAt: new Date() },
+      });
       await prisma.backupRun.update({
         where: { id: run.id },
-        data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { snapshotId: snapshot.id, fileCount, addedCount, modifiedCount, unchangedCount, deletedCount, prunedCount, rawBytes: rawBytes.toString(), dedupedBytes: dedupedBytes.toString(), compressedBytes: compressedBytes.toString(), uploadedBytes, durationMs, ...(degradedPlacementWarning ? { degradedPlacementWarning } : {}) } },
+        data: {
+          status: "COMPLETED",
+          progress: 100,
+          workerId: null,
+          activeMs: totalActiveMs,
+          completedAt: new Date(),
+          stats: {
+            snapshotId: snapshot.id,
+            fileCount,
+            addedCount,
+            modifiedCount,
+            unchangedCount,
+            deletedCount,
+            prunedCount,
+            rawBytes: rawBytes.toString(),
+            dedupedBytes: dedupedBytes.toString(),
+            compressedBytes: compressedBytes.toString(),
+            uploadedBytes: totalUploadedFinal.toString(),
+            durationMs: totalActiveMs,
+            ...(degradedPlacementWarning ? { degradedPlacementWarning } : {}),
+          },
+        },
       });
       return;
     } catch (err) {
-      await prisma.backupSnapshot.updateMany({ where: { id: snapshot.id, status: "BUILDING" }, data: { status: "FAILED", completedAt: new Date() } }).catch(() => {});
+      await saveLargeFileCheckpoint().catch(() => {});
+      await flushEntries(true).catch(() => {});
+      await prisma.backupSnapshot
+        .updateMany({
+          where: { id: snapshot.id, status: "BUILDING" },
+          data: { status: "INCOMPLETE", lastCheckpointAt: new Date() },
+        })
+        .catch(() => {});
       throw err;
     }
   }
@@ -1461,9 +1892,13 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
       entryCursor = entries[entries.length - 1].id;
 
       for (const e of entries) {
-        if (Date.now() - lastCancelCheck > 1000) {
+        if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          if (sig !== "continue") {
+            await requeueIfStopping(sig);
+            return;
+          }
         }
         // Fix destDir nesting: restoring folder `Photos` into `Restored` produces `Restored/Photos/...`.
         let relTarget = e.relativePath;
@@ -1496,45 +1931,41 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         if (existingStat?.isSymbolicLink()) {
           throw new Error(`Refusing to overwrite symlink at ${relTarget}`);
         }
-        if (existingStat && replaceExisting) {
-          const trashName = `restore-${Date.now()}-${crypto.randomBytes(3).toString("hex")}-${path.basename(absTarget)}`;
-          await fs.mkdir(TRASH_DIR, { recursive: true });
-          await fs.rename(absTarget, path.join(TRASH_DIR, trashName));
-          // Create a real TrashItem record so replaced files appear cleanly in Loom's Trash UI.
-          const oldNode = await prisma.fileNode.findFirst({ where: { relativePath: relTarget, inTrash: false } });
-          if (oldNode) {
-            const trashRel = `.LoomTrash/${trashName}`;
-            const trashNode = await prisma.fileNode.update({
-              where: { id: oldNode.id },
-              data: { inTrash: true, relativePath: trashRel, parentPath: ".LoomTrash" },
-            });
-            await prisma.trashItem.create({
-              data: {
-                fileNodeId: trashNode.id,
-                originalPath: relTarget,
-                trashPath: trashName,
-                deletedByUserId: run.requestedBy,
-                expiresAt: new Date(Date.now() + 15 * 86_400_000),
-              },
-            });
-          }
-        } else if (existingStat) {
+        if (existingStat?.isDirectory()) {
+          throw new Error(`Cannot replace directory with file at ${relTarget}`);
+        }
+        if (existingStat && !replaceExisting) {
           skipped++;
           continue;
         }
 
         const tmpAbs = path.join(path.dirname(absTarget), `.loom-tmp-restore-${Date.now()}-${Math.random().toString(16).slice(2)}`);
         const ws = createWriteStream(tmpAbs, { flags: "wx" });
+        let wsError: Error | null = null;
+        ws.on("error", (err) => { wsError = err; });
+        const waitDrain = () =>
+          new Promise<void>((resolve, reject) => {
+            if (wsError) return reject(wsError);
+            const onDrain = () => { ws.off("error", onErr); resolve(); };
+            const onErr = (err: Error) => { ws.off("drain", onDrain); reject(err); };
+            ws.once("drain", onDrain);
+            ws.once("error", onErr);
+          });
         const hasher = crypto.createHash("sha256");
         const refs = (e.chunkHashes as { h: string; s: number }[]) ?? [];
         const chunkMap = await fetchChunksBySha(repo.id, refs.map((r) => r.h));
         try {
           for (const ref of refs) {
-            if (Date.now() - lastCancelCheck > 1000) {
+            if (wsError) throw wsError;
+            if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
               lastCancelCheck = Date.now();
-              if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") {
+              const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+              if (sig !== "continue") {
                 ws.destroy();
                 await fs.rm(tmpAbs, { force: true }).catch(() => {});
+                if (sig === "stopping") {
+                  await prisma.backupRun.update({ where: { id: run.id }, data: { status: "PENDING", workerId: null, activeMs: elapsedActiveMs(), attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1) } }).catch(() => {});
+                }
                 return;
               }
             }
@@ -1554,15 +1985,42 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
             const raw = decompressChunk(chunkData, chunkMeta.compression);
             if (sha256Buf(raw) !== ref.h) throw new Error(`Chunk integrity check failed for ${ref.h}`);
             hasher.update(raw);
-            if (!ws.write(raw)) await new Promise<void>((r) => ws.once("drain", r));
+            if (!ws.write(raw)) await waitDrain();
           }
           await new Promise<void>((resolve, reject) => {
-            ws.on("error", reject);
-            ws.end(() => resolve());
+            if (wsError) return reject(wsError);
+            ws.once("error", reject);
+            ws.end(() => (wsError ? reject(wsError) : resolve()));
           });
           const digest = hasher.digest("hex");
           if (e.sha256 && digest !== e.sha256) {
             throw new Error(`Restored file SHA-256 mismatch for ${e.relativePath}`);
+          }
+          // Move replaced file into Trash ONLY after the replacement downloaded & SHA-256 verified cleanly!
+          if (existingStat && replaceExisting) {
+            const safeBase = path.basename(absTarget).slice(0, 120);
+            const trashName = `restore-${Date.now()}-${crypto.randomBytes(3).toString("hex")}-${safeBase}`;
+            await fs.mkdir(TRASH_DIR, { recursive: true });
+            await fs.rename(absTarget, path.join(TRASH_DIR, trashName));
+            const trashRel = `.LoomTrash/${trashName}`;
+            await prisma.$transaction(async (tx) => {
+              const oldNode = await tx.fileNode.findFirst({ where: { relativePath: relTarget, inTrash: false } });
+              if (oldNode) {
+                const trashNode = await tx.fileNode.update({
+                  where: { id: oldNode.id },
+                  data: { inTrash: true, relativePath: trashRel, parentPath: ".LoomTrash" },
+                });
+                await tx.trashItem.create({
+                  data: {
+                    fileNodeId: trashNode.id,
+                    originalPath: relTarget,
+                    trashPath: trashName,
+                    deletedByUserId: run.requestedBy,
+                    expiresAt: new Date(Date.now() + 15 * 86_400_000),
+                  },
+                });
+              }
+            }).catch((err) => log("WARN", `TrashItem record failed during restore replace for ${relTarget}`, { error: String(err) }));
           }
           await fs.rename(tmpAbs, absTarget);
           if (typeof e.fileMode === "number" && e.fileMode > 0) {
@@ -1572,7 +2030,7 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           await fs.utimes(absTarget, mtime, mtime).catch(() => {});
           const nodeId = await indexRestoredFile(relTarget, Number(e.size), mtime, false);
           if (nodeId) {
-            const sv = sourceVersionOf(Number(e.size), Math.floor(mtime.getTime()));
+            const sv = sourceVersionOf(Number(e.size), mtime.getTime());
             await prisma.scanJob
               .create({ data: { type: "PROCESS_FILE", status: "PENDING", targetPath: relTarget, fileNodeId: nodeId, sourceVersion: sv } })
               .catch(() => {});
@@ -1605,13 +2063,16 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     await publishChange(changedDirs);
     await prisma.$executeRaw`NOTIFY loom_jobs`.catch(() => {});
 
+    const activeMs = elapsedActiveMs();
     await prisma.backupRun.update({
       where: { id: run.id },
       data: {
         status: "COMPLETED",
         progress: 100,
+        workerId: null,
+        activeMs,
         completedAt: new Date(),
-        stats: { restored, dirsRestored, skipped, commonParent, focusNames },
+        stats: { restored, dirsRestored, skipped, commonParent, focusNames, durationMs: activeMs },
       },
     });
     return;
@@ -1626,7 +2087,11 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     let bad = 0;
     let inconclusive = 0;
     for (const p of packs) {
-      if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+      const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+      if (sig !== "continue") {
+        await requeueIfStopping(sig);
+        return;
+      }
       checked++;
       try {
         const st = await statDrivePack(p.driveAccountId, p.driveFileId);
@@ -1647,19 +2112,34 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
               if (targetPackId) {
                 const chunks = await prisma.backupChunk.findMany({ where: { packId: targetPackId } });
                 for (const ch of chunks) {
-                  let d = buf.subarray(ch.packOffset, ch.packOffset + ch.packLength);
-                  if (dek) {
-                    if (!ch.nonce) throw new Error(`CORRUPT:Chunk missing nonce: ${ch.sha256}`);
-                    d = decryptChunk(d, dek, ch.nonce);
+                  try {
+                    if (ch.packOffset < 0 || ch.packLength < 0 || ch.packOffset + ch.packLength > buf.length) {
+                      throw new Error(`Chunk bounds out of range: ${ch.sha256}`);
+                    }
+                    let d = buf.subarray(ch.packOffset, ch.packOffset + ch.packLength);
+                    if (dek) {
+                      if (!ch.nonce) throw new Error(`Chunk missing nonce: ${ch.sha256}`);
+                      d = decryptChunk(d, dek, ch.nonce);
+                    }
+                    const raw = decompressChunk(d, ch.compression);
+                    if (sha256Buf(raw) !== ch.sha256) throw new Error(`Chunk SHA-256 mismatch: ${ch.sha256}`);
+                  } catch (chunkErr) {
+                    throw new Error(`CORRUPT:${String((chunkErr as Error)?.message ?? chunkErr)}`);
                   }
-                  const raw = decompressChunk(d, ch.compression);
-                  if (sha256Buf(raw) !== ch.sha256) throw new Error(`CORRUPT:Chunk SHA-256 mismatch: ${ch.sha256}`);
                 }
               }
             }
+            healthy++;
+            await prisma.backupPack.update({ where: { id: p.id }, data: { status: "HEALTHY", lastVerifiedAt: new Date() } });
+          } else {
+            // Metadata-only VERIFY must not erase a CORRUPT flag previously discovered by deep SCRUB.
+            if (p.status === "CORRUPT") {
+              bad++;
+            } else {
+              healthy++;
+              await prisma.backupPack.update({ where: { id: p.id }, data: { status: "HEALTHY", lastVerifiedAt: new Date() } });
+            }
           }
-          healthy++;
-          await prisma.backupPack.update({ where: { id: p.id }, data: { status: "HEALTHY", lastVerifiedAt: new Date() } });
         }
       } catch (err) {
         const msg = String((err as Error)?.message ?? err);
@@ -1667,7 +2147,6 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           bad++;
           await prisma.backupPack.update({ where: { id: p.id }, data: { status: "CORRUPT" } });
         } else {
-          // Transient network / 429 / 5xx / NEEDS_REAUTH — do NOT falsely corrupt healthy data!
           inconclusive++;
           log("WARN", `Pack verify inconclusive for ${p.id}`, { error: msg });
         }
@@ -1684,34 +2163,57 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
       if (status !== "HEALTHY") hasDegraded = true;
       await prisma.backupStripe.update({ where: { id: s.id }, data: { status } });
     }
+    // Also detect bad standalone packs (NONE vaults where stripeId is null)!
+    const badStandalone = await prisma.backupPack.count({
+      where: { repositoryId: repo.id, stripeId: null, status: { in: ["MISSING", "CORRUPT"] } },
+    });
+    if (badStandalone > 0) hasDegraded = true;
+
     if (hasDegraded) {
       await prisma.backupSnapshot.updateMany({ where: { repositoryId: repo.id, status: "COMPLETE" }, data: { status: "DEGRADED" } });
     }
-    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { checked, healthy, bad, inconclusive } } });
+    const activeMs = elapsedActiveMs();
+    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { checked, healthy, bad, inconclusive, durationMs: activeMs } } });
     return;
   }
 
   if (run.kind === "REPAIR") {
     const candidates = await loadPoolCandidates(repo.id, true);
+    const dek = repo.encryptionEnabled && repo.encryptionKeyMode === "SERVER_MANAGED_WRAPPED"
+      ? await resolveRepoDek(repo, payload, run.id).catch(() => null)
+      : payload.passphrase || payload.passphraseEnc
+        ? await resolveRepoDek(repo, payload, run.id).catch(() => null)
+        : null;
     const degraded = await prisma.backupStripe.findMany({ where: { repositoryId: repo.id, status: "DEGRADED" }, include: { packs: true } });
     let repaired = 0;
     let failed = 0;
     for (const s of degraded) {
-      if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+      const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+      if (sig !== "continue") {
+        await requeueIfStopping(sig);
+        return;
+      }
       const intactIds = new Set(s.packs.filter((p) => p.status === "HEALTHY").map((p) => p.driveAccountId));
       const badPacks = s.packs.filter((p) => p.status !== "HEALTHY");
       let stripeAllOk = true;
       for (const bp of badPacks) {
+        let up: { fileId: string; size: number; md5?: string } | null = null;
+        let destAccId = "";
         try {
           const buf = await readPackWithRecovery(bp.id);
           const exclude = new Set([...intactIds, bp.driveAccountId]);
           const [dest] = selectDistinctAccounts(candidates, 1, BigInt(buf.length), repo.placementStrategy, exclude);
+          destAccId = dest.driveAccountId;
           const folderId = await ensureBackupFolderForMember(repo, dest as PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null });
-          const up = await uploadPackBuffer(dest.driveAccountId, folderId, `repaired_${s.id}_${bp.shardIndex}.lmvp`, buf);
+          const repairedName = `repaired_${s.id}_${bp.shardIndex}_${Date.now()}.lmvp`;
+          up = await uploadPackBuffer(dest.driveAccountId, folderId, repairedName, buf);
+          if (BigInt(up.size) !== bp.storedSize) {
+            throw new Error(`Repaired pack size mismatch (expected ${bp.storedSize}, got ${up.size})`);
+          }
           await prisma.$transaction([
             prisma.backupPack.update({
               where: { id: bp.id },
-              data: { driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveMd5: up.md5, status: "HEALTHY", lastVerifiedAt: new Date() },
+              data: { driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveFileName: repairedName, driveMd5: up.md5 ?? null, status: "HEALTHY", lastVerifiedAt: new Date() },
             }),
             prisma.backupPoolMember.update({
               where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } },
@@ -1726,6 +2228,9 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
           intactIds.add(dest.driveAccountId);
           repaired++;
         } catch (err) {
+          if (up && destAccId) {
+            await deleteDrivePack(destAccId, up.fileId).catch(() => {});
+          }
           stripeAllOk = false;
           failed++;
           log("WARN", `Repair failed for pack ${bp.id}`, { error: String(err) });
@@ -1735,13 +2240,20 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         await prisma.backupStripe.update({ where: { id: s.id }, data: { status: "HEALTHY" } });
       }
     }
+    if (repaired > 0) {
+      await refreshLiveManifests(repo, dek, candidates).catch(() => {});
+    }
     const remainingBadStripes = await prisma.backupStripe.count({
       where: { repositoryId: repo.id, status: { in: ["DEGRADED", "UNRECOVERABLE"] } },
     });
-    if (failed === 0 && remainingBadStripes === 0) {
+    const remainingBadStandalone = await prisma.backupPack.count({
+      where: { repositoryId: repo.id, stripeId: null, status: { in: ["MISSING", "CORRUPT"] } },
+    });
+    if (failed === 0 && remainingBadStripes === 0 && remainingBadStandalone === 0) {
       await prisma.backupSnapshot.updateMany({ where: { repositoryId: repo.id, status: "DEGRADED" }, data: { status: "COMPLETE" } });
     }
-    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { repaired, failed, remainingBadStripes } } });
+    const activeMs = elapsedActiveMs();
+    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { repaired, failed, remainingBadStripes: remainingBadStripes + remainingBadStandalone, durationMs: activeMs } } });
     return;
   }
 
@@ -1805,9 +2317,13 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
       entryCursor = entries[entries.length - 1].id;
 
       for (const e of entries) {
-        if (Date.now() - lastCancelCheck > 1000) {
+        if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          if (sig !== "continue") {
+            await requeueIfStopping(sig);
+            return;
+          }
         }
         let relTarget = e.relativePath;
         if (targetSub) {
@@ -1893,10 +2409,12 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
             }
           } else {
             for (const ref of refs) {
-              if (Date.now() - lastCancelCheck > 1000) {
+              if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
                 lastCancelCheck = Date.now();
-                if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") {
+                const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+                if (sig !== "continue") {
                   await abortResumableUpload(targetDriveAccountId, sessionUri);
+                  await requeueIfStopping(sig);
                   return;
                 }
               }
@@ -1956,13 +2474,16 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     }
 
     await publishChange(["__gdrive__"]);
+    const activeMs = elapsedActiveMs();
     await prisma.backupRun.update({
       where: { id: run.id },
       data: {
         status: "COMPLETED",
         progress: 100,
+        workerId: null,
+        activeMs,
         completedAt: new Date(),
-        stats: { restored, dirsRestored, bytesUploaded, targetDriveAccountId, targetFolderId, encrypted: encryptLmenc },
+        stats: { restored, dirsRestored, bytesUploaded, targetDriveAccountId, targetFolderId, encrypted: encryptLmenc, durationMs: activeMs },
       },
     });
     return;
@@ -1973,10 +2494,19 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     if (!drainAccountId) throw new Error("driveAccountId required for DRAIN");
     try {
       const candidates = await loadPoolCandidates(repo.id, true);
+      const dek = repo.encryptionEnabled && repo.encryptionKeyMode === "SERVER_MANAGED_WRAPPED"
+        ? await resolveRepoDek(repo, payload, run.id).catch(() => null)
+        : payload.passphrase || payload.passphraseEnc
+          ? await resolveRepoDek(repo, payload, run.id).catch(() => null)
+          : null;
       const packs = await prisma.backupPack.findMany({ where: { repositoryId: repo.id, driveAccountId: drainAccountId } });
       let moved = 0;
       for (const p of packs) {
-        if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        if (sig !== "continue") {
+          await requeueIfStopping(sig);
+          return;
+        }
         const siblingAccounts = new Set<string>([drainAccountId]);
         if (p.stripeId) {
           const peers = await prisma.backupPack.findMany({ where: { stripeId: p.stripeId }, select: { driveAccountId: true } });
@@ -1985,13 +2515,18 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         const buf = await readPackWithRecovery(p.id);
         const [dest] = selectDistinctAccounts(candidates, 1, BigInt(buf.length), repo.placementStrategy, siblingAccounts);
         const folderId = await ensureBackupFolderForMember(repo, dest as PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null });
-        const up = await uploadPackBuffer(dest.driveAccountId, folderId, `migrated_${p.id}.lmvp`, buf);
-        if (BigInt(up.size) !== p.storedSize) throw new Error(`Migration size mismatch for pack ${p.id}`);
-
-        await prisma.$transaction([
-          prisma.backupPack.update({ where: { id: p.id }, data: { driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveMd5: up.md5, status: "HEALTHY" } }),
-          prisma.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(up.size) } } }),
-        ]);
+        const migratedName = `migrated_${p.id}_${Date.now()}.lmvp`;
+        const up = await uploadPackBuffer(dest.driveAccountId, folderId, migratedName, buf);
+        try {
+          if (BigInt(up.size) !== p.storedSize) throw new Error(`Migration size mismatch for pack ${p.id}`);
+          await prisma.$transaction([
+            prisma.backupPack.update({ where: { id: p.id }, data: { driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveFileName: migratedName, driveMd5: up.md5 ?? null, status: "HEALTHY" } }),
+            prisma.backupPoolMember.update({ where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } }, data: { usedByBackupBytes: { increment: BigInt(up.size) } } }),
+          ]);
+        } catch (err) {
+          await deleteDrivePack(dest.driveAccountId, up.fileId).catch(() => {});
+          throw err;
+        }
         const deleted = await deleteDrivePack(drainAccountId, p.driveFileId).then(() => true, () => false);
         if (deleted) await decUsedBackupBytes(repo.id, drainAccountId, p.storedSize);
         dest.usedByBackupBytes += BigInt(up.size);
@@ -2000,7 +2535,10 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
         moved++;
         await beat(Math.floor((moved / Math.max(1, packs.length)) * 100), { moved, total: packs.length });
       }
-      await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { moved } } });
+      // Refresh manifests & migrate off the draining account so DR quorum stays intact!
+      const manifestRefreshed = await refreshLiveManifests(repo, dek, candidates.filter((c) => c.driveAccountId !== drainAccountId)).catch(() => 0);
+      const activeMs = elapsedActiveMs();
+      await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { moved, manifestRefreshed, durationMs: activeMs } } });
     } finally {
       await restoreDrainingMemberState(repo.id, payload);
     }
@@ -2013,53 +2551,103 @@ export async function runBackupJob(run: BackupRun): Promise<{ skippedNoChanges?:
     const targetParity = targetMode === "NONE" ? 0 : targetMode === "MIRROR_2X" || targetMode === "XOR_PARITY" ? 1 : Math.max(1, Math.min(6, Number(payload.targetParityShards ?? 2)));
 
     if (targetMode === "NONE") {
-      // Safe downgrade to single-copy NONE: verify/recover every DATA pack FIRST before dropping parity/mirror copies.
+      // Safe downgrade to single-copy NONE: verify EVERY primary DATA pack directly;
+      // if a DATA pack is corrupt/missing, recover & re-upload it to a healthy Drive FIRST before dropping redundant shards!
+      const candidates = await loadPoolCandidates(repo.id, true);
       const stripes = await prisma.backupStripe.findMany({ where: { repositoryId: repo.id }, include: { packs: true } });
       let verified = 0;
+      let healed = 0;
       for (const s of stripes) {
-        if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        if (sig !== "continue") {
+          await requeueIfStopping(sig);
+          return;
+        }
         const dataPacks = s.packs.filter((p) => p.role === "DATA");
         for (const dp of dataPacks) {
-          await readPackWithRecovery(dp.id);
-          if (dp.status !== "HEALTHY") {
-            throw new Error(`Cannot safely downgrade to NONE: DATA pack ${dp.id} is ${dp.status}. Run Repair first so all DATA packs are healthy.`);
+          let primaryOk = false;
+          if (dp.status === "HEALTHY") {
+            primaryOk = await downloadVerifiedPack(dp).then(() => true, () => false);
+          }
+          if (!primaryOk) {
+            // Recover from mirror/parity and re-upload a verified healthy copy BEFORE dropping redundancy!
+            const recoveredBuf = await readPackWithRecovery(dp.id);
+            const [dest] = selectDistinctAccounts(candidates, 1, BigInt(recoveredBuf.length), repo.placementStrategy);
+            const folderId = await ensureBackupFolderForMember(repo, dest as PoolAccountCandidate & { memberId: string; driveBackupFolderId: string | null });
+            const newName = `healed_${dp.id}_${Date.now()}.lmvp`;
+            const up = await uploadPackBuffer(dest.driveAccountId, folderId, newName, recoveredBuf);
+            if (BigInt(up.size) !== dp.storedSize) {
+              await deleteDrivePack(dest.driveAccountId, up.fileId).catch(() => {});
+              throw new Error(`Healed DATA pack size mismatch for ${dp.id}; aborting downgrade to protect data.`);
+            }
+            const oldAcc = dp.driveAccountId;
+            const oldFile = dp.driveFileId;
+            await prisma.$transaction([
+              prisma.backupPack.update({
+                where: { id: dp.id },
+                data: { driveAccountId: dest.driveAccountId, driveFileId: up.fileId, driveFileName: newName, driveMd5: up.md5 ?? null, status: "HEALTHY", lastVerifiedAt: new Date() },
+              }),
+              prisma.backupPoolMember.update({
+                where: { repositoryId_driveAccountId: { repositoryId: repo.id, driveAccountId: dest.driveAccountId } },
+                data: { usedByBackupBytes: { increment: BigInt(up.size) } },
+              }),
+            ]);
+            const delOld = await deleteDrivePack(oldAcc, oldFile).then(() => true, () => false);
+            if (delOld) await decUsedBackupBytes(repo.id, oldAcc, dp.storedSize);
+            healed++;
           }
           verified++;
         }
       }
       let dropped = 0;
+      let deleteFailures = 0;
       for (const s of stripes) {
-        if ((await waitIfPausedOrCancelled(run.id)) === "cancelled") return;
+        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        if (sig !== "continue") {
+          await requeueIfStopping(sig);
+          return;
+        }
         const redundant = s.packs.filter((p) => p.role !== "DATA");
         const droppedIds: string[] = [];
         for (const rp of redundant) {
           const deleted = await deleteDrivePack(rp.driveAccountId, rp.driveFileId).then(() => true, () => false);
-          if (deleted) await decUsedBackupBytes(repo.id, rp.driveAccountId, rp.storedSize);
-          droppedIds.push(rp.id);
-          dropped++;
+          if (deleted) {
+            await decUsedBackupBytes(repo.id, rp.driveAccountId, rp.storedSize);
+            droppedIds.push(rp.id);
+            dropped++;
+          } else {
+            deleteFailures++;
+          }
         }
-        await prisma.$transaction([
-          ...(droppedIds.length > 0 ? [prisma.backupPack.deleteMany({ where: { id: { in: droppedIds } } })] : []),
-          prisma.backupPack.updateMany({ where: { stripeId: s.id }, data: { stripeId: null } }),
-          prisma.backupStripe.delete({ where: { id: s.id } }),
-        ]);
+        if (droppedIds.length === redundant.length) {
+          await prisma.$transaction([
+            ...(droppedIds.length > 0 ? [prisma.backupPack.deleteMany({ where: { id: { in: droppedIds } } })] : []),
+            prisma.backupPack.updateMany({ where: { stripeId: s.id }, data: { stripeId: null } }),
+            prisma.backupStripe.delete({ where: { id: s.id } }),
+          ]);
+        } else if (droppedIds.length > 0) {
+          await prisma.backupPack.deleteMany({ where: { id: { in: droppedIds } } });
+        }
       }
+      const activeMs = elapsedActiveMs();
       await prisma.$transaction([
         prisma.backupRepository.update({ where: { id: repo.id }, data: { redundancyMode: "NONE", dataShards: 1, parityShards: 0 } }),
-        prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { targetMode, verified, dropped } } }),
+        prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { targetMode, verified, healed, dropped, deletedShards: dropped, deleteFailures, durationMs: activeMs } } }),
       ]);
       return;
     }
 
-    // Update vault parameters for future stripes (if downgrading e.g. XOR 4+1 -> MIRROR_2X or smaller stripe width).
+    // Update vault parameters for future stripes (e.g., MIRROR_2X -> XOR_PARITY 4+1 hybrid vault!).
+    const activeMs = elapsedActiveMs();
     await prisma.backupRepository.update({ where: { id: repo.id }, data: { redundancyMode: targetMode, dataShards: targetData, parityShards: targetParity } });
-    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { targetMode, targetData, targetParity } } });
+    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { targetMode, targetData, targetParity, durationMs: activeMs } } });
     return;
   }
 
   if (run.kind === "GC") {
-    const { chunksDeleted, packsDeleted, reclaimedBytes } = await runGcSweep(repo.id);
-    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, completedAt: new Date(), stats: { chunksDeleted, packsDeleted, reclaimedBytes: reclaimedBytes.toString() } } });
+    const { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures } = await runGcSweep(repo.id);
+    const activeMs = elapsedActiveMs();
+    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { chunksDeleted, packsDeleted, reclaimedBytes: reclaimedBytes.toString(), deleteFailures, durationMs: activeMs } } });
     return;
   }
 
