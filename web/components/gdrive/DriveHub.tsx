@@ -24,6 +24,7 @@ import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { FileIcon } from "@/components/files/FileIcon";
 import { DriveFolderPicker } from "./DriveFolderPicker";
 import { DriveAvatar } from "./DriveAvatar";
+import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 
 interface DriveAccountCard {
   id: string;
@@ -139,18 +140,16 @@ export function DriveHub() {
     e.preventDefault();
     setConnecting(true);
     try {
-      const res = await fetch("/api/gdrive/oauth/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...connectForm, returnTo: "/drive" }),
+      const ok = await startGoogleOAuthFlow({
+        payload: { ...connectForm, returnTo: "/drive" },
+        onComplete: () => {
+          setShowConnect(false);
+          setConnectForm({ label: "", color: "sky", scopeMode: "FULL" });
+          void load();
+        },
       });
-      const d = await res.json();
-      if (!res.ok) {
-        toast.error(d.error ?? "Failed to start Google sign-in");
-        setConnecting(false);
-        return;
-      }
-      window.location.href = d.url;
+      if (!ok) setConnecting(false);
+      else setConnecting(false);
     } catch {
       setConnecting(false);
     }
@@ -234,14 +233,10 @@ export function DriveHub() {
   };
 
   const reconnect = async (acc: DriveAccountCard) => {
-    const res = await fetch("/api/gdrive/oauth/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reconnectAccountId: acc.id, returnTo: "/drive" }),
+    await startGoogleOAuthFlow({
+      payload: { reconnectAccountId: acc.id, returnTo: "/drive" },
+      onComplete: () => void load(),
     });
-    const d = await res.json().catch(() => ({}));
-    if (res.ok && d.url) window.location.href = d.url;
-    else toast.error(d.error ?? "Could not start reconnection");
   };
 
   if (loading) {

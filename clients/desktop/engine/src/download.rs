@@ -56,17 +56,20 @@ impl DownloadCtx {
         }
         let part = part_path(&target);
         let mut etag = item.etag.clone();
+        let is_gdrive = item.remote_path.starts_with("gdrive://");
+        let is_export = is_gdrive && item.remote_path.contains("exportMime=");
+        let mut expected_size = item.size;
         loop {
             let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-            if offset > 0 && etag.is_none() {
-                offset = 0; // can't tell if it's the same file: start over
+            if is_export || (offset > 0 && etag.is_none() && !is_gdrive) {
+                offset = 0; // can't safely resume Workspace exports or un-tagged local files
             }
             progress.store(offset as i64, Ordering::Relaxed);
             let res = self.api.download(&item.remote_path, offset, etag.as_deref()).await?;
             let status = res.status();
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
                 // Already have everything (or the file shrank): check below.
-                if offset as i64 == item.size {
+                if expected_size > 0 && offset as i64 == expected_size {
                     break;
                 }
                 tokio::fs::remove_file(&part).await.ok();
@@ -74,6 +77,15 @@ impl DownloadCtx {
                 continue;
             }
             let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
+            if expected_size == 0 {
+                if let Some(cr) = res.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+                    if let Some(total) = cr.rsplit('/').next().and_then(|t| t.parse::<i64>().ok()) {
+                        expected_size = total;
+                    }
+                } else if let Some(cl) = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|t| t.parse::<i64>().ok()) {
+                    expected_size = cl;
+                }
+            }
             let mut file = if status == StatusCode::PARTIAL_CONTENT && offset > 0 {
                 tokio::fs::OpenOptions::new().append(true).open(&part).await?
             } else {
@@ -107,7 +119,7 @@ impl DownloadCtx {
             file.sync_data().await?;
             drop(file);
             let len = tokio::fs::metadata(&part).await?.len();
-            if (len as i64) < item.size {
+            if expected_size > 0 && (len as i64) < expected_size {
                 return Err(Error::Transient("The download was cut short".into()));
             }
             break;

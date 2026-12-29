@@ -796,9 +796,35 @@ impl Api {
 
     // ── downloads ────────────────────────────────────────────────────────────
 
+    /// Convert a local path or `gdrive://<accountId>/<fileId>[?exportMime=...]` into a download endpoint path.
+    pub fn download_endpoint(path: &str) -> Result<String> {
+        if let Some(rest) = path.strip_prefix("gdrive://") {
+            let (base, qs) = match rest.split_once('?') {
+                Some((b, qstr)) => (b, Some(qstr)),
+                None => (rest, None),
+            };
+            let (acc, fid) = base.split_once('/').ok_or_else(|| Error::Permanent("Invalid Google Drive download path".into()))?;
+            if acc.is_empty() || fid.is_empty() {
+                return Err(Error::Permanent("Invalid Google Drive download path".into()));
+            }
+            let mut ep = format!("/api/gdrive/accounts/{}/files/{}/serve?download=1", q(acc), q(fid));
+            if let Some(raw_q) = qs {
+                for pair in raw_q.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "exportMime" && !v.is_empty() {
+                            ep.push_str(&format!("&exportMime={v}"));
+                        }
+                    }
+                }
+            }
+            return Ok(ep);
+        }
+        Ok(format!("/api/files/serve?path={}&download=1", q(path)))
+    }
+
     /// GET a file from `offset` on (Range + If-Range when resuming).
     pub async fn download(&self, path: &str, offset: u64, etag: Option<&str>) -> Result<Response> {
-        let p = format!("/api/files/serve?path={}&download=1", q(path));
+        let p = Self::download_endpoint(path)?;
         let res = self
             .send(
                 |c, url| {
@@ -878,5 +904,27 @@ where
         }
     });
     reqwest::Body::wrap_stream(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_endpoint_handles_local_and_gdrive() {
+        assert_eq!(
+            Api::download_endpoint("Photos/a b.jpg").unwrap(),
+            "/api/files/serve?path=Photos%2Fa+b.jpg&download=1"
+        );
+        assert_eq!(
+            Api::download_endpoint("gdrive://acc_1/file_2").unwrap(),
+            "/api/gdrive/accounts/acc_1/files/file_2/serve?download=1"
+        );
+        assert_eq!(
+            Api::download_endpoint("gdrive://acc_1/doc_3?exportMime=application%2Fpdf").unwrap(),
+            "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf"
+        );
+        assert!(Api::download_endpoint("gdrive://badonly").is_err());
+    }
 }
 

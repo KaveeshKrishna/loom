@@ -30,6 +30,8 @@ import {
   Cloud,
   ArrowRightLeft,
   X,
+  Download,
+  Laptop,
 } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
@@ -37,6 +39,9 @@ import { toast } from "@/components/ui/Toaster";
 import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { pickFolder } from "@/components/files/FolderPicker";
 import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
+import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
+import { HelpTriggerButton } from "@/components/help/HelpGuide";
+import { BackupMap } from "./BackupMap";
 
 interface HealthSummary {
   connectedAccounts: number;
@@ -112,6 +117,7 @@ interface Policy {
   retainMonthly: number | null;
   retainYearly: number | null;
   autoPruneAfterBackup: boolean;
+  priority?: number;
   enabled: boolean;
   nextRunAt: string | null;
   lastRunAt: string | null;
@@ -132,6 +138,7 @@ interface Snapshot {
   modifiedCount: number;
   unchangedCount: number;
   deletedCount: number;
+  reusableBytes?: string;
   createdAt: string;
   policy?: { id: string; name: string } | null;
   repository: { id: string; name: string };
@@ -189,6 +196,7 @@ const emptyPolicyForm = (repoId = "") => ({
   cronExpr: "0 3 * * 0",
   bandwidthLimitMbps: "",
   autoPruneAfterBackup: true,
+  priority: 0,
   retainLast: 3,
   retainDaily: 7,
   retainWeekly: 4,
@@ -199,7 +207,7 @@ const emptyPolicyForm = (repoId = "") => ({
 
 export function BackupsDashboard() {
   const { setBreadcrumbs } = useNav();
-  const [tab, setTab] = useState<"overview" | "repos" | "policies" | "snapshots" | "runs">("overview");
+  const [tab, setTab] = useState<"overview" | "map" | "repos" | "policies" | "snapshots" | "runs">("overview");
   const [health, setHealth] = useState<HealthSummary | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
   const [policies, setPolicies] = useState<Policy[]>([]);
@@ -252,14 +260,28 @@ export function BackupsDashboard() {
   const [openSnap, setOpenSnap] = useState<Snapshot | null>(null);
   const [snapEntries, setSnapEntries] = useState<{ id: string; relativePath: string; name: string; type: string; size: string; changeKind: string }[]>([]);
   const [snapParent, setSnapParent] = useState("");
+  const [snapRoots, setSnapRoots] = useState<string[]>([]);
   const [snapSearch, setSnapSearch] = useState("");
   const [snapChangeFilter, setSnapChangeFilter] = useState("");
   const [snapOffset, setSnapOffset] = useState(0);
   const [snapTotal, setSnapTotal] = useState(0);
   const [snapLoading, setSnapLoading] = useState(false);
 
-  // Restore options dialog
-  const [restoreTarget, setRestoreTarget] = useState<{ snap: Snapshot; relativePath: string; destDir: string; replaceExisting: boolean } | null>(null);
+  // Restore options dialog (SSD default | Google Drive | This Device)
+  const [restoreTarget, setRestoreTarget] = useState<{
+    snap: Snapshot;
+    relativePath: string;
+    target: "SSD" | "GDRIVE" | "DEVICE";
+    destDir: string;
+    replaceExisting: boolean;
+    driveAccountId: string;
+    folderId: string;
+    folderName: string;
+    encrypt: boolean;
+    passphrase: string;
+  } | null>(null);
+  const [pickRestoreDriveFolder, setPickRestoreDriveFolder] = useState(false);
+  const [restoreSubmitting, setRestoreSubmitting] = useState(false);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Backups", href: "/backups" }]);
@@ -423,7 +445,20 @@ export function BackupsDashboard() {
     }
   };
 
-  const setPoolMemberState = async (repoId: string, driveAccountId: string, state: PoolMember["state"]) => {
+  const setPoolMemberState = async (repoId: string, driveAccountId: string, state: "ACTIVE" | "OFFLINE") => {
+    const repo = repos.find((r) => r.id === repoId);
+    if (state === "OFFLINE" && repo) {
+      const otherActive = repo.poolMembers.filter((m) => m.state === "ACTIVE" && m.driveAccountId !== driveAccountId).length;
+      const minNeed = repo.redundancyMode === "NONE" ? 1 : repo.redundancyMode === "MIRROR_2X" ? 2 : repo.redundancyMode === "XOR_PARITY" ? 2 : 1 + Math.max(1, repo.parityShards);
+      if (otherActive < minNeed) {
+        const ok = await dialogs.confirm({
+          title: "Set Drive Offline below minimum?",
+          message: `Only ${otherActive} Active Drive(s) will remain in "${repo.name}". ${repo.redundancyMode} needs at least ${minNeed} Active Drive(s) for new backups (existing packs remain readable for restores). Continue?`,
+          confirmLabel: "Set Offline",
+        });
+        if (!ok) return;
+      }
+    }
     const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -432,7 +467,8 @@ export function BackupsDashboard() {
     const d = await res.json().catch(() => ({}));
     if (!res.ok) toast.error(d.error ?? "Failed to update Drive state");
     else {
-      toast.success(`Drive marked ${state}`);
+      if (d.warning) toast.info(d.warning);
+      else toast.success(`Drive marked ${state}`);
       await load();
     }
   };
@@ -452,7 +488,8 @@ export function BackupsDashboard() {
     const d = await res.json().catch(() => ({}));
     if (!res.ok) toast.error(d.error ?? "Cannot remove member");
     else {
-      toast.success(`Removed "${label}"`);
+      if (d.manifestWarning) toast.info(d.manifestWarning);
+      else toast.success(`Removed "${label}"`);
       setPoolModalRepo(null);
       await load();
     }
@@ -548,6 +585,7 @@ export function BackupsDashboard() {
       cronExpr: policyForm.cronExpr,
       bandwidthLimitMbps: policyForm.bandwidthLimitMbps ? Number(policyForm.bandwidthLimitMbps) : null,
       autoPruneAfterBackup: policyForm.autoPruneAfterBackup,
+      priority: Number(policyForm.priority ?? 0),
       retainLast: Number(policyForm.retainLast),
       retainDaily: Number(policyForm.retainDaily),
       retainWeekly: Number(policyForm.retainWeekly),
@@ -585,6 +623,7 @@ export function BackupsDashboard() {
       cronExpr: p.cronExpr ?? "0 3 * * 0",
       bandwidthLimitMbps: p.bandwidthLimitMbps ? String(p.bandwidthLimitMbps) : "",
       autoPruneAfterBackup: p.autoPruneAfterBackup !== false,
+      priority: p.priority ?? 0,
       retainLast: p.retainLast ?? 3,
       retainDaily: p.retainDaily ?? 7,
       retainWeekly: p.retainWeekly ?? 4,
@@ -739,7 +778,8 @@ export function BackupsDashboard() {
       const d = await res.json();
       setSnapEntries(d.entries ?? []);
       setSnapTotal(Number(d.total ?? (d.entries?.length ?? 0)));
-      setSnapParent(parentPath);
+      setSnapParent(typeof d.parentPath === "string" ? d.parentPath : parentPath);
+      if (Array.isArray(d.rootPaths) && d.rootPaths.length > 0) setSnapRoots(d.rootPaths);
       setSnapOffset(offset);
     } finally {
       setSnapLoading(false);
@@ -750,32 +790,94 @@ export function BackupsDashboard() {
     setOpenSnap(snap);
     setSnapSearch("");
     setSnapChangeFilter("");
+    setSnapRoots([]);
     void loadSnapshotEntries(snap, "", "", "", 0);
+  };
+
+  const openRestoreModal = (snap: Snapshot, relativePath = "") => {
+    setRestoreTarget({
+      snap,
+      relativePath,
+      target: "SSD",
+      destDir: "",
+      replaceExisting: true,
+      driveAccountId: driveAccounts[0]?.id ?? "",
+      folderId: "root",
+      folderName: "My Drive",
+      encrypt: false,
+      passphrase: "",
+    });
   };
 
   const submitRestore = async () => {
     if (!restoreTarget) return;
-    const { snap, relativePath, destDir, replaceExisting } = restoreTarget;
-    const res = await fetch("/api/backups/restore", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        snapshotId: snap.id,
-        relativePath,
-        destDir: destDir.trim() || undefined,
-        replaceExisting,
-      }),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast.error(d.error ?? "Failed to queue restore");
+    const { snap, relativePath, target, destDir, replaceExisting, driveAccountId, folderId, encrypt, passphrase } = restoreTarget;
+
+    if (target === "DEVICE") {
+      // Stream decrypted file(s) directly to the user's PC or smartphone via POST form
+      // (so passphrases never appear in URLs and streaming handles large ZIP64 cleanly!).
+      const tid = toast.loading("Preparing decrypted backup download…");
+      setTimeout(() => toast.dismiss(tid), 6000);
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = `/api/backups/snapshots/${encodeURIComponent(snap.id)}/download`;
+      form.style.display = "none";
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "payload";
+      input.value = JSON.stringify({ relativePath, passphrase: passphrase || undefined });
+      form.appendChild(input);
+      document.body.appendChild(form);
+      form.submit();
+      setTimeout(() => form.remove(), 2000);
+      setRestoreTarget(null);
       return;
     }
-    toast.success("Restore job queued — files are indexed automatically when finished.");
-    setRestoreTarget(null);
-    setOpenSnap(null);
-    setTab("runs");
-    await load();
+
+    setRestoreSubmitting(true);
+    try {
+      const res = await fetch("/api/backups/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          target === "GDRIVE"
+            ? {
+                snapshotId: snap.id,
+                relativePath,
+                target: "GDRIVE",
+                driveAccountId,
+                folderId,
+                encrypt,
+                passphrase: passphrase || undefined,
+              }
+            : {
+                snapshotId: snap.id,
+                relativePath,
+                target: "SSD",
+                destDir: destDir.trim() || undefined,
+                replaceExisting,
+                passphrase: passphrase || undefined,
+              }
+        ),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Failed to queue restore");
+        return;
+      }
+      if (d.warning) toast.info(d.warning);
+      toast.success(
+        target === "GDRIVE"
+          ? "Restore to Google Drive queued — track progress in Runs."
+          : "Restore job queued — files are indexed automatically when finished."
+      );
+      setRestoreTarget(null);
+      setOpenSnap(null);
+      setTab("runs");
+      await load();
+    } finally {
+      setRestoreSubmitting(false);
+    }
   };
 
   const copyRecoveryKey = async () => {
@@ -822,6 +924,7 @@ export function BackupsDashboard() {
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          <HelpTriggerButton guideId="backups" label="Backups help" className="sm:hidden" />
           <button onClick={() => void load()} className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))]" title="Refresh"><RefreshCw size={14} /></button>
           <button
             onClick={() => {
@@ -859,6 +962,7 @@ export function BackupsDashboard() {
       <div className="flex items-center gap-1 border-b overflow-x-auto no-scrollbar">
         {([
           ["overview", "Pool Health"],
+          ["map", "Backup Map"],
           ["repos", `Vaults (${repos.length})`],
           ["policies", `Policies (${policies.length})`],
           ["snapshots", `Snapshots (${snapshots.length})`],
@@ -943,6 +1047,24 @@ export function BackupsDashboard() {
         </div>
       )}
 
+      {/* BACKUP MAP */}
+      {tab === "map" && (
+        <BackupMap
+          onJumpTab={(t) => setTab(t)}
+          onProtectFolder={(folderPath) => {
+            const base = emptyPolicyForm(repos[0]?.id ?? "");
+            setPolicyForm({
+              ...base,
+              name: folderPath ? `Backup ${folderPath.split("/").pop()}` : "Full Library Backup",
+              scopeMode: folderPath ? "SELECTED_FOLDERS" : "FULL_LIBRARY",
+              includePaths: folderPath ? [folderPath] : [],
+            });
+            setPreview(null);
+            setShowPolicyForm(true);
+          }}
+        />
+      )}
+
       {/* REPOS */}
       {tab === "repos" && (
         <div className="space-y-4">
@@ -955,11 +1077,16 @@ export function BackupsDashboard() {
                   <div>
                     <h3 className="font-semibold text-sm flex flex-wrap items-center gap-2">
                       {r.name}
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))] inline-flex items-center gap-1" title="Locked after creation so existing packs stay readable. Use Convert to change redundancy.">
+                        <Lock size={9} />
                         {r.redundancyMode === "REED_SOLOMON" ? `RS ${r.dataShards}+${r.parityShards}` : r.redundancyMode === "XOR_PARITY" ? `XOR ${r.dataShards}+1` : r.redundancyMode === "MIRROR_2X" ? "Mirror 2×" : "None (1×)"}
                       </span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--accent))]">{r.compressionCodec}</span>
-                      {r.encryptionEnabled && <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">AES-256-GCM</span>}
+                      {r.encryptionEnabled && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1" title="Encryption mode is immutable after creation">
+                          <Lock size={9} /> AES-256-GCM{r.encryptionKeyMode === "PASSPHRASE_ONLY" ? " (Passphrase)" : ""}
+                        </span>
+                      )}
                     </h3>
                     <p className="text-xs text-[hsl(var(--muted-foreground))]">
                       {r.poolMembers.length} pooled drives · {r._count.packs} packs · {r._count.snapshots} snapshots · {r._count.policies} polic{r._count.policies === 1 ? "y" : "ies"}
@@ -993,20 +1120,26 @@ export function BackupsDashboard() {
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        <select
-                          value={m.state}
-                          onChange={(e) => void setPoolMemberState(r.id, m.driveAccountId, e.target.value as PoolMember["state"])}
-                          className="px-1.5 py-1 text-[11px] rounded border bg-[hsl(var(--accent))]"
-                          aria-label="Member state"
-                        >
-                          <option value="ACTIVE">Active</option>
-                          <option value="DRAINING">Draining</option>
-                          <option value="OFFLINE">Offline</option>
-                        </select>
+                        {m.state === "DRAINING" ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300" title="Managed automatically while Drain runs — returns to Active or Offline afterwards">
+                            <Loader2 size={10} className="animate-spin" /> Draining (auto)
+                          </span>
+                        ) : (
+                          <select
+                            value={m.state}
+                            onChange={(e) => void setPoolMemberState(r.id, m.driveAccountId, e.target.value as "ACTIVE" | "OFFLINE")}
+                            className="px-1.5 py-1 text-[11px] rounded border bg-[hsl(var(--accent))]"
+                            aria-label="Member state"
+                            title="Active accepts new backup writes. Offline pauses new writes while keeping existing packs readable."
+                          >
+                            <option value="ACTIVE">Active</option>
+                            <option value="OFFLINE">Offline</option>
+                          </select>
+                        )}
                         <button onClick={() => void updateMemberReserve(r.id, m)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Limits</button>
                         <button onClick={() => void showImpact(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Impact</button>
-                        <button onClick={() => void runMaintenance(r.id, "DRAIN", m.driveAccountId)} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))]">Drain</button>
-                        <button onClick={() => void removePoolMember(r.id, m.driveAccountId, m.driveAccount.label)} className="px-2 py-1 text-[11px] rounded border text-rose-500 hover:bg-rose-500/10">Remove</button>
+                        <button onClick={() => void runMaintenance(r.id, "DRAIN", m.driveAccountId)} disabled={m.state === "DRAINING"} className="px-2 py-1 text-[11px] rounded border hover:bg-[hsl(var(--accent))] disabled:opacity-40">Drain</button>
+                        <button onClick={() => void removePoolMember(r.id, m.driveAccountId, m.driveAccount.label)} disabled={m.state === "DRAINING"} className="px-2 py-1 text-[11px] rounded border text-rose-500 hover:bg-rose-500/10 disabled:opacity-40">Remove</button>
                       </div>
                     </div>
                   ))}
@@ -1044,6 +1177,7 @@ export function BackupsDashboard() {
                       {p.name}
                       {!p.enabled && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">Paused</span>}
                       {p.autoPruneAfterBackup && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">Auto-prune</span>}
+                      {Boolean(p.priority && p.priority !== 0) && <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300">Priority {p.priority}</span>}
                     </p>
                     <p className="text-[hsl(var(--muted-foreground))]">
                       Vault: {p.repository.name} · {p.scopeMode === "FULL_LIBRARY" ? "Full library" : `${(p.includePaths ?? []).join(", ") || "Selected folders"}`} · {p.scheduleMode}
@@ -1090,6 +1224,13 @@ export function BackupsDashboard() {
                       <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{s.unchangedCount} unchanged</span>
                       {s.deletedCount > 0 && <span className="px-1.5 py-0.5 rounded bg-rose-500/12 text-rose-700 dark:text-rose-400">{s.deletedCount} deleted</span>}
                     </div>
+                    {s.status === "FAILED" && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 pt-0.5">
+                        {Number(s.reusableBytes ?? 0) > 0
+                          ? `${formatBytes(Number(s.reusableBytes))} reusable chunks kept — re-run policy to resume without re-uploading, or Delete + GC to reclaim.`
+                          : "Partial run — re-run the policy to retry, or Delete to clear this entry."}
+                      </p>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
@@ -1098,7 +1239,7 @@ export function BackupsDashboard() {
                     {browsable && (
                       <>
                         <button onClick={() => browseSnapshot(s)} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
-                        <button onClick={() => setRestoreTarget({ snap: s, relativePath: "", destDir: "", replaceExisting: true })} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1">
+                        <button onClick={() => openRestoreModal(s, "")} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1">
                           <RotateCcw size={12} /> Restore
                         </button>
                       </>
@@ -1124,6 +1265,11 @@ export function BackupsDashboard() {
               const commonParent = typeof r.stats?.commonParent === "string" ? r.stats.commonParent : "";
               const focusNames = Array.isArray(r.stats?.focusNames) ? (r.stats.focusNames as string[]).filter(Boolean) : [];
               const restoredHref = (() => {
+                if (r.kind === "RESTORE_TO_DRIVE" && r.status === "COMPLETED") {
+                  const accId = typeof r.stats?.targetDriveAccountId === "string" ? r.stats.targetDriveAccountId : "";
+                  const fldId = typeof r.stats?.targetFolderId === "string" ? r.stats.targetFolderId : "root";
+                  if (accId) return `/drive/${encodeURIComponent(accId)}${fldId && fldId !== "root" ? `?folder=${encodeURIComponent(fldId)}` : ""}`;
+                }
                 if (r.kind !== "RESTORE" || r.status !== "COMPLETED") return null;
                 const base = commonParent ? `/files/${commonParent.split("/").map(encodeURIComponent).join("/")}` : "/files";
                 return focusNames.length > 0 ? `${base}?focus=${encodeURIComponent(focusNames.slice(0, 10).join(","))}` : base;
@@ -1139,7 +1285,7 @@ export function BackupsDashboard() {
                     <div className="flex items-center gap-1.5">
                       {restoredHref && (
                         <Link href={restoredHref} className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 hover:bg-emerald-500/20">
-                          <ExternalLink size={11} /> Open Restored Folder
+                          <ExternalLink size={11} /> {r.kind === "RESTORE_TO_DRIVE" ? "Open in Google Drive" : "Open Restored Folder"}
                         </Link>
                       )}
                       {r.status === "RUNNING" && <button onClick={() => void controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
@@ -1163,6 +1309,10 @@ export function BackupsDashboard() {
                       {(r.kind === "VERIFY" || r.kind === "SCRUB") && `Checked: ${r.stats.checked ?? 0} · Healthy: ${r.stats.healthy ?? 0} · Bad: ${r.stats.bad ?? 0}${r.stats.inconclusive ? ` · Inconclusive: ${r.stats.inconclusive}` : ""}`}
                       {r.kind === "GC" && `Chunks deleted: ${r.stats.chunksDeleted ?? 0} · Packs deleted: ${r.stats.packsDeleted ?? 0} · Reclaimed: ${formatBytes(Number(r.stats.reclaimedBytes ?? 0))}`}
                       {r.kind === "RESTORE" && `Restored: ${r.stats.restored ?? 0} file(s)${commonParent ? ` → /${commonParent}` : " → /"}`}
+                      {r.kind === "RESTORE_TO_DRIVE" && `Uploaded to Google Drive: ${r.stats.restored ?? 0} file(s) · ${formatBytes(Number(r.stats.bytesUploaded ?? 0))}${r.stats.encrypted ? " (.lmenc encrypted)" : ""}`}
+                      {typeof r.stats.degradedPlacementWarning === "string" && (
+                        <span className="block text-amber-600 dark:text-amber-400 mt-0.5">{r.stats.degradedPlacementWarning}</span>
+                      )}
                       {r.kind === "REPAIR" && `Repaired: ${r.stats.repaired ?? 0} pack(s)`}
                       {r.kind === "DRAIN" && `Migrated: ${r.stats.moved ?? 0} pack(s)`}
                       {r.kind === "CONVERT" && `Converted to ${String(r.stats.targetMode ?? "new mode")}${r.stats.deletedShards ? ` (${r.stats.deletedShards} redundant shards cleaned)` : ""}`}
@@ -1322,6 +1472,11 @@ export function BackupsDashboard() {
             <div>
               <label className="font-medium mb-1 block">Bandwidth limit (MB/s, optional)</label>
               <input type="number" min={1} value={policyForm.bandwidthLimitMbps} onChange={(e) => setPolicyForm((f) => ({ ...f, bandwidthLimitMbps: e.target.value }))} placeholder="Unlimited" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Queue priority (optional, default 0)</label>
+              <input type="number" min={-10} max={100} value={policyForm.priority} onChange={(e) => setPolicyForm((f) => ({ ...f, priority: Number(e.target.value) }))} placeholder="0 = Normal" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+              <p className="text-[10px] text-[hsl(var(--muted-foreground))] mt-0.5">Higher runs first when multiple policies queue together.</p>
             </div>
           </div>
 
@@ -1541,7 +1696,8 @@ export function BackupsDashboard() {
                 onChange={(e) => {
                   const v = e.target.value;
                   setSnapChangeFilter(v);
-                  void loadSnapshotEntries(openSnap, snapParent, snapSearch, v, 0);
+                  const nextParent = v === "" ? "" : snapParent;
+                  void loadSnapshotEntries(openSnap, nextParent, snapSearch, v, 0);
                 }}
                 className="px-2 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
               >
@@ -1550,8 +1706,16 @@ export function BackupsDashboard() {
                 <option value="MODIFIED">Modified</option>
                 <option value="UNCHANGED">Unchanged</option>
               </select>
-              <button onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, 0)} className="px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Apply</button>
+              <button onClick={() => void loadSnapshotEntries(openSnap, snapChangeFilter ? snapParent : "", snapSearch, snapChangeFilter, 0)} className="px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Apply</button>
             </div>
+            {snapRoots.length > 1 && !snapSearch && !snapChangeFilter && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-[hsl(var(--muted-foreground))]">Snapshot roots:</span>
+                {snapRoots.map((rp) => (
+                  <button key={rp} onClick={() => void loadSnapshotEntries(openSnap, rp, "", "", 0)} className="px-2 py-0.5 rounded bg-[hsl(var(--accent))] hover:bg-[hsl(var(--primary)/0.15)] font-mono">/{rp}</button>
+                ))}
+              </div>
+            )}
             {snapParent && !snapSearch && (
               <button onClick={() => void loadSnapshotEntries(openSnap, snapParent.includes("/") ? snapParent.slice(0, snapParent.lastIndexOf("/")) : "", "", snapChangeFilter, 0)} className="text-[hsl(var(--primary))] hover:underline">
                 ← Up from /{snapParent}
@@ -1565,12 +1729,12 @@ export function BackupsDashboard() {
               ) : (
                 snapEntries.map((e) => (
                   <div key={e.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                    <button onClick={() => e.type === "DIRECTORY" && void loadSnapshotEntries(openSnap, e.relativePath, "", snapChangeFilter, 0)} className="truncate text-left flex-1 hover:underline flex items-center gap-1.5">
+                    <button onClick={() => e.type === "DIRECTORY" && void loadSnapshotEntries(openSnap, e.relativePath, "", "", 0)} className="truncate text-left flex-1 hover:underline flex items-center gap-1.5">
                       {e.type === "DIRECTORY" ? <FolderOpen size={13} className="text-sky-500 shrink-0" /> : <HardDrive size={12} className="text-[hsl(var(--muted-foreground))] shrink-0" />}
-                      <span className="truncate">{snapSearch ? e.relativePath : e.name}</span>
+                      <span className="truncate">{snapSearch || snapChangeFilter ? e.relativePath : e.name}</span>
                     </button>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] shrink-0">{e.changeKind}</span>
-                    <button onClick={() => setRestoreTarget({ snap: openSnap, relativePath: e.relativePath, destDir: "", replaceExisting: true })} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
+                    <button onClick={() => openRestoreModal(openSnap, e.relativePath)} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
                   </div>
                 ))
               )}
@@ -1588,49 +1752,178 @@ export function BackupsDashboard() {
         )}
       </Dialog>
 
-      {/* Restore Options Dialog */}
-      <Dialog open={Boolean(restoreTarget)} onClose={() => setRestoreTarget(null)} title={restoreTarget?.relativePath ? `Restore "${restoreTarget.relativePath}"` : "Restore entire snapshot"}>
-        {restoreTarget && (
-          <div className="space-y-4 text-xs">
-            <p className="text-[hsl(var(--muted-foreground))]">
-              Restored files are SHA-256 verified before replacing anything (replaced files go to <Link href="/trash" className="text-[hsl(var(--primary))] hover:underline">Loom Trash</Link>) and indexed automatically so they appear in Files right away.
-            </p>
-            <div className="space-y-1.5">
-              <label className="font-medium block">Destination folder on Local SSD (leave empty for original path)</label>
-              <div className="flex gap-2">
-                <input
-                  value={restoreTarget.destDir}
-                  onChange={(e) => setRestoreTarget((t) => (t ? { ...t, destDir: e.target.value } : null))}
-                  placeholder="Original location"
-                  className="flex-1 px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono"
-                />
+      {/* Restore Options Dialog (3 targets: Local SSD | Google Drive | This Device) */}
+      <Dialog open={Boolean(restoreTarget)} onClose={() => { if (!restoreSubmitting) setRestoreTarget(null); }} title={restoreTarget?.relativePath ? `Restore "${restoreTarget.relativePath}"` : "Restore entire snapshot"} wide>
+        {restoreTarget && (() => {
+          const targetRepo = repos.find((r) => r.id === restoreTarget.snap.repositoryId);
+          const needsPassphrase = Boolean(targetRepo?.encryptionEnabled && targetRepo.encryptionKeyMode === "PASSPHRASE_ONLY");
+          const rawSnapBytes = Number(restoreTarget.snap.rawBytes ?? 0);
+          return (
+            <div className="space-y-4 text-xs">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[hsl(var(--accent))]">
+                {([
+                  ["SSD", "Local SSD", HardDrive],
+                  ["GDRIVE", "Google Drive", Cloud],
+                  ["DEVICE", "This Device", Laptop],
+                ] as const).map(([val, label, Icon]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setRestoreTarget((t) => (t ? { ...t, target: val } : null))}
+                    className={cn(
+                      "flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg font-medium transition-colors",
+                      restoreTarget.target === val
+                        ? "bg-[hsl(var(--card))] shadow-sm text-[hsl(var(--foreground))]"
+                        : "text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
+                    )}
+                  >
+                    <Icon size={13} />
+                    <span className="truncate">{label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {restoreTarget.target === "SSD" && (
+                <div className="space-y-3">
+                  <p className="text-[hsl(var(--muted-foreground))]">
+                    Restored files are SHA-256 verified before replacing anything (replaced files go to <Link href="/trash" className="text-[hsl(var(--primary))] hover:underline">Loom Trash</Link>) and indexed automatically so they appear in Files right away.
+                  </p>
+                  <div className="space-y-1.5">
+                    <label className="font-medium block">Destination folder on Local SSD (leave empty for original path)</label>
+                    <div className="flex gap-2">
+                      <input
+                        value={restoreTarget.destDir}
+                        onChange={(e) => setRestoreTarget((t) => (t ? { ...t, destDir: e.target.value } : null))}
+                        placeholder="Original location"
+                        className="flex-1 px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const p = await pickFolder({ title: "Choose restore destination", confirmLabel: "Use" });
+                          if (p !== null) setRestoreTarget((t) => (t ? { ...t, destDir: p } : null));
+                        }}
+                        className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))] shrink-0"
+                      >
+                        Browse…
+                      </button>
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={restoreTarget.replaceExisting}
+                      onChange={(e) => setRestoreTarget((t) => (t ? { ...t, replaceExisting: e.target.checked } : null))}
+                    />
+                    Replace existing files (safely moves previous versions to Trash)
+                  </label>
+                </div>
+              )}
+
+              {restoreTarget.target === "GDRIVE" && (
+                <div className="space-y-3">
+                  <p className="text-[hsl(var(--muted-foreground))]">
+                    Streams decrypted, SHA-256-verified files directly into a Google Drive folder in the background (resumable chunks, minimal RAM).
+                  </p>
+                  <div>
+                    <label className="font-medium block mb-1">Destination Google Drive account</label>
+                    <select
+                      value={restoreTarget.driveAccountId}
+                      onChange={(e) => setRestoreTarget((t) => (t ? { ...t, driveAccountId: e.target.value, folderId: "root", folderName: "My Drive" } : null))}
+                      className="w-full px-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+                    >
+                      {driveAccounts.map((a) => (
+                        <option key={a.id} value={a.id}>{a.label} ({a.email})</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-medium block mb-1">Destination folder</label>
+                    <div className="flex items-center gap-2">
+                      <span className="flex-1 px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg truncate">{restoreTarget.folderName}</span>
+                      <button
+                        type="button"
+                        disabled={!restoreTarget.driveAccountId}
+                        onClick={() => setPickRestoreDriveFolder(true)}
+                        className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))] shrink-0 disabled:opacity-50"
+                      >
+                        Browse…
+                      </button>
+                    </div>
+                  </div>
+                  <label className="flex items-start gap-2 cursor-pointer p-2.5 rounded-lg bg-[hsl(var(--accent)/0.45)] border">
+                    <input
+                      type="checkbox"
+                      checked={restoreTarget.encrypt}
+                      onChange={(e) => setRestoreTarget((t) => (t ? { ...t, encrypt: e.target.checked } : null))}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      <span className="font-semibold flex items-center gap-1"><Lock size={11} className="text-emerald-500" /> Re-encrypt as .lmenc on Google Drive</span>
+                      <span className="block text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5">
+                        Unchecked by default so restored files can be opened in drive.google.com. Enable to store them AES-256-GCM encrypted (viewable inside Loom only).
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {restoreTarget.target === "DEVICE" && (
+                <div className="space-y-3">
+                  <p className="text-[hsl(var(--muted-foreground))]">
+                    Streams decrypted files directly to your PC or smartphone browser (direct file download for 1 file, or streaming ZIP64 for folders).
+                  </p>
+                  {!restoreTarget.relativePath && rawSnapBytes > 2 * 1024 ** 3 && (
+                    <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 flex items-start gap-2">
+                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                      <span>
+                        This snapshot is {formatBytes(rawSnapBytes)}. Browser downloads stop if your tab closes or connection drops — for very large folders, <strong>Local SSD</strong> or <strong>Google Drive</strong> restore is more reliable.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {needsPassphrase && (
+                <div>
+                  <label className="font-medium block mb-1">Vault passphrase (required to decrypt)</label>
+                  <input
+                    type="password"
+                    value={restoreTarget.passphrase}
+                    onChange={(e) => setRestoreTarget((t) => (t ? { ...t, passphrase: e.target.value } : null))}
+                    placeholder="Enter vault passphrase"
+                    className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setRestoreTarget(null)} disabled={restoreSubmitting} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
                 <button
-                  type="button"
-                  onClick={async () => {
-                    const p = await pickFolder({ title: "Choose restore destination", confirmLabel: "Use" });
-                    if (p !== null) setRestoreTarget((t) => (t ? { ...t, destDir: p } : null));
-                  }}
-                  className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))] shrink-0"
+                  onClick={() => void submitRestore()}
+                  disabled={restoreSubmitting || (restoreTarget.target === "GDRIVE" && !restoreTarget.driveAccountId) || (needsPassphrase && !restoreTarget.passphrase)}
+                  className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium flex items-center gap-1.5 disabled:opacity-50"
                 >
-                  Browse…
+                  {restoreSubmitting ? <Loader2 size={12} className="animate-spin" /> : restoreTarget.target === "DEVICE" ? <Download size={12} /> : <RotateCcw size={12} />}
+                  {restoreTarget.target === "DEVICE" ? "Download Now" : restoreTarget.target === "GDRIVE" ? "Restore to Drive" : "Start Restore"}
                 </button>
               </div>
             </div>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={restoreTarget.replaceExisting}
-                onChange={(e) => setRestoreTarget((t) => (t ? { ...t, replaceExisting: e.target.checked } : null))}
-              />
-              Replace existing files (safely moves previous versions to Trash)
-            </label>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setRestoreTarget(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button onClick={() => void submitRestore()} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium">Start Restore</button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </Dialog>
+
+      {pickRestoreDriveFolder && restoreTarget?.driveAccountId && (
+        <DriveFolderPicker
+          accountId={restoreTarget.driveAccountId}
+          title="Choose Google Drive destination folder"
+          onCancel={() => setPickRestoreDriveFolder(false)}
+          onPick={(fid, fname) => {
+            setRestoreTarget((t) => (t ? { ...t, folderId: fid, folderName: fname } : null));
+            setPickRestoreDriveFolder(false);
+          }}
+        />
+      )}
     </div>
   );
 }

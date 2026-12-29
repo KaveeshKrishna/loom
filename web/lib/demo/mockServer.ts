@@ -1005,6 +1005,48 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   }
   if (p === "/gdrive/hygiene" && M("GET")) return { cacheBytes: "0", sessionCount: 0, sessions: [] };
   if (p === "/gdrive/hygiene" && M("DELETE")) return { aborted: 0, clearedCache: true };
+  if (p === "/backups/topology" && M("GET")) {
+    return {
+      folders: [
+        { path: "Photos", name: "Photos", fileCount: 412, rawBytes: String(3.2 * 1024 ** 3), coverage: "COVERED", policyIds: ["demo_pol_1"] },
+        { path: "Documents", name: "Documents", fileCount: 84, rawBytes: String(180 * 1024 ** 2), coverage: "COVERED", policyIds: ["demo_pol_2"] },
+        { path: "Downloads", name: "Downloads", fileCount: 29, rawBytes: String(920 * 1024 ** 2), coverage: "UNPROTECTED", policyIds: [] },
+      ],
+      policies: [
+        { id: "demo_pol_1", name: "Nightly Photos", repositoryId: "demo_repo_1", scopeMode: "SELECTED_FOLDERS", scheduleMode: "CRON", priority: 5, enabled: true, autoPruneAfterBackup: true, active: false, lastSnapshotStatus: "COMPLETE", lastSnapshotBytes: String(3.2 * 1024 ** 3), lastSnapshotAt: new Date().toISOString() },
+        { id: "demo_pol_2", name: "Important Docs", repositoryId: "demo_repo_1", scopeMode: "SELECTED_FOLDERS", scheduleMode: "INTERVAL", priority: 10, enabled: true, autoPruneAfterBackup: true, active: false, lastSnapshotStatus: "COMPLETE", lastSnapshotBytes: String(180 * 1024 ** 2), lastSnapshotAt: new Date().toISOString() },
+      ],
+      repos: [
+        {
+          id: "demo_repo_1",
+          name: "Primary Vault",
+          redundancyMode: "MIRROR_2X",
+          dataShards: 1,
+          parityShards: 1,
+          encryptionEnabled: true,
+          encryptionKeyMode: "SERVER_MANAGED_WRAPPED",
+          compressionCodec: "zstd",
+          snapshotCount: 3,
+          packCount: 12,
+          degradedStripes: 0,
+          active: false,
+          pool: [
+            { driveAccountId: "demo_gd_1", state: "ACTIVE", usedByBackupBytes: String(4 * 1024 ** 3), keepFreeBytes: String(3 * 1024 ** 3), maxBackupPercent: 75, packCount: 6 },
+            { driveAccountId: "demo_gd_2", state: "ACTIVE", usedByBackupBytes: String(4 * 1024 ** 3), keepFreeBytes: String(3 * 1024 ** 3), maxBackupPercent: 75, packCount: 6 },
+          ],
+        },
+      ],
+      drives: [
+        { id: "demo_gd_1", label: "Archive Drive A", email: "archive-a@example.com", avatarUrl: null, color: "sky", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(7 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
+        { id: "demo_gd_2", label: "Archive Drive B", email: "archive-b@example.com", avatarUrl: null, color: "emerald", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(7 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
+      ],
+      activeRuns: [],
+    };
+  }
+  if (p === "/gdrive/oauth/status" && M("GET")) return { status: "pending" };
+  if (p === "/backups/preview" && M("GET")) {
+    return { source: "postgres", fileCount: 120, estimatedRawBytes: String(512 * 1024 * 1024), previousSnapshotBytes: String(480 * 1024 * 1024), estimatedDeltaBytes: String(32 * 1024 * 1024) };
+  }
   if (p === "/backups/preview" && M("POST")) {
     return { mediaMountWarning: false, warningReason: null, fileCount: 120, dirCount: 8, totalRawBytes: String(512 * 1024 * 1024), missingPaths: [], truncated: false };
   }

@@ -4,7 +4,7 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, notFound, toJson } from "@/lib/http";
+import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { computeNextRunAt } from "@/lib/backup/policy";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -19,8 +19,23 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
 
   if (typeof body.name === "string" && body.name.trim()) data.name = body.name.trim().slice(0, 80);
   if (typeof body.enabled === "boolean") data.enabled = body.enabled;
-  if (body.scopeMode === "FULL_LIBRARY" || body.scopeMode === "SELECTED_FOLDERS") data.scopeMode = body.scopeMode;
-  if (Array.isArray(body.includePaths)) data.includePaths = body.includePaths.filter((x): x is string => typeof x === "string");
+  if (body.scopeMode === "SELECTED_FOLDERS" || body.scopeMode === "FULL_LIBRARY") data.scopeMode = body.scopeMode;
+  if (Array.isArray(body.includePaths)) {
+    data.includePaths = [...new Set(body.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean))];
+  }
+  const nextScope = (data.scopeMode ?? existing.scopeMode) as "FULL_LIBRARY" | "SELECTED_FOLDERS";
+  const nextIncludes = (data.includePaths ?? (Array.isArray(existing.includePaths) ? existing.includePaths : [])) as string[];
+  if (nextScope === "SELECTED_FOLDERS" && nextIncludes.length === 0) {
+    throw badRequest("Select at least one folder when scope is Specific folder(s).");
+  }
+  if (body.priority !== undefined) {
+    if (body.priority === null || body.priority === "") data.priority = 0;
+    else {
+      const pNum = Number(body.priority);
+      if (!Number.isFinite(pNum)) throw badRequest("priority must be a number");
+      data.priority = Math.max(-10, Math.min(100, Math.round(pNum)));
+    }
+  }
   if (Array.isArray(body.excludePatterns)) data.excludePatterns = body.excludePatterns.filter((x): x is string => typeof x === "string");
   if (body.scheduleMode === "MANUAL" || body.scheduleMode === "INTERVAL" || body.scheduleMode === "CRON") {
     data.scheduleMode = body.scheduleMode;

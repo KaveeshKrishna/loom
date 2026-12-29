@@ -3,7 +3,8 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { Search, Grid3X3, List, Menu, SunMedium, Moon, Monitor, LogOut, ChevronDown, Globe, FolderSearch, X, Bell, CheckCircle2, AlertCircle, MonitorSmartphone, ArrowDownUp, SlidersHorizontal } from "lucide-react";
+import { Search, Grid3X3, List, Menu, SunMedium, Moon, Monitor, LogOut, ChevronDown, Globe, FolderSearch, X, Bell, CheckCircle2, AlertCircle, MonitorSmartphone, ArrowDownUp, SlidersHorizontal, HelpCircle } from "lucide-react";
+import { HelpGuideDialog } from "@/components/help/HelpGuide";
 import { cn, truncateName } from "@/lib/utils";
 import { signOut } from "@/lib/auth-client";
 import { nativeApp, hasNative, openNativeWindow } from "@/lib/client/native";
@@ -99,6 +100,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
   const pathname = usePathname();
   const isSettingsPage = pathname === "/settings" || pathname.startsWith("/settings/");
   const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const userMenuRef = useRef<HTMLDivElement>(null);
   const { theme, applyTheme } = useTheme();
   const { viewMode, setViewMode, gridSize, setGridSize } = useViewPrefs();
@@ -357,6 +359,17 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
           </button>
         </div>
 
+        {/* Contextual Help (desktop: subtle icon; mobile: inside user menu to avoid crowding) */}
+        <button
+          type="button"
+          onClick={() => setHelpOpen(true)}
+          className="hidden sm:inline-flex p-1.5 transition-colors rounded-lg text-[hsl(var(--muted-foreground))] opacity-60 hover:opacity-100 hover:bg-[hsl(var(--accent))]"
+          title="Help for this page"
+          aria-label="Help for this page"
+        >
+          <HelpCircle size={17} />
+        </button>
+
         {/* Notifications */}
         <div className="relative" ref={notificationsRef}>
           <button
@@ -552,6 +565,17 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
                     App settings
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    setHelpOpen(true);
+                  }}
+                  className="flex sm:hidden items-center gap-2 w-full text-left px-2 py-2 text-sm hover:bg-[hsl(var(--accent))] rounded-md transition-colors"
+                >
+                  <HelpCircle size={14} />
+                  Help for this page
+                </button>
                 <Link
                   href="/devices"
                   onClick={() => setUserMenuOpen(false)}
@@ -574,6 +598,8 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
         </div>
       </div>
       </header>
+
+      <HelpGuideDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
 
       {/* Mobile Floating Search — hidden on settings page */}
       {!isSettingsPage && (

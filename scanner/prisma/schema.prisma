@@ -974,6 +974,7 @@ enum BackupRunKind {
   DRAIN
   IMPORT
   CONVERT
+  RESTORE_TO_DRIVE
 }
 
 enum BackupRunStatus {
@@ -1064,6 +1065,7 @@ model BackupPolicy {
   retainMonthly        Int?               @default(6)
   retainYearly         Int?               @default(2)
   autoPruneAfterBackup Boolean            @default(true)
+  priority             Int                @default(0)
   enabled              Boolean            @default(true)
   nextRunAt          DateTime?
   lastRunAt          DateTime?

@@ -259,21 +259,33 @@ internal class Downloader(private val c: Ctx) {
         val part = c.files.partFile(item.localPath)
         part.parentFile?.mkdirs()
         if (item.kind == "zip") return zip(item, part, progress)
+        val isGDrive = item.remotePath.startsWith("gdrive://")
+        val isExport = isGDrive && item.remotePath.contains("exportMime=")
+        var expectedSize = item.size
         var etag = item.etag
         while (true) {
             var offset = if (part.exists()) part.length() else 0L
-            if (offset > 0 && etag == null) offset = 0 // can't tell if it's the same file: start over
+            if (isExport || (offset > 0 && etag == null && !isGDrive)) offset = 0
             progress.set(offset)
             val res = c.api.download(item.remotePath, offset, etag)
             res.use {
                 if (res.code == 416) {
                     // Already have everything (or the file shrank).
-                    if (offset == item.size) return finish(item, part)
+                    if (expectedSize > 0 && offset == expectedSize) return finish(item, part)
                     part.delete()
                     etag = null
                     return@use
                 }
                 val newEtag = res.header("ETag")
+                if (expectedSize == 0L) {
+                    val cr = res.header("Content-Range")
+                    val cl = res.header("Content-Length")
+                    val total = cr?.substringAfterLast('/')?.toLongOrNull() ?: cl?.toLongOrNull() ?: 0L
+                    if (total > 0L) {
+                        expectedSize = total
+                        c.store.setSize(item.id, total)
+                    }
+                }
                 val append = res.code == 206 && offset > 0
                 if (!append) progress.set(0) // a full answer: the file changed in Loom, or this is the start
                 if (newEtag != etag) {
@@ -281,7 +293,8 @@ internal class Downloader(private val c: Ctx) {
                     c.store.setEtag(item.id, etag)
                 }
                 copyBody(res.body!!.byteStream(), part, append, item.batchId, progress)
-                if (part.length() < item.size) throw LoomException.Transient("The download was cut short")
+                if (expectedSize > 0 && part.length() < expectedSize) throw LoomException.Transient("The download was cut short")
+                if (expectedSize == 0L) c.store.setSize(item.id, part.length())
                 return finish(item, part)
             }
         }

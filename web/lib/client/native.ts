@@ -273,13 +273,27 @@ export function useNativeBridge(navigate: (path: string) => void) {
       // data-loom-browser: the browser download was chosen (or is the fallback).
       if (!a || a.dataset.loomBrowser != null) return;
       const url = new URL(a.href, window.location.href);
-      if (url.origin !== window.location.origin || url.pathname !== "/api/files/serve" || url.searchParams.get("download") !== "1") return;
-      const path = url.searchParams.get("path");
-      if (path == null) return;
+      if (url.origin !== window.location.origin || url.searchParams.get("download") !== "1") return;
+      let dlPath: string | null = null;
+      let dlName = a.getAttribute("download") || a.dataset.loomName || "";
+      if (url.pathname === "/api/files/serve") {
+        const path = url.searchParams.get("path");
+        if (path == null) return;
+        dlPath = path;
+        if (!dlName) dlName = path.split("/").pop() || "download";
+      } else {
+        const gdMatch = /^\/api\/gdrive\/accounts\/([^/]+)\/files\/([^/]+)\/serve$/.exec(url.pathname);
+        if (!gdMatch) return;
+        const accId = decodeURIComponent(gdMatch[1]);
+        const fid = decodeURIComponent(gdMatch[2]);
+        const exportMime = url.searchParams.get("exportMime");
+        dlPath = `gdrive://${accId}/${fid}${exportMime ? `?exportMime=${encodeURIComponent(exportMime)}` : ""}`;
+        if (!dlName) dlName = "drive-download";
+      }
       e.preventDefault();
       e.stopPropagation();
       const href = a.href;
-      nativeDownload([{ path, name: a.getAttribute("download") || path.split("/").pop() || "download", type: "FILE" }], () => {
+      nativeDownload([{ path: dlPath, name: dlName, type: "FILE" }], () => {
         const fallback = document.createElement("a");
         fallback.href = href;
         fallback.download = a.download;

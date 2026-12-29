@@ -58,6 +58,7 @@ import { MediaViewer, type MediaSourceAdapter } from "@/components/viewer/MediaV
 import type { LNode } from "@/lib/client/types";
 import { DriveFolderPicker } from "./DriveFolderPicker";
 import { DriveAvatar } from "./DriveAvatar";
+import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 import { useDriveActivity } from "./DriveActivityContext";
 
 interface DriveItem {
@@ -351,14 +352,10 @@ export function DriveBrowser() {
   };
 
   const reconnectAccount = async () => {
-    const res = await fetch("/api/gdrive/oauth/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reconnectAccountId: accountId, returnTo: window.location.pathname + window.location.search }),
+    await startGoogleOAuthFlow({
+      payload: { reconnectAccountId: accountId, returnTo: "/drive" },
+      onComplete: () => void loadFiles(),
     });
-    const d = await res.json().catch(() => ({}));
-    if (res.ok && d.url) window.location.href = d.url;
-    else toast.error(d.error ?? "Could not start reconnection");
   };
 
   const queueFilesForConfirm = (files: { file: File; relPath: string }[]) => {
@@ -795,7 +792,7 @@ export function DriveBrowser() {
         if (item.isGoogleWorkspace && item.exportOptions.length > 0) {
           out.push({ label: "Export / Download…", icon: <Download size={14} />, onClick: () => setExportItem(item), separatorBefore: true });
         } else {
-          out.push({ label: "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, separatorBefore: true });
+          out.push({ label: "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, download: item.name, separatorBefore: true });
         }
       } else {
         out.push({ label: `Download ZIP (${targets.length})`, icon: <Download size={14} />, onClick: () => downloadZip(targets.map((t) => t.id)), separatorBefore: true });
@@ -1252,7 +1249,7 @@ export function DriveBrowser() {
                       item.isGoogleWorkspace && item.exportOptions.length > 0 ? (
                         <button onClick={() => setExportItem(item)} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Export / Download"><Download size={14} /></button>
                       ) : (
-                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Download"><Download size={14} /></a>
+                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} download={item.name} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Download"><Download size={14} /></a>
                       )
                     )}
                     <button
@@ -1343,6 +1340,7 @@ export function DriveBrowser() {
                 <a
                   key={opt.mimeType}
                   href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(exportItem.id)}/serve?download=1&exportMime=${encodeURIComponent(opt.mimeType)}`}
+                  download={`${exportItem.name}.${opt.label.toLowerCase().includes("pdf") ? "pdf" : opt.label.toLowerCase().includes("word") ? "docx" : opt.label.toLowerCase().includes("excel") ? "xlsx" : opt.label.toLowerCase().includes("powerpoint") ? "pptx" : "bin"}`}
                   onClick={() => setExportItem(null)}
                   className="block w-full px-3 py-2 text-xs rounded-lg border hover:bg-[hsl(var(--accent))]"
                 >

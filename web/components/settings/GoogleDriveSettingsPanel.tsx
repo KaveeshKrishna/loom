@@ -23,6 +23,8 @@ import { toast } from "@/components/ui/Toaster";
 import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
 import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
 import { DriveHygieneCard } from "@/components/settings/DriveHygieneCard";
+import { HelpTriggerButton } from "@/components/help/HelpGuide";
+import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 
 interface OAuthClient {
   id: string;
@@ -271,14 +273,10 @@ export function GoogleDriveSettingsPanel() {
   };
 
   const reconnectAccount = async (acc: DriveAccount) => {
-    const res = await fetch("/api/gdrive/oauth/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reconnectAccountId: acc.id, returnTo: "/settings?tab=gdrive" }),
+    await startGoogleOAuthFlow({
+      payload: { reconnectAccountId: acc.id, returnTo: "/settings?tab=gdrive" },
+      onComplete: () => load(),
     });
-    const d = await res.json().catch(() => ({}));
-    if (res.ok && d.url) window.location.href = d.url;
-    else toast.error(d.error ?? "Failed to start reconnection");
   };
 
   const filteredAccounts = useMemo(() => {
@@ -319,16 +317,19 @@ export function GoogleDriveSettingsPanel() {
             . Every non-Owner starts with zero Drive access.
           </p>
         </div>
-        <button
-          onClick={toggleEnabled}
-          className={`px-3 py-1.5 text-xs font-medium rounded-lg border shrink-0 transition-colors ${
-            enabled
-              ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-400"
-              : "bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-400"
-          }`}
-        >
-          {enabled ? "Integration Enabled" : "Paused for non-Owners"}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <HelpTriggerButton guideId="settings" label="Settings help" className="sm:hidden" />
+          <button
+            onClick={toggleEnabled}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg border shrink-0 transition-colors ${
+              enabled
+                ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-400"
+                : "bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-400"
+            }`}
+          >
+            {enabled ? "Integration Enabled" : "Paused for non-Owners"}
+          </button>
+        </div>
       </div>
 
       {loadError && (
@@ -452,6 +453,11 @@ export function GoogleDriveSettingsPanel() {
                     <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] text-[10px]">
                       {c.source === "env" ? ".env" : "Encrypted DB"}
                     </span>
+                    {c.accountCount > 0 && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] text-[10px]" title="Client ID cannot be changed while accounts are linked (prevents token refresh failure)">
+                        <Lock size={9} /> Client ID locked
+                      </span>
+                    )}
                   </div>
                   <p className="font-mono text-[11px] text-[hsl(var(--muted-foreground))] truncate mt-0.5">{c.clientId}</p>
                 </div>

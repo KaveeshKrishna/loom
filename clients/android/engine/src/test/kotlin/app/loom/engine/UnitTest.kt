@@ -103,4 +103,17 @@ class UnitTest {
         assertTrue(DriveTarget.parse("gdrive://../root") == null)
         assertTrue(DriveTarget.parse("gdrive://acc/..") == null)
     }
+
+    @Test
+    fun downloadEndpointHandlesLocalAndGDrive() {
+        assertEquals("/api/files/serve?path=Photos%2Fa%20b.jpg&download=1", Api.downloadEndpoint("Photos/a b.jpg"))
+        assertEquals(
+            "/api/gdrive/accounts/acc_1/files/file_2/serve?download=1",
+            Api.downloadEndpoint("gdrive://acc_1/file_2"),
+        )
+        assertEquals(
+            "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf",
+            Api.downloadEndpoint("gdrive://acc_1/doc_3?exportMime=application%2Fpdf"),
+        )
+    }
 }

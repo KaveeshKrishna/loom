@@ -597,9 +597,10 @@ class Api(config: ServerConfig, private val userAgent: String) {
 
     // ── downloads ────────────────────────────────────────────────────────────
 
-    /** GET a file from [offset] on (Range + If-Range when resuming). The caller closes the response. */
+    /** GET a file (local or `gdrive://<accountId>/<fileId>[?exportMime=...]`) from [offset] on. The caller closes the response. */
     suspend fun download(path: String, offset: Long, etag: String?): Response {
-        val res = send("/api/files/serve?path=${q(path)}&download=1", tweak = { it.newBuilder().readTimeout(120, TimeUnit.SECONDS).build() }) { b ->
+        val endpoint = downloadEndpoint(path)
+        val res = send(endpoint, tweak = { it.newBuilder().readTimeout(120, TimeUnit.SECONDS).build() }) { b ->
             var r = b.get()
             if (offset > 0) {
                 r = r.header("Range", "bytes=$offset-")
@@ -623,6 +624,27 @@ class Api(config: ServerConfig, private val userAgent: String) {
     }
 
     companion object {
+        fun downloadEndpoint(path: String): String {
+            if (path.startsWith("gdrive://")) {
+                val rest = path.removePrefix("gdrive://")
+                val base = rest.substringBefore('?')
+                val qs = if ('?' in rest) rest.substringAfter('?') else ""
+                val acc = base.substringBefore('/')
+                val fid = base.substringAfter('/', "")
+                if (acc.isEmpty() || fid.isEmpty()) throw LoomException.Permanent("Invalid Google Drive download path")
+                val sb = StringBuilder("/api/gdrive/accounts/").append(q(acc)).append("/files/").append(q(fid)).append("/serve?download=1")
+                if (qs.isNotEmpty()) {
+                    for (pair in qs.split('&')) {
+                        val k = pair.substringBefore('=')
+                        val v = pair.substringAfter('=', "")
+                        if (k == "exportMime" && v.isNotEmpty()) sb.append("&exportMime=").append(v)
+                    }
+                }
+                return sb.toString()
+            }
+            return "/api/files/serve?path=${q(path)}&download=1"
+        }
+
         fun parseClientInfo(o: JsonObject): ClientInfo {
             val up = o["upload"].obj()
             val lan = o["lan"].obj()

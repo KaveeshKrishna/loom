@@ -22,6 +22,8 @@ export interface PoolAccountCandidate {
   quotaLimitBytes: bigint | null;
   quotaUsedBytes: bigint; // live total (Gmail + Photos + Drive + Trash)
   usedByBackupBytes: bigint;
+  /** Combined backup usage across ALL Vaults sharing this Google Drive account (enforces global caps). */
+  globalUsedByBackupBytes?: bigint;
   keepFreeBytes: bigint;
   maxBackupBytes: bigint | null;
   maxBackupPercent: number | null;
@@ -53,13 +55,15 @@ export function computeAccountHeadroom(c: PoolAccountCandidate, now = new Date()
     return { driveAccountId: c.driveAccountId, eligible: false, reason: "24h upload limit reached", availableBytes: BigInt(0), dailyRemainingBytes: BigInt(0) };
   }
 
+  const effectiveBackupUsed = c.globalUsedByBackupBytes ?? c.usedByBackupBytes;
+
   let available: bigint;
   if (c.quotaLimitBytes !== null && c.quotaLimitBytes > BigInt(0)) {
     const freeAfterReserve = c.quotaLimitBytes - c.quotaUsedBytes - c.keepFreeBytes - HEADROOM_SAFETY_MARGIN;
     available = freeAfterReserve > BigInt(0) ? freeAfterReserve : BigInt(0);
     if (c.maxBackupPercent !== null && c.maxBackupPercent >= 0 && c.maxBackupPercent <= 100) {
       const pctCap = (c.quotaLimitBytes * BigInt(c.maxBackupPercent)) / BigInt(100);
-      const pctRem = pctCap - c.usedByBackupBytes;
+      const pctRem = pctCap - effectiveBackupUsed;
       available = available < pctRem ? available : pctRem > BigInt(0) ? pctRem : BigInt(0);
     }
   } else {
@@ -68,7 +72,7 @@ export function computeAccountHeadroom(c: PoolAccountCandidate, now = new Date()
   }
 
   if (c.maxBackupBytes !== null) {
-    const capRem = c.maxBackupBytes - c.usedByBackupBytes;
+    const capRem = c.maxBackupBytes - effectiveBackupUsed;
     const safeCapRem = capRem > BigInt(0) ? capRem : BigInt(0);
     if (safeCapRem < available) available = safeCapRem;
   }

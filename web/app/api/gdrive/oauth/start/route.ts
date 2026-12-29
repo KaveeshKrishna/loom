@@ -1,6 +1,8 @@
 /**
  * POST /api/gdrive/oauth/start — begin Google OAuth 2.0 + PKCE (S256) flow.
- * Strictly requires a browser session (device tokens cannot link cloud accounts).
+ * Strictly requires a browser/app session (device API tokens cannot link cloud accounts).
+ * Supports `nativeHandoff: true` for Windows/Android desktop/mobile apps where Google
+ * sign-in runs in the system browser (no shared WebView cookie jar).
  */
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
@@ -34,6 +36,7 @@ export const POST = route(async (req) => {
     oauthClientId?: unknown;
     reconnectAccountId?: unknown;
     returnTo?: unknown;
+    nativeHandoff?: unknown;
   }>(req);
 
   const reconnectAccountId = typeof body.reconnectAccountId === "string" && body.reconnectAccountId ? body.reconnectAccountId : null;
@@ -58,14 +61,17 @@ export const POST = route(async (req) => {
     if (!label) throw badRequest("Give this Google Drive account a friendly name (e.g. Personal Gmail)");
   }
 
-  const returnTo = typeof body.returnTo === "string" && ALLOWED_RETURN_PATHS.has(body.returnTo) ? body.returnTo : "/drive";
+  const safePath = typeof body.returnTo === "string" && ALLOWED_RETURN_PATHS.has(body.returnTo) ? body.returnTo : "/drive";
+  const nativeHandoff = body.nativeHandoff === true;
+  const returnTo = nativeHandoff ? `native:${safePath}` : safePath;
   const client = await resolveOAuthClient(effectiveOAuthClientId);
   const state = randomToken(32);
+  const stateHash = sha256Hex(state);
   const { verifier, challenge } = createPkcePair();
 
   await prisma.gDriveOAuthState.create({
     data: {
-      stateHash: sha256Hex(state),
+      stateHash,
       codeVerifierEnc: encryptSecret(verifier, "oauth-pkce"),
       userId: user.id,
       oauthClientId: client.id,
@@ -78,14 +84,16 @@ export const POST = route(async (req) => {
     },
   });
 
-  const secure = process.env.NODE_ENV === "production" && (process.env.BETTER_AUTH_URL ?? "").startsWith("https://");
-  (await cookies()).set(STATE_COOKIE, state, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure,
-    path: "/api/gdrive/oauth/callback",
-    maxAge: STATE_TTL_MS / 1000,
-  });
+  if (!nativeHandoff) {
+    const secure = process.env.NODE_ENV === "production" && (process.env.BETTER_AUTH_URL ?? "").startsWith("https://");
+    (await cookies()).set(STATE_COOKIE, state, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure,
+      path: "/api/gdrive/oauth/callback",
+      maxAge: STATE_TTL_MS / 1000,
+    });
+  }
 
   const authBase = process.env.LOOM_GDRIVE_AUTH_URL || "https://accounts.google.com/o/oauth2/v2/auth";
   const authUrl = new URL(authBase);
@@ -100,5 +108,8 @@ export const POST = route(async (req) => {
   authUrl.searchParams.set("code_challenge", challenge);
   authUrl.searchParams.set("code_challenge_method", "S256");
 
-  return NextResponse.json({ url: authUrl.toString() });
+  return NextResponse.json({
+    url: authUrl.toString(),
+    ...(nativeHandoff ? { nativeHandoff: true, ref: stateHash } : {}),
+  });
 });

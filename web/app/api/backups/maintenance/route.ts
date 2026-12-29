@@ -35,11 +35,16 @@ export const POST = route(async (req) => {
     throw conflict("Another backup or maintenance job is already running for this vault. Wait for it to finish or cancel it first.");
   }
 
+  let drainPreviousState: "ACTIVE" | "OFFLINE" | undefined;
   if (kind === "DRAIN") {
     if (typeof body.driveAccountId !== "string") throw badRequest("driveAccountId is required for DRAIN");
     const member = repo.poolMembers.find((m) => m.driveAccountId === body.driveAccountId);
     if (!member) throw notFound("Drive account is not a member of this vault pool");
-    // Mark DRAINING immediately so new backups stop placing packs on this account.
+    if (member.state === "DRAINING") {
+      throw conflict("This Drive account is already draining.");
+    }
+    drainPreviousState = member.state === "OFFLINE" ? "OFFLINE" : "ACTIVE";
+    // Automatically switch to DRAINING while the Drain job runs; engine/scheduler/cancel restores previous state.
     await prisma.backupPoolMember.update({ where: { id: member.id }, data: { state: "DRAINING" } });
   }
 
@@ -75,6 +80,7 @@ export const POST = route(async (req) => {
       requestedBy: owner.id,
       payload: {
         ...(typeof body.driveAccountId === "string" ? { driveAccountId: body.driveAccountId } : {}),
+        ...(drainPreviousState ? { previousMemberState: drainPreviousState } : {}),
         ...(typeof body.passphrase === "string" && body.passphrase
           ? { passphraseEnc: encryptSecret(body.passphrase, "backup-run-passphrase") }
           : {}),

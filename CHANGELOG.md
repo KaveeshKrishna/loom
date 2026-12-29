@@ -2,6 +2,27 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.3.0
+
+- **Interactive Backup Map & Contextual `?` Help Guide.**
+  - New **Backup Map** tab in `/backups` powered by `@xyflow/react` and Postgres-only `GET /api/backups/topology` (zero external SSD reads): 4 columns (`Local SSD Folders → Policies → Vaults → Google Drives`) with `<DriveAvatar>`, proportional edges, active-run animated pulses, hover path tracing, click detail drawer, dashed amber unprotected folders with **`+ Protect`** action, and a mobile summary view (`390px` safe).
+  - Subtle page-scoped **`?` Help Guide** button (desktop TopBar icon, mobile menu entry + page headers) opening a near-full-screen accessible, searchable reference modal explaining every button, redundancy mode, encryption layer, pool state, and setting.
+- **Expanded Backup Restore Targets (3 Options).**
+  - **Local SSD** (default, SHA-256 verified, replaced files to Trash, auto-indexed).
+  - **Google Drive** (`RESTORE_TO_DRIVE`): streams decrypted, SHA-256-verified files into a chosen Drive folder via resumable 8 MiB chunks, checks free space & Gmail reserves, supports an **optional unchecked-by-default `"Re-encrypt as .lmenc"`** toggle, and links directly to **"Open in Google Drive"**.
+  - **This Device (PC / Smartphone):** `POST /api/backups/snapshots/:id/download` streams decrypted single files or streaming **ZIP64** folders directly to the browser (passphrase travels in `POST` body only, bounded 2-pack RAM cache, soft warning above 2 GiB).
+- **Snapshot Browser Fix, Multi-Vault Resilience & Immutability Guardrails.**
+  - Fixed Snapshot Browser `"All changes"` showing `"No matching entries."` for nested-folder snapshots by auto-resolving shallowest existing root(s) + returning clickable root breadcrumbs.
+  - Global cross-Vault backup cap enforcement (`globalUsedByBackupBytes` summed across all Vaults sharing a Drive account in `placer.ts`, `engine.ts`, and `/api/backups/health`).
+  - Optional `priority` field on `BackupPolicy` (default `0`, restores/drains prioritized ahead of cron runs via `FOR UPDATE OF br SKIP LOCKED`).
+  - Full-stripe pre-flight warning + Postgres-only `GET /api/backups/preview?policyId=...` size estimate + reusable-chunk hints on `FAILED` snapshots.
+  - Simplified pool member toggle to manual **`Active / Offline`** only; **`DRAINING`** is now applied automatically during a `DRAIN` run and reverts to the prior `Active` or `Offline` state on completion, failure, or cancellation.
+  - Closed settings safety gaps: `POST /pool` preserves existing member states, `PATCH /pool` warns below minimum active Drives, `DELETE /pool` warns on remaining manifest references, `policies` rejects empty `includePaths` on `SELECTED_FOLDERS`, `oauth-clients` locks `Client ID` when accounts are linked, `gdrive/accounts` warns when disabling a pooled Drive, and Vault cards show explicit lock badges on immutable fields.
+- **Native App Google Drive OAuth Handoff & Transfers Integration (`Desktop 1.7.0`, `Android 1.6.0`).**
+  - Fixed connecting/reconnecting Google Drive from Windows & Android apps when OAuth opens in the system browser (`nativeHandoff: true` + `GET /api/gdrive/oauth/status` + standalone HTML completion page + auto-refresh on poll/focus/SSE — zero app restart required).
+  - Routed single-file Google Drive downloads (`/api/gdrive/accounts/:id/files/:fileId/serve?download=1`) into native **Transfers** via `gdrive://<accountId>/<fileId>[?exportMime=...]` with Range resume for regular/`.lmenc` files and instant web download feedback toast in `DriveActivityContext`.
+- **Database migration:** Additive migration (`20261229180000_v3_3_policy_priority_restore_drive`) adding `RESTORE_TO_DRIVE` to `BackupRunKind` and `priority` (`DEFAULT 0`) to `backup_policies`.
+
 ## 3.2.0
 
 - **Google Drive UX, Caching & Seeking Upgrades.**

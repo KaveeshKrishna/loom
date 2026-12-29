@@ -188,6 +188,16 @@ pub async fn walk_remote(
         let local = local_dir.join(safe_local_name(&e.name));
         if e.is_dir {
             stack.push((e.path.clone(), local));
+        } else if e.path.starts_with("gdrive://") {
+            count += 1;
+            buf.push(NewItem {
+                kind: "file",
+                local_path: local.to_string_lossy().into_owned(),
+                remote_path: e.path.clone(),
+                size: 0,
+                mtime_ms: 0,
+                conflict: Some(OnConflict::KeepBoth),
+            });
         } else {
             // A single file: size and date come from its folder listing.
             let parent = e.path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");

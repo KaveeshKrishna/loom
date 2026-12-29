@@ -35,9 +35,18 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     }
     data.color = body.color;
   }
+  let warning: string | null = null;
   if (body.disabled !== undefined) {
     if (typeof body.disabled !== "boolean") throw badRequest("disabled must be boolean");
     if (body.disabled && access.account.status !== "DISABLED") {
+      const memberships = await prisma.backupPoolMember.findMany({
+        where: { driveAccountId: id },
+        select: { repository: { select: { name: true } } },
+      });
+      if (memberships.length > 0) {
+        const names = memberships.map((m) => m.repository.name).join(", ");
+        warning = `This Google Drive belongs to backup vault(s): ${names}. Scheduled backups and restores touching its packs will pause until re-enabled.`;
+      }
       data.status = "DISABLED";
     } else if (!body.disabled && access.account.status === "DISABLED") {
       data.status = "CONNECTED";
@@ -49,7 +58,7 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     data: { userId: user.id, action: "GDRIVE_ACCOUNT_UPDATED", details: { driveAccountId: id, changed: Object.keys(data) } },
   });
   void publish({ type: "changed", dirs: ["__gdrive__"] });
-  return NextResponse.json(toJson({ account: serializeDriveAccount({ ...access, account: updated }) }));
+  return NextResponse.json(toJson({ account: serializeDriveAccount({ ...access, account: updated }), warning }));
 });
 
 export const DELETE = route<Ctx>(async (req, { params }) => {

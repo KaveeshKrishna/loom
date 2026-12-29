@@ -25,6 +25,7 @@ export function Dialog({
   children,
   footer,
   wide,
+  full,
   labelledBy,
   role = "dialog",
   noBackdropClose = false,
@@ -36,6 +37,7 @@ export function Dialog({
   children: ReactNode;
   footer?: ReactNode;
   wide?: boolean;
+  full?: boolean;
   labelledBy?: string;
   role?: "dialog" | "alertdialog";
   noBackdropClose?: boolean;
@@ -122,7 +124,7 @@ export function Dialog({
   return createPortal(
     <div
       style={{ zIndex }}
-      className="fixed inset-0 flex items-center justify-center bg-black/50 p-4"
+      className={cn("fixed inset-0 flex items-center justify-center bg-black/50", full ? "p-0 sm:p-4" : "p-4")}
       onMouseDown={(e) => {
         if (!noBackdropClose && e.button === 0 && e.target === e.currentTarget) void requestClose();
       }}
@@ -136,8 +138,12 @@ export function Dialog({
         aria-labelledby={titleId}
         tabIndex={-1}
         className={cn(
-          "bg-[hsl(var(--card))] border border-[hsl(var(--border))] rounded-xl shadow-2xl w-full overflow-hidden animate-in-pop outline-none flex flex-col max-h-[90vh]",
-          wide ? "max-w-2xl" : "max-w-md"
+          "bg-[hsl(var(--card))] border border-[hsl(var(--border))] shadow-2xl w-full overflow-hidden animate-in-pop outline-none flex flex-col",
+          full
+            ? "max-w-[92vw] h-[100dvh] sm:h-[88vh] rounded-none sm:rounded-2xl max-h-[100dvh] sm:max-h-[88vh]"
+            : wide
+              ? "max-w-2xl rounded-xl max-h-[90vh]"
+              : "max-w-md rounded-xl max-h-[90vh]"
         )}
       >
         {title !== undefined && (
@@ -152,7 +158,7 @@ export function Dialog({
             )}
           </div>
         )}
-        <div className="px-5 py-4 overflow-y-auto">{children}</div>
+        <div className={cn("overflow-y-auto", full ? "px-4 sm:px-6 py-4 flex-1 min-h-0" : "px-5 py-4")}>{children}</div>
         {footer && <div className="px-5 py-3 border-t flex justify-end gap-2 bg-[hsl(var(--muted)/0.4)] shrink-0">{footer}</div>}
       </div>
     </div>,

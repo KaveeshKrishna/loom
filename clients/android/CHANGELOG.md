@@ -1,5 +1,10 @@
 # Loom for Android: changes
 
+## 1.6.0
+
+- **Single-file Google Drive downloads in Transfers:** Clicking Download on a Google Drive file or Workspace export inside Loom for Android now queues directly inside the native **Transfers** manager (`gdrive://<accountId>/<fileId>`) with progress, speed limit, pause/resume (Range-aware for regular & `.lmenc` files), retry, and notification controls.
+- **Seamless Google Drive account connection:** Connecting or reconnecting a Google account now completes cleanly in the system browser and refreshes the app automatically via `nativeHandoff` status polling (needs Loom `3.3.0`, zero app restart required).
+
 ## 1.5.0
 
 - **Optional `.lmenc` encryption toggle on Google Drive uploads:** Added an unchecked-by-default **Encrypt on Drive (`.lmenc`)** checkbox in the upload destination picker when targeting a `gdrive://` folder, matching Web and Windows parity.

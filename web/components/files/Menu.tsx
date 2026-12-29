@@ -15,6 +15,7 @@ export interface MenuItem {
   icon?: ReactNode;
   onClick?: () => void;
   href?: string;
+  download?: string;
   danger?: boolean;
   disabled?: boolean;
   checked?: boolean;
@@ -121,7 +122,7 @@ export function Menu({
           <div key={i}>
             {item.separatorBefore && <div className="my-1 border-t" />}
             {item.href ? (
-              <a role="menuitem" href={item.href} className={cls} onClick={onClose} aria-disabled={item.disabled}>
+              <a role="menuitem" href={item.href} download={item.download} className={cls} onClick={onClose} aria-disabled={item.disabled}>
                 {inner}
               </a>
             ) : (

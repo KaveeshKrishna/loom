@@ -47,6 +47,20 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   }
 
   const updated = await prisma.backupRun.update({ where: { id }, data: { status: nextStatus } });
+  // If cancelling a queued or paused DRAIN before the worker finishes, restore its prior ACTIVE/OFFLINE state right away.
+  if (nextStatus === "CANCELLED" && existing.kind === "DRAIN" && existing.status !== "RUNNING") {
+    const p = (existing.payload ?? {}) as Record<string, unknown>;
+    const drainAccId = typeof p.driveAccountId === "string" ? p.driveAccountId : "";
+    const prevState = p.previousMemberState === "OFFLINE" ? "OFFLINE" : "ACTIVE";
+    if (drainAccId) {
+      await prisma.backupPoolMember
+        .updateMany({
+          where: { repositoryId: existing.repositoryId, driveAccountId: drainAccId, state: "DRAINING" },
+          data: { state: prevState },
+        })
+        .catch(() => {});
+    }
+  }
   if (nextStatus === "PENDING") await notifyScanner();
   return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload) } }));
 });

@@ -65,12 +65,13 @@ export const GET = route(async () => {
         for (const m of accMembers.filter((x) => x.state === "ACTIVE")) {
           if (m.maxBackupPercent !== null && m.maxBackupPercent >= 0 && m.maxBackupPercent <= 100) {
             const pctCap = (acc.quotaLimitBytes * BigInt(m.maxBackupPercent)) / BigInt(100);
-            const pctRem = pctCap - m.usedByBackupBytes;
+            // Enforce cap globally across all Vaults sharing this Drive account.
+            const pctRem = pctCap - backupUsed;
             const safe = pctRem > BigInt(0) ? pctRem : BigInt(0);
             if (safe < avail) avail = safe;
           }
           if (m.maxBackupBytes !== null) {
-            const capRem = m.maxBackupBytes - m.usedByBackupBytes;
+            const capRem = m.maxBackupBytes - backupUsed;
             const safe = capRem > BigInt(0) ? capRem : BigInt(0);
             if (safe < avail) avail = safe;
           }

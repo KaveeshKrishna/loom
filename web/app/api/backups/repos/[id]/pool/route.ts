@@ -1,17 +1,33 @@
 /**
  * POST   /api/backups/repos/:id/pool — add or bulk-add Google Drive accounts with reserve caps
- * PATCH  /api/backups/repos/:id/pool — update member reserve/cap/state (ACTIVE | DRAINING | OFFLINE)
+ * PATCH  /api/backups/repos/:id/pool — update member reserve/cap/state (manual ACTIVE | OFFLINE; DRAINING is automatic)
  * DELETE /api/backups/repos/:id/pool — remove a pool member (blocked if it still holds backup packs!)
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, badRequest, conflict, toJson } from "@/lib/http";
+import { route, requireOwner, readJson, badRequest, conflict, notFound, toJson } from "@/lib/http";
 
 type Ctx = { params: Promise<{ id: string }> };
+
+function minDrivesRequired(mode: string, parityShards: number): number {
+  if (mode === "NONE") return 1;
+  if (mode === "MIRROR_2X") return 2;
+  if (mode === "XOR_PARITY") return 2;
+  return 1 + Math.max(1, parityShards);
+}
+
+function fullStripeWidth(mode: string, dataShards: number, parityShards: number): number {
+  if (mode === "NONE") return 1;
+  if (mode === "MIRROR_2X") return 2;
+  if (mode === "XOR_PARITY") return Math.max(2, dataShards) + 1;
+  return Math.max(2, dataShards) + Math.max(1, parityShards);
+}
 
 export const POST = route<Ctx>(async (req, { params }) => {
   const owner = await requireOwner();
   const { id } = await params;
+  const repo = await prisma.backupRepository.findUnique({ where: { id }, select: { id: true } });
+  if (!repo) throw notFound("Backup repository not found");
   const body = await readJson<{
     driveAccountIds?: unknown;
     keepFreeGb?: unknown;
@@ -40,7 +56,8 @@ export const POST = route<Ctx>(async (req, { params }) => {
     if (typeof driveAccountId !== "string") continue;
     const m = await prisma.backupPoolMember.upsert({
       where: { repositoryId_driveAccountId: { repositoryId: id, driveAccountId } },
-      update: { keepFreeBytes, maxBackupBytes, maxBackupPercent, state: "ACTIVE" },
+      // Preserve existing state (OFFLINE / DRAINING) when updating reserve limits on an existing member.
+      update: { keepFreeBytes, maxBackupBytes, maxBackupPercent },
       create: { repositoryId: id, driveAccountId, keepFreeBytes, maxBackupBytes, maxBackupPercent, state: "ACTIVE" },
     });
     added.push(m);
@@ -54,6 +71,8 @@ export const POST = route<Ctx>(async (req, { params }) => {
 export const PATCH = route<Ctx>(async (req, { params }) => {
   await requireOwner();
   const { id } = await params;
+  const repo = await prisma.backupRepository.findUnique({ where: { id }, include: { poolMembers: true } });
+  if (!repo) throw notFound("Backup repository not found");
   const body = await readJson<{
     driveAccountId?: unknown;
     driveAccountIds?: unknown;
@@ -72,7 +91,19 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   if (ids.length === 0) throw badRequest("driveAccountId is required");
 
   const data: Record<string, unknown> = {};
-  if (body.state === "ACTIVE" || body.state === "DRAINING" || body.state === "OFFLINE") data.state = body.state;
+  if (body.state !== undefined) {
+    if (body.state === "DRAINING") {
+      throw badRequest("Draining is managed automatically while a Drain job runs. Use the Drain button to migrate packs, or choose Active / Offline.");
+    }
+    if (body.state !== "ACTIVE" && body.state !== "OFFLINE") {
+      throw badRequest("state must be ACTIVE or OFFLINE");
+    }
+    const drainingTarget = repo.poolMembers.find((m) => ids.includes(m.driveAccountId) && m.state === "DRAINING");
+    if (drainingTarget) {
+      throw conflict("Cannot change state manually while a Drain job is in progress for this Drive. Wait for draining to complete or cancel the run.");
+    }
+    data.state = body.state;
+  }
   if (body.keepFreeGb !== undefined) {
     const n = Number(body.keepFreeGb);
     if (!Number.isFinite(n) || n < 0) throw badRequest("keepFreeGb must be a non-negative number");
@@ -100,7 +131,18 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     where: { repositoryId: id, driveAccountId: { in: ids } },
     data,
   });
-  return NextResponse.json({ updated: ids.length });
+
+  const activeCount = await prisma.backupPoolMember.count({ where: { repositoryId: id, state: "ACTIVE" } });
+  const minRequired = minDrivesRequired(repo.redundancyMode, repo.parityShards);
+  const recommendedCount = fullStripeWidth(repo.redundancyMode, repo.dataShards, repo.parityShards);
+  let warning: string | null = null;
+  if (activeCount < minRequired) {
+    warning = `Only ${activeCount} Active Drive(s) remain — ${repo.redundancyMode} requires at least ${minRequired} Active Drive(s) for new backups.`;
+  } else if (activeCount < recommendedCount) {
+    warning = `${activeCount} Active Drive(s) remain (full stripes need ${recommendedCount}). New backups will wait or fail until enough Drives are Active.`;
+  }
+
+  return NextResponse.json({ updated: ids.length, activeCount, minRequired, recommendedCount, warning });
 });
 
 export const DELETE = route<Ctx>(async (req, { params }) => {
@@ -119,6 +161,19 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
   if (packs > 0) {
     throw conflict(`Cannot remove this Drive from the pool while it holds ${packs} backup pack(s). Click Drain first (or downgrade vault redundancy if no spare Drive exists).`);
   }
+
+  const snaps = await prisma.backupSnapshot.findMany({
+    where: { repositoryId: id, status: { in: ["COMPLETE", "DEGRADED"] } },
+    select: { manifestDriveIds: true },
+  });
+  const manifestRefCount = snaps.filter(
+    (s) => Array.isArray(s.manifestDriveIds) && (s.manifestDriveIds as unknown[]).includes(body.driveAccountId)
+  ).length;
+
   await prisma.backupPoolMember.deleteMany({ where: { repositoryId: id, driveAccountId: body.driveAccountId } });
-  return NextResponse.json({ success: true });
+  const manifestWarning =
+    manifestRefCount > 0
+      ? `Removed from pool. Note: ${manifestRefCount} snapshot manifest copy/copies were stored on this Drive — run a backup soon to refresh manifest quorum across your remaining Drives.`
+      : null;
+  return NextResponse.json({ success: true, manifestRefCount, manifestWarning });
 });

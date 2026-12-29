@@ -11,7 +11,7 @@ const DRIVE_API = process.env.LOOM_GDRIVE_API_BASE?.replace(/\/+$/, "") || "http
 const DRIVE_UPLOAD_API = process.env.LOOM_GDRIVE_UPLOAD_BASE?.replace(/\/+$/, "") || "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_TOKEN_URL = process.env.LOOM_GDRIVE_TOKEN_URL || "https://oauth2.googleapis.com/token";
 const ALLOW_TEST_HOSTS = process.env.LOOM_GDRIVE_ALLOW_TEST_HOSTS === "1";
-const USER_AGENT = "LoomVault/3.2.0";
+const USER_AGENT = "LoomVault/3.3.0";
 const DAY_MS = 86_400_000;
 const CHUNK_ALIGN = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB)
 
@@ -330,6 +330,90 @@ export async function abortResumableUpload(accountId: string, sessionUri: string
 export async function deleteDrivePack(accountId: string, fileId: string): Promise<void> {
   const res = await gdFetch(accountId, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, { method: "DELETE" });
   if (!res.ok && res.status !== 404) throw new Error(`Failed to delete Drive pack ${fileId} (${res.status})`);
+}
+
+export async function startDriveResumableUpload(
+  accountId: string,
+  parentId: string,
+  name: string,
+  totalSize: number,
+  mimeType = "application/octet-stream"
+): Promise<string> {
+  const initRes = await gdFetch(
+    accountId,
+    `${DRIVE_UPLOAD_API}/files?uploadType=resumable&supportsAllDrives=true&fields=id,md5Checksum,size`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mimeType,
+        "X-Upload-Content-Length": String(totalSize),
+      },
+      body: JSON.stringify({ name, parents: [parentId] }),
+    }
+  );
+  if (!initRes.ok) throw new Error(`Resumable init failed (${initRes.status})`);
+  const sessionUri = initRes.headers.get("location");
+  if (!sessionUri || !isAllowedHost(sessionUri)) throw new Error("Invalid resumable upload URI");
+  return sessionUri;
+}
+
+export async function putDriveResumableChunk(
+  accountId: string,
+  sessionUri: string,
+  data: Buffer,
+  offset: number,
+  totalSize: number,
+  mimeType = "application/octet-stream"
+): Promise<{ done: true; fileId: string; size: number } | { done: false; nextOffset: number }> {
+  if (!isAllowedHost(sessionUri)) throw new Error("Invalid resumable upload URI");
+  const contentRange = totalSize === 0 ? "bytes */0" : `bytes ${offset}-${offset + data.length - 1}/${totalSize}`;
+  const res = await gdFetch(accountId, sessionUri, {
+    method: "PUT",
+    headers: {
+      "Content-Type": mimeType,
+      "Content-Range": contentRange,
+      "Content-Length": String(data.length),
+    },
+    body: new Uint8Array(data),
+  });
+  if (res.status === 200 || res.status === 201) {
+    const file = (await res.json()) as { id: string; size?: string };
+    const now = new Date();
+    const nextReset = new Date(now.getTime() + DAY_MS);
+    const delta = BigInt(data.length);
+    await prisma.$executeRaw`
+      UPDATE "google_drive_accounts"
+      SET
+        "uploadedBytes24h" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${delta} ELSE "uploadedBytes24h" + ${delta} END,
+        "uploadedWindowResetAt" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${nextReset} ELSE "uploadedWindowResetAt" END,
+        "quotaUsedBytes" = CASE WHEN "quotaUsedBytes" IS NULL THEN NULL ELSE "quotaUsedBytes" + ${delta} END,
+        "lastSuccessAt" = ${now}
+      WHERE "id" = ${accountId}
+    `;
+    return { done: true, fileId: file.id, size: Number(file.size ?? totalSize) };
+  }
+  if (res.status === 308) {
+    const range = res.headers.get("range");
+    const m = range ? /^bytes=0-(\d+)$/.exec(range.trim()) : null;
+    const nextOffset = m ? Number(m[1]) + 1 : offset + data.length;
+    const delta = BigInt(Math.max(0, nextOffset - offset));
+    if (delta > BigInt(0)) {
+      const now = new Date();
+      const nextReset = new Date(now.getTime() + DAY_MS);
+      await prisma.$executeRaw`
+        UPDATE "google_drive_accounts"
+        SET
+          "uploadedBytes24h" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${delta} ELSE "uploadedBytes24h" + ${delta} END,
+          "uploadedWindowResetAt" = CASE WHEN "uploadedWindowResetAt" IS NULL OR "uploadedWindowResetAt" <= ${now} THEN ${nextReset} ELSE "uploadedWindowResetAt" END,
+          "quotaUsedBytes" = CASE WHEN "quotaUsedBytes" IS NULL THEN NULL ELSE "quotaUsedBytes" + ${delta} END,
+          "lastSuccessAt" = ${now}
+        WHERE "id" = ${accountId}
+      `;
+    }
+    return { done: false, nextOffset };
+  }
+  throw new Error(`Resumable chunk upload failed (${res.status})`);
 }
 
 export async function listFilesInFolder(accountId: string, folderId: string): Promise<{ id: string; name: string; size?: string }[]> {

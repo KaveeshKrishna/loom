@@ -24,7 +24,14 @@ export const POST = route(async (req) => {
   if (!repositoryId || !name) throw badRequest("repositoryId and name are required");
 
   const scopeMode = body.scopeMode === "SELECTED_FOLDERS" ? "SELECTED_FOLDERS" : "FULL_LIBRARY";
-  const includePaths = Array.isArray(body.includePaths) ? body.includePaths.filter((x): x is string => typeof x === "string") : [];
+  const includePaths = Array.isArray(body.includePaths)
+    ? [...new Set(body.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean))]
+    : [];
+  if (scopeMode === "SELECTED_FOLDERS" && includePaths.length === 0) {
+    throw badRequest("Select at least one folder when scope is Specific folder(s).");
+  }
+  const rawPriority = body.priority !== undefined && body.priority !== null && body.priority !== "" ? Number(body.priority) : 0;
+  const priority = Number.isFinite(rawPriority) ? Math.max(-10, Math.min(100, Math.round(rawPriority))) : 0;
   const excludePatterns = Array.isArray(body.excludePatterns)
     ? body.excludePatterns.filter((x): x is string => typeof x === "string")
     : [".LoomTrash/**", ".tmp-upload/**", "**/.loom-tmp-*"];
@@ -54,6 +61,7 @@ export const POST = route(async (req) => {
       retainMonthly: body.retainMonthly !== undefined ? Number(body.retainMonthly) : 6,
       retainYearly: body.retainYearly !== undefined ? Number(body.retainYearly) : 2,
       autoPruneAfterBackup: body.autoPruneAfterBackup !== false,
+      priority,
       enabled: body.enabled !== false,
       nextRunAt,
     },

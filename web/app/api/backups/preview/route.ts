@@ -6,12 +6,52 @@
 import fs from "fs/promises";
 import path from "path";
 import { NextResponse } from "next/server";
-import { route, requireOwner, readJson, toJson } from "@/lib/http";
+import { prisma } from "@/lib/prisma";
+import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { MEDIA_ROOT } from "@/lib/path-security";
 import { matchesExclude } from "@/lib/backup/policy";
 import { getStorageMountStatus } from "@/lib/storage-health";
 
 export const dynamic = "force-dynamic";
+
+/** Zero-SSD-I/O Postgres estimate for an existing policy (instant dry-run summary). */
+export const GET = route(async (req) => {
+  await requireOwner();
+  const policyId = req.nextUrl.searchParams.get("policyId") ?? "";
+  if (!policyId) throw badRequest("policyId is required");
+  const policy = await prisma.backupPolicy.findUnique({ where: { id: policyId } });
+  if (!policy) throw notFound("Backup policy not found");
+  const includePaths = Array.isArray(policy.includePaths)
+    ? policy.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean)
+    : [];
+  const fileWhere =
+    policy.scopeMode === "SELECTED_FOLDERS" && includePaths.length > 0
+      ? {
+          inTrash: false,
+          type: "FILE" as const,
+          OR: includePaths.flatMap((p) => [{ relativePath: p }, { relativePath: { startsWith: p + "/" } }]),
+        }
+      : { inTrash: false, type: "FILE" as const };
+  const [agg, prevSnap] = await Promise.all([
+    prisma.fileNode.aggregate({ where: fileWhere, _count: { _all: true }, _sum: { size: true } }),
+    prisma.backupSnapshot.findFirst({
+      where: { policyId: policy.id, status: { in: ["COMPLETE", "DEGRADED"] } },
+      orderBy: { createdAt: "desc" },
+      select: { rawBytes: true, fileCount: true },
+    }),
+  ]);
+  const estimatedRawBytes = agg._sum.size ?? BigInt(0);
+  const deltaHintBytes = prevSnap && estimatedRawBytes > prevSnap.rawBytes ? estimatedRawBytes - prevSnap.rawBytes : BigInt(0);
+  return NextResponse.json(
+    toJson({
+      source: "postgres",
+      fileCount: agg._count._all,
+      estimatedRawBytes: estimatedRawBytes.toString(),
+      previousSnapshotBytes: (prevSnap?.rawBytes ?? BigInt(0)).toString(),
+      estimatedDeltaBytes: deltaHintBytes.toString(),
+    })
+  );
+});
 
 const MAX_PREVIEW_ENTRIES = 100_000;
 

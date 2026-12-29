@@ -402,6 +402,9 @@ class Engine private constructor(
             val local = files.join(localDir, e.name)
             if (e.isDir) {
                 stack.addLast(e.path to local)
+            } else if (e.path.startsWith("gdrive://")) {
+                count++
+                buf += NewItem("file", local, e.path, 0, 0, OnConflict.KeepBoth)
             } else {
                 // A single file: size and date come from its folder listing.
                 val n = api.list(e.path.substringBeforeLast('/', "")).children.firstOrNull { it.relativePath == e.path } ?: continue

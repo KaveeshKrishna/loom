@@ -129,6 +129,26 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  // Show instant feedback toast on pure-web Google Drive downloads (native app intercepts in capture phase for Transfers).
+  useEffect(() => {
+    const onDownloadClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!a) return;
+      try {
+        const u = new URL(a.href, window.location.href);
+        if (u.origin !== window.location.origin) return;
+        if (!/^\/api\/gdrive\/accounts\/[^/]+\/files\/[^/]+\/serve$/.test(u.pathname)) return;
+        if (u.searchParams.get("download") !== "1") return;
+        toast.info("Starting Google Drive download… (first byte waits for OAuth & decryption)");
+      } catch {
+        /* ignore malformed href */
+      }
+    };
+    document.addEventListener("click", onDownloadClick, false);
+    return () => document.removeEventListener("click", onDownloadClick, false);
+  }, []);
+
   // Resume waiting_offline uploads when connectivity returns.
   useEffect(() => {
     const onOnline = () => {

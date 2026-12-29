@@ -82,11 +82,14 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
   const rows = await prisma.$queryRawUnsafe<{ id: string }[]>(
     `UPDATE "backup_runs" SET status = 'RUNNING', "startedAt" = now(), "heartbeatAt" = now()
      WHERE id = (
-       SELECT id FROM "backup_runs"
-       WHERE status = 'PENDING'
-       ORDER BY "createdAt" ASC
+       SELECT br.id FROM "backup_runs" br
+       LEFT JOIN "backup_policies" bp ON bp.id = br."policyId"
+       WHERE br.status = 'PENDING'
+       ORDER BY
+         CASE WHEN br.kind IN ('RESTORE', 'RESTORE_TO_DRIVE', 'DRAIN') THEN 1000 ELSE COALESCE(bp.priority, 0) END DESC,
+         br."createdAt" ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED
+       FOR UPDATE OF br SKIP LOCKED
      )
      RETURNING id`
   );
@@ -103,6 +106,19 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
   } catch (err) {
     log("ERROR", `Backup run ${run.id} (${run.kind}) failed`, { error: String(err) });
     const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { snapshotId: true, payload: true } }).catch(() => null);
+    if (run.kind === "DRAIN") {
+      const p = ((latest?.payload ?? run.payload) ?? {}) as Record<string, unknown>;
+      const drainAccId = typeof p.driveAccountId === "string" ? p.driveAccountId : "";
+      const prevState = p.previousMemberState === "OFFLINE" ? "OFFLINE" : "ACTIVE";
+      if (drainAccId) {
+        await prisma.backupPoolMember
+          .updateMany({
+            where: { repositoryId: run.repositoryId, driveAccountId: drainAccId, state: "DRAINING" },
+            data: { state: prevState },
+          })
+          .catch(() => {});
+      }
+    }
     if (latest?.snapshotId) {
       await prisma.backupSnapshot
         .updateMany({ where: { id: latest.snapshotId, status: "BUILDING" }, data: { status: "FAILED", completedAt: new Date() } })
