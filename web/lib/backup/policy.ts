@@ -135,7 +135,7 @@ export function selectSnapshotsToKeep(snapshots: SnapshotRef[], cfg: RetentionCo
   return keep;
 }
 
-/** Check whether `now` falls inside a quiet-hours window (`"HH:MM"` strings, UTC/local server clock). */
+/** Check whether `now` falls inside a quiet-hours window (`"HH:MM"` strings, UTC clock matching scanner scheduler). */
 export function isInsideQuietHours(now: Date, start?: string | null, end?: string | null): boolean {
   if (!start || !end) return false;
   const parse = (s: string) => {
@@ -149,7 +149,7 @@ export function isInsideQuietHours(now: Date, start?: string | null, end?: strin
   const a = parse(start);
   const b = parse(end);
   if (a === null || b === null || a === b) return false;
-  const cur = now.getHours() * 60 + now.getMinutes();
+  const cur = now.getUTCHours() * 60 + now.getUTCMinutes();
   return a < b ? cur >= a && cur < b : cur >= a || cur < b;
 }
 
@@ -188,19 +188,19 @@ export function computeNextRunAt(
   };
 
   const cand = new Date(base.getTime() + 60_000);
-  cand.setSeconds(0, 0);
+  cand.setUTCSeconds(0, 0);
   const limit = base.getTime() + 366 * 86_400_000;
   while (cand.getTime() <= limit) {
     if (
-      matchField(fields[3], cand.getMonth() + 1, 1, 12) &&
-      matchField(fields[2], cand.getDate(), 1, 31) &&
-      matchField(fields[4], cand.getDay(), 0, 6) &&
-      matchField(fields[1], cand.getHours(), 0, 23) &&
-      matchField(fields[0], cand.getMinutes(), 0, 59)
+      matchField(fields[3], cand.getUTCMonth() + 1, 1, 12) &&
+      matchField(fields[2], cand.getUTCDate(), 1, 31) &&
+      matchField(fields[4], cand.getUTCDay(), 0, 6) &&
+      matchField(fields[1], cand.getUTCHours(), 0, 23) &&
+      matchField(fields[0], cand.getUTCMinutes(), 0, 59)
     ) {
       return cand;
     }
-    cand.setMinutes(cand.getMinutes() + 1);
+    cand.setUTCMinutes(cand.getUTCMinutes() + 1);
   }
   return new Date(base.getTime() + 24 * 3_600_000);
 }

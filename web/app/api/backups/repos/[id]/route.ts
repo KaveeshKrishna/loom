@@ -52,8 +52,8 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
   const repo = await prisma.backupRepository.findUnique({ where: { id }, include: { poolMembers: true } });
   if (!repo) throw notFound("Backup repository not found");
 
-  const activeRuns = await prisma.backupRun.count({ where: { repositoryId: id, status: { in: ["PENDING", "RUNNING"] } } });
-  if (activeRuns > 0) throw conflict("Cancel or wait for active backup/maintenance runs before deleting this vault.");
+  const activeRuns = await prisma.backupRun.count({ where: { repositoryId: id, status: { in: ["PENDING", "RUNNING", "PAUSED"] } } });
+  if (activeRuns > 0) throw conflict("Cancel or wait for active/paused backup or maintenance runs before deleting this vault.");
 
   let driveCleanupErrors = 0;
   let driveFilesDeleted = 0;

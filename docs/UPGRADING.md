@@ -70,6 +70,33 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 3.3.1
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261229210000_v3_3_1_oauth_result_status`) automatically.
+
+- Adds `resultStatus` / `resultError` on `gdrive_oauth_states` for race-free native OAuth status polling and explicit `POST` confirmation preventing cross-user Drive-linking CSRF.
+- Adds **no-change backup skip** (creates a `BACKUP_NO_CHANGES` Owner notification without leaving empty snapshot/run rows), strong `ETag`/`If-Range` Drive resume, partial HTTP `308` commit safety, `CONVERT` data-pack verification, cross-Vault strictest cap enforcement, `OAuth` Edit/Rotate Secret modal, Drive Pause/Enable toggle, `?check=1` preflight on streaming ZIP/Snapshot downloads, and `Desktop 1.7.1` / `Android 1.6.1`.
+
+### 3.3.0
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261229180000_v3_3_policy_priority_restore_drive`) automatically.
+
+- Adds `RESTORE_TO_DRIVE` to `BackupRunKind` and optional `priority` (`DEFAULT 0`) to `backup_policies`.
+- Introduces the interactive **Backup Map** (`@xyflow/react`, Postgres-only), contextual **`?` Help Guide**, 3 restore targets (**Local SSD**, **Google Drive**, **This Device**), automatic `DRAINING` state lifecycle, global cross-Vault backup caps, and native app OAuth/Transfers parity (`Desktop 1.7.0` / `Android 1.6.0`).
+
+### 3.2.0
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261229120000_v3_2_vault_convert_manifests_mode`) automatically.
+
+- Adds `CONVERT` to `BackupRunKind`, `manifestFileIds` on `backup_snapshots`, and `fileMode` on `backup_snapshot_entries`.
+- Adds Google account avatar caching, global `DriveActivityProvider`, Range-aware `.lmenc` seeking, multi-select context menus, post-restore indexing, redundancy conversion, hardened `<Dialog>` modals, and `.lmenc` toggle parity across `Desktop 1.6.0` / `Android 1.5.0`.
+
+### 3.1.0
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261229000000_v3_1_drive_resilience_and_maintenance`) automatically.
+
+- Adds resumable Google Drive uploads with 24 h cleanup, optional `.lmenc` encryption, unmounted-drive guards, Safe-to-Unmount maintenance mode (`LOOM_MAINTENANCE_TOKEN` optional), and background media pause in `Desktop 1.5.0` / `Android 1.4.0`.
+
 ### 3.0.0
 
 No manual `.env` edits required: `./scripts/update.sh` applies the additive migration (`20261228000000_v3_gdrive_vault_categories`) automatically. Rollback to 2.4.0 remains safe.

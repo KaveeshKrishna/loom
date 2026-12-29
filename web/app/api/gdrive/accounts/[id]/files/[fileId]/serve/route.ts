@@ -12,7 +12,6 @@ import { contentDisposition } from "@/lib/send-file";
 import { ensureExportExtension, exportOptionFor, isGoogleWorkspaceFile } from "@/lib/gdrive/names";
 import {
   decryptLmencRangeStream,
-  decryptLmencStream,
   isLmencName,
   LMENC_ALIGNED_HEADER_BYTES,
   LMENC_FIXED_PREFIX,
@@ -68,6 +67,9 @@ export const GET = route<Ctx>(async (req, { params }) => {
       range: `bytes=0-${LMENC_ALIGNED_HEADER_BYTES - 1}`,
       signal: ctrl.signal,
     });
+    if (hdrRes.status === 404 || hdrRes.status === 403) {
+      return NextResponse.json({ error: hdrRes.status === 404 ? "File not found on Google Drive" : "Access denied by Google Drive" }, { status: hdrRes.status });
+    }
     if (!hdrRes.ok && hdrRes.status !== 206) {
       return NextResponse.json({ error: "Could not read encrypted file header from Google Drive" }, { status: 502 });
     }
@@ -101,9 +103,11 @@ export const GET = route<Ctx>(async (req, { params }) => {
         .catch(() => {});
     }
 
+    const encEtag = `"lmenc-${file.id}-${file.modifiedTime ?? "0"}-${file.size ?? "0"}"`;
     const baseHeaders: Record<string, string> = {
       "Content-Type": ct,
       "Accept-Ranges": "bytes",
+      "ETag": encEtag,
       "Content-Disposition": contentDisposition(disp, outName),
       "X-Content-Type-Options": "nosniff",
       "Cross-Origin-Resource-Policy": "same-origin",
@@ -112,13 +116,16 @@ export const GET = route<Ctx>(async (req, { params }) => {
       "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox",
     };
 
+    const rangeHdr = req.headers.get("range");
     if (rawSize === 0) {
+      if (rangeHdr) return new Response(null, { status: 416, headers: { "Content-Range": "bytes */0", ETag: encEtag } });
       return new Response(new Uint8Array(0), { status: 200, headers: { ...baseHeaders, "Content-Length": "0" } });
     }
 
-    const rangeHdr = req.headers.get("range");
     if (rangeHdr) {
-      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHdr.trim());
+      const ifRange = req.headers.get("if-range");
+      const rangeAllowed = !ifRange || ifRange === encEtag;
+      const m = rangeAllowed ? /^bytes=(\d*)-(\d*)$/.exec(rangeHdr.trim()) : null;
       if (m && (m[1] !== "" || m[2] !== "")) {
         const start = m[1] === "" ? Math.max(0, rawSize - Number(m[2])) : Number(m[1]);
         const end = m[1] === "" || m[2] === "" ? rawSize - 1 : Math.min(rawSize - 1, Number(m[2]));
@@ -156,11 +163,28 @@ export const GET = route<Ctx>(async (req, { params }) => {
       }
     }
 
-    const upstream = await streamDriveMedia(id, file.id, { signal: ctrl.signal });
-    if (!upstream.ok || !upstream.body) {
+    // Single-pass stream for full 200 OK encrypted downloads (no redundant second GET).
+    const firstRangeStart = Math.min(rawSize - 1, 0);
+    const fullSpan = lmencEncryptedSpan(
+      { dataOffset: parsedMeta.dataOffset, rawSize, blockSize: parsedMeta.header.blockSize },
+      firstRangeStart,
+      rawSize - 1
+    );
+    const upstream = await streamDriveMedia(id, file.id, {
+      range: `bytes=${fullSpan.encStart}-${fullSpan.encEnd}`,
+      signal: ctrl.signal,
+    });
+    if ((!upstream.ok && upstream.status !== 206) || !upstream.body) {
       return NextResponse.json({ error: "Could not read encrypted file from Google Drive" }, { status: 502 });
     }
-    const plainStream = decryptLmencStream(upstream.body);
+    const plainStream = decryptLmencRangeStream(
+      upstream.body,
+      parsedMeta.key,
+      parsedMeta.header.blockSize,
+      fullSpan.firstBlock,
+      0,
+      rawSize - 1
+    );
     return new Response(plainStream, {
       status: 200,
       headers: { ...baseHeaders, "Content-Length": String(rawSize) },
@@ -181,7 +205,13 @@ export const GET = route<Ctx>(async (req, { params }) => {
   const ctrl = new AbortController();
   req.signal.addEventListener("abort", () => ctrl.abort(), { once: true });
 
-  const range = exportOpt ? null : req.headers.get("range");
+  const plainEtag = file.md5Checksum
+    ? `"gd-${file.md5Checksum}"`
+    : file.sha256Checksum
+      ? `"gd-${file.sha256Checksum}"`
+      : `"gd-${file.id}-${file.modifiedTime ?? "0"}-${file.size ?? "0"}"`;
+  const reqIfRange = req.headers.get("if-range");
+  const range = exportOpt || (reqIfRange && reqIfRange !== plainEtag) ? null : req.headers.get("range");
   const upstream = await streamDriveMedia(id, file.id, { range, exportMime: exportOpt?.mimeType ?? null, signal: ctrl.signal });
   if (!upstream.ok && upstream.status !== 206) {
     const errText = await upstream.text().catch(() => "");
@@ -209,6 +239,7 @@ export const GET = route<Ctx>(async (req, { params }) => {
   };
   if (!exportOpt) {
     headers["Accept-Ranges"] = "bytes";
+    headers["ETag"] = plainEtag;
     const cl = upstream.headers.get("content-length");
     const cr = upstream.headers.get("content-range");
     if (cl) headers["Content-Length"] = cl;

@@ -61,8 +61,8 @@ impl DownloadCtx {
         let mut expected_size = item.size;
         loop {
             let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-            if is_export || (offset > 0 && etag.is_none() && !is_gdrive) {
-                offset = 0; // can't safely resume Workspace exports or un-tagged local files
+            if is_export || (offset > 0 && etag.is_none()) {
+                offset = 0; // can't safely resume Workspace exports or un-tagged files
             }
             progress.store(offset as i64, Ordering::Relaxed);
             let res = self.api.download(&item.remote_path, offset, etag.as_deref()).await?;
@@ -78,12 +78,14 @@ impl DownloadCtx {
             }
             let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
             if expected_size == 0 {
-                if let Some(cr) = res.headers().get("content-range").and_then(|v| v.to_str().ok()) {
-                    if let Some(total) = cr.rsplit('/').next().and_then(|t| t.parse::<i64>().ok()) {
-                        expected_size = total;
-                    }
-                } else if let Some(cl) = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|t| t.parse::<i64>().ok()) {
-                    expected_size = cl;
+                let parsed = if let Some(cr) = res.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+                    cr.rsplit('/').next().and_then(|t| t.parse::<i64>().ok())
+                } else {
+                    res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|t| t.parse::<i64>().ok())
+                };
+                if let Some(total) = parsed.filter(|t| *t > 0) {
+                    expected_size = total;
+                    let _ = self.store.set_size(item.id, total);
                 }
             }
             let mut file = if status == StatusCode::PARTIAL_CONTENT && offset > 0 {
@@ -121,6 +123,9 @@ impl DownloadCtx {
             let len = tokio::fs::metadata(&part).await?.len();
             if expected_size > 0 && (len as i64) < expected_size {
                 return Err(Error::Transient("The download was cut short".into()));
+            }
+            if expected_size == 0 {
+                let _ = self.store.set_size(item.id, len as i64);
             }
             break;
         }

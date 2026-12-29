@@ -244,7 +244,7 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
           </button>
         )}
         {allowDownload && (
-          <a href={src.serveUrl(node, true)} className="p-2 rounded-full hover:bg-white/10" aria-label="Download" title="Download">
+          <a href={src.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="p-2 rounded-full hover:bg-white/10" aria-label="Download" title="Download">
             <Download size={18} />
           </a>
         )}
@@ -335,7 +335,7 @@ function ImageStage({ node, adapter, onSwipe }: { node: LNode; adapter: MediaSou
             <AlertTriangle size={30} className="text-amber-400" />
             <p>This image can&apos;t be shown in the browser.</p>
             {(adapter.canDownload ? adapter.canDownload(node) : true) && (
-              <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download it instead</a>
+              <a href={adapter.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="underline text-sm">Download it instead</a>
             )}
           </div>
         ) : (
@@ -649,7 +649,7 @@ function PlaybackError({ node, adapter, message, allowDownload }: { node: LNode;
     <div className="text-white/80 flex flex-col items-center gap-2 text-center px-6">
       <AlertTriangle size={30} className="text-amber-400" />
       <p>{message}</p>
-      {allowDownload && <a href={adapter.serveUrl(node, true)} className="underline text-sm">Download the file</a>}
+      {allowDownload && <a href={adapter.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="underline text-sm">Download the file</a>}
     </div>
   );
 }
@@ -683,7 +683,7 @@ function OtherStage({ node, adapter, allowDownload, extUrl }: { node: LNode; ada
       </p>
       <div className="mt-2 flex flex-wrap justify-center gap-2">
         {allowDownload && (
-          <a href={adapter.serveUrl(node, true)} className="px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
+          <a href={adapter.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
             <Download size={15} /> Download{node.size != null ? ` (${formatBytes(Number(node.size))})` : ""}
           </a>
         )}

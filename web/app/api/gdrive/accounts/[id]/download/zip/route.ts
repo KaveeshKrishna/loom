@@ -25,11 +25,16 @@ const MAX_ZIP_BYTES = 20 * 1024 * 1024 * 1024;
 export const POST = route<Ctx>(async (req, { params }) => {
   const user = await requireUser();
   const { id } = await params;
+  const isCheck = req.nextUrl.searchParams.get("check") === "1";
   const access = await requireDrivePerm(user, id, "download");
   let fileIds: unknown;
   let name: unknown;
   const ct = req.headers.get("content-type") ?? "";
   if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+    const sfs = req.headers.get("sec-fetch-site");
+    if (sfs && sfs !== "same-origin" && sfs !== "none") {
+      throw badRequest("Cross-origin download form rejected");
+    }
     const fd = await req.formData();
     const raw = String(fd.get("payload") ?? "");
     try {
@@ -45,6 +50,9 @@ export const POST = route<Ctx>(async (req, { params }) => {
     name = body.name;
   }
   if (!Array.isArray(fileIds) || fileIds.length === 0) throw badRequest("Select at least one item");
+  if (isCheck) {
+    return Response.json({ ok: true, count: fileIds.length });
+  }
 
   const entries: { fileId: string; zipPath: string; exportMime?: string; size: number; isLmenc?: boolean }[] = [];
   const usedPaths = new Set<string>();

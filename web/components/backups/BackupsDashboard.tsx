@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArchiveRestore,
@@ -176,7 +176,14 @@ const statusPillClass = (status: string) => {
   return "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]";
 };
 
-function minDrivesRequired(mode: Repo["redundancyMode"], dataShards: number, parityShards: number): number {
+function minDrivesRequired(mode: Repo["redundancyMode"], parityShards: number): number {
+  if (mode === "NONE") return 1;
+  if (mode === "MIRROR_2X") return 2;
+  if (mode === "XOR_PARITY") return 2;
+  return 1 + Math.max(1, parityShards);
+}
+
+function fullStripeWidth(mode: Repo["redundancyMode"], dataShards: number, parityShards: number): number {
   if (mode === "NONE") return 1;
   if (mode === "MIRROR_2X") return 2;
   if (mode === "XOR_PARITY") return Math.max(2, dataShards) + 1;
@@ -247,13 +254,18 @@ export function BackupsDashboard() {
   // Pool / edit vault modal
   const [poolModalRepo, setPoolModalRepo] = useState<Repo | null>(null);
   const [addPoolIds, setAddPoolIds] = useState<string[]>([]);
-  const [poolKeepFreeGb, setPoolKeepFreeGb] = useState(3);
-  const [poolMaxPct, setPoolMaxPct] = useState(75);
+  const [poolKeepFreeGb, setPoolKeepFreeGb] = useState("3");
+  const [poolMaxGb, setPoolMaxGb] = useState("");
+  const [poolMaxPct, setPoolMaxPct] = useState("75");
+  const [vaultEditDraft, setVaultEditDraft] = useState({ name: "", description: "", compressionCodec: "zstd", placementStrategy: "WEIGHTED_HEADROOM" as "WEIGHTED_HEADROOM" | "BALANCED" | "SEQUENTIAL" });
+  const [savingVaultEdit, setSavingVaultEdit] = useState(false);
 
   // Policy modal (create or edit)
   const [showPolicyForm, setShowPolicyForm] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [policyForm, setPolicyForm] = useState(emptyPolicyForm(""));
   const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [pgEstimate, setPgEstimate] = useState<{ fileCount: number; estimatedRawBytes: string; estimatedDeltaBytes: string } | null>(null);
   const [previewing, setPreviewing] = useState(false);
 
   // Snapshot browser modal
@@ -266,6 +278,7 @@ export function BackupsDashboard() {
   const [snapOffset, setSnapOffset] = useState(0);
   const [snapTotal, setSnapTotal] = useState(0);
   const [snapLoading, setSnapLoading] = useState(false);
+  const snapAbortRef = useRef<AbortController | null>(null);
 
   // Restore options dialog (SSD default | Google Drive | This Device)
   const [restoreTarget, setRestoreTarget] = useState<{
@@ -279,6 +292,7 @@ export function BackupsDashboard() {
     folderName: string;
     encrypt: boolean;
     passphrase: string;
+    subfolderBytes: number | null;
   } | null>(null);
   const [pickRestoreDriveFolder, setPickRestoreDriveFolder] = useState(false);
   const [restoreSubmitting, setRestoreSubmitting] = useState(false);
@@ -310,6 +324,14 @@ export function BackupsDashboard() {
         rnR.ok ? rnR.json() : { runs: [] },
         daR.ok ? daR.json() : { accounts: [] },
       ]);
+      const warnings: string[] = [];
+      if (!pR.ok) warnings.push("policies");
+      if (!sR.ok) warnings.push("snapshots");
+      if (!rnR.ok) warnings.push("runs");
+      if (!daR.ok) warnings.push("Drive accounts");
+      if (warnings.length > 0) {
+        setLoadError(`Some sections could not be loaded: ${warnings.join(", ")}.`);
+      }
       setHealth(h?.summary ?? null);
       setRepos(r.repos ?? []);
       setPolicies(p.policies ?? []);
@@ -326,6 +348,9 @@ export function BackupsDashboard() {
 
   useEffect(() => {
     void load();
+    const onRefresh = () => void load();
+    window.addEventListener("loom-refresh", onRefresh);
+    return () => window.removeEventListener("loom-refresh", onRefresh);
   }, [load]);
 
   // Auto-refresh while runs are active
@@ -336,8 +361,9 @@ export function BackupsDashboard() {
     return () => clearInterval(t);
   }, [runs, load]);
 
-  const minNeededForCreate = minDrivesRequired(repoForm.redundancyMode, repoForm.dataShards, repoForm.parityShards);
-  const createCountOk = repoForm.driveAccountIds.length >= minNeededForCreate;
+  const minNeededForCreate = minDrivesRequired(repoForm.redundancyMode, repoForm.parityShards);
+  const fullWidthForCreate = fullStripeWidth(repoForm.redundancyMode, repoForm.dataShards, repoForm.parityShards);
+  const createCountOk = repoForm.driveAccountIds.length >= fullWidthForCreate;
 
   const createRepo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -428,12 +454,57 @@ export function BackupsDashboard() {
     }
   };
 
+  const openPoolModal = (r: Repo) => {
+    setPoolModalRepo(r);
+    setAddPoolIds([]);
+    setPoolKeepFreeGb("3");
+    setPoolMaxGb("");
+    setPoolMaxPct("75");
+    setVaultEditDraft({
+      name: r.name,
+      description: r.description ?? "",
+      compressionCodec: r.compressionCodec,
+      placementStrategy: r.placementStrategy ?? "WEIGHTED_HEADROOM",
+    });
+  };
+
+  const saveVaultSettings = async () => {
+    if (!poolModalRepo) return;
+    setSavingVaultEdit(true);
+    try {
+      const res = await fetch(`/api/backups/repos/${encodeURIComponent(poolModalRepo.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(vaultEditDraft),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) toast.error(d.error ?? "Could not update vault settings");
+      else {
+        toast.success("Vault settings updated");
+        await load();
+      }
+    } finally {
+      setSavingVaultEdit(false);
+    }
+  };
+
   const addPoolMembers = async () => {
     if (!poolModalRepo || addPoolIds.length === 0) return;
+    const keepFreeNum = Number(poolKeepFreeGb);
+    const pctNum = poolMaxPct.trim() === "" ? null : Number(poolMaxPct);
+    const gbNum = poolMaxGb.trim() === "" ? null : Number(poolMaxGb);
+    if (!Number.isFinite(keepFreeNum) || keepFreeNum < 0) return void toast.error("Keep free (GB) must be 0 or greater");
+    if (pctNum !== null && (!Number.isFinite(pctNum) || pctNum < 1 || pctNum > 100)) return void toast.error("Max backup % must be 1–100");
+    if (gbNum !== null && (!Number.isFinite(gbNum) || gbNum < 0)) return void toast.error("Max backup (GB) must be 0 or greater");
     const res = await fetch(`/api/backups/repos/${encodeURIComponent(poolModalRepo.id)}/pool`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ driveAccountIds: addPoolIds, keepFreeGb: poolKeepFreeGb, maxBackupPercent: poolMaxPct }),
+      body: JSON.stringify({
+        driveAccountIds: addPoolIds,
+        keepFreeGb: keepFreeNum,
+        maxBackupGb: gbNum,
+        maxBackupPercent: pctNum,
+      }),
     });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) toast.error(d.error ?? "Could not add drives");
@@ -499,19 +570,31 @@ export function BackupsDashboard() {
     const gb = await dialogs.prompt({
       title: `Reserve free space for Gmail on "${m.driveAccount.label}" (GB)`,
       defaultValue: String(Math.round((Number(m.keepFreeBytes) / 1024 ** 3) * 10) / 10),
-      confirmLabel: "Save",
+      confirmLabel: "Next",
     });
     if (gb === null) return;
+    const gbNum = Number(gb.trim());
+    if (!Number.isFinite(gbNum) || gbNum < 0) return void toast.error("Reserve GB must be 0 or greater");
     const pct = await dialogs.prompt({
-      title: `Max backup % on "${m.driveAccount.label}" (1-100)`,
-      defaultValue: String(m.maxBackupPercent ?? 75),
-      confirmLabel: "Save",
+      title: `Global max backup % across ALL Vaults on "${m.driveAccount.label}" (1–100, blank = none)`,
+      defaultValue: m.maxBackupPercent !== null ? String(m.maxBackupPercent) : "",
+      confirmLabel: "Next",
     });
     if (pct === null) return;
+    const pctNum = pct.trim() === "" ? null : Number(pct.trim());
+    if (pctNum !== null && (!Number.isFinite(pctNum) || pctNum < 1 || pctNum > 100)) return void toast.error("Max backup % must be 1–100");
+    const capGb = await dialogs.prompt({
+      title: `Global max backup GB across ALL Vaults on "${m.driveAccount.label}" (blank = no fixed GB cap)`,
+      defaultValue: m.maxBackupBytes ? String(Math.round((Number(m.maxBackupBytes) / 1024 ** 3) * 10) / 10) : "",
+      confirmLabel: "Save",
+    });
+    if (capGb === null) return;
+    const capGbNum = capGb.trim() === "" ? null : Number(capGb.trim());
+    if (capGbNum !== null && (!Number.isFinite(capGbNum) || capGbNum < 0)) return void toast.error("Max backup GB must be 0 or greater");
     const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ driveAccountId: m.driveAccountId, keepFreeGb: Number(gb), maxBackupPercent: Number(pct) }),
+      body: JSON.stringify({ driveAccountId: m.driveAccountId, keepFreeGb: gbNum, maxBackupPercent: pctNum, maxBackupGb: capGbNum }),
     });
     if (res.ok) {
       toast.success("Reserve limits updated");
@@ -574,38 +657,49 @@ export function BackupsDashboard() {
       toast.error("Select or enter at least one folder path");
       return;
     }
-    const payload = {
-      repositoryId: policyForm.repositoryId || repos[0]?.id,
-      name: policyForm.name,
-      scopeMode: policyForm.scopeMode,
-      includePaths: includes,
-      excludePatterns: policyForm.excludeText.split("\n").map((s) => s.trim()).filter(Boolean),
-      scheduleMode: policyForm.scheduleMode,
-      intervalHours: Number(policyForm.intervalHours),
-      cronExpr: policyForm.cronExpr,
-      bandwidthLimitMbps: policyForm.bandwidthLimitMbps ? Number(policyForm.bandwidthLimitMbps) : null,
-      autoPruneAfterBackup: policyForm.autoPruneAfterBackup,
-      priority: Number(policyForm.priority ?? 0),
-      retainLast: Number(policyForm.retainLast),
-      retainDaily: Number(policyForm.retainDaily),
-      retainWeekly: Number(policyForm.retainWeekly),
-      retainMonthly: Number(policyForm.retainMonthly),
-      retainYearly: Number(policyForm.retainYearly),
-      enabled: policyForm.enabled,
-    };
-    const isEdit = Boolean(policyForm.id);
-    const res = await fetch(isEdit ? `/api/backups/policies/${encodeURIComponent(policyForm.id)}` : "/api/backups/policies", {
-      method: isEdit ? "PATCH" : "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) toast.error(d.error ?? "Could not save policy");
-    else {
-      setShowPolicyForm(false);
-      setPreview(null);
-      toast.success(isEdit ? "Backup policy updated" : "Backup policy created");
-      await load();
+    const prio = Number(policyForm.priority);
+    if (!Number.isFinite(prio) || prio < -10 || prio > 100) {
+      toast.error("Priority must be between -10 and 100");
+      return;
+    }
+    setSavingPolicy(true);
+    try {
+      const payload = {
+        repositoryId: policyForm.repositoryId || repos[0]?.id,
+        name: policyForm.name,
+        scopeMode: policyForm.scopeMode,
+        includePaths: includes,
+        excludePatterns: policyForm.excludeText.split("\n").map((s) => s.trim()).filter(Boolean),
+        scheduleMode: policyForm.scheduleMode,
+        intervalHours: Number(policyForm.intervalHours),
+        cronExpr: policyForm.cronExpr,
+        bandwidthLimitMbps: policyForm.bandwidthLimitMbps ? Number(policyForm.bandwidthLimitMbps) : null,
+        autoPruneAfterBackup: policyForm.autoPruneAfterBackup,
+        priority: Math.round(prio),
+        retainLast: Number(policyForm.retainLast),
+        retainDaily: Number(policyForm.retainDaily),
+        retainWeekly: Number(policyForm.retainWeekly),
+        retainMonthly: Number(policyForm.retainMonthly),
+        retainYearly: Number(policyForm.retainYearly),
+        enabled: policyForm.enabled,
+      };
+      const isEdit = Boolean(policyForm.id);
+      const res = await fetch(isEdit ? `/api/backups/policies/${encodeURIComponent(policyForm.id)}` : "/api/backups/policies", {
+        method: isEdit ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) toast.error(d.error ?? "Could not save policy");
+      else {
+        setShowPolicyForm(false);
+        setPreview(null);
+        setPgEstimate(null);
+        toast.success(isEdit ? "Backup policy updated" : "Backup policy created");
+        await load();
+      }
+    } finally {
+      setSavingPolicy(false);
     }
   };
 
@@ -632,7 +726,14 @@ export function BackupsDashboard() {
       enabled: p.enabled,
     });
     setPreview(null);
+    setPgEstimate(null);
     setShowPolicyForm(true);
+    fetch(`/api/backups/preview?policyId=${encodeURIComponent(p.id)}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setPgEstimate({ fileCount: d.fileCount, estimatedRawBytes: d.estimatedRawBytes, estimatedDeltaBytes: d.estimatedDeltaBytes });
+      })
+      .catch(() => {});
   };
 
   const deletePolicy = async (p: Policy) => {
@@ -667,7 +768,7 @@ export function BackupsDashboard() {
       body: JSON.stringify({}),
     });
     if (res.ok) {
-      toast.success(`Backup started for "${p.name}"`);
+      toast.success(`Backup queued for "${p.name}" — if nothing changed, Loom will skip creating a snapshot and notify you.`);
       setTab("runs");
       await load();
     } else {
@@ -680,7 +781,7 @@ export function BackupsDashboard() {
     const repo = repos.find((r) => r.id === repositoryId);
     if (kind === "DRAIN" && repo && repo.redundancyMode !== "NONE") {
       const activeOthers = repo.poolMembers.filter((m) => m.state === "ACTIVE" && m.driveAccountId !== driveAccountId).length;
-      const needed = minDrivesRequired(repo.redundancyMode, repo.dataShards, repo.parityShards);
+      const needed = minDrivesRequired(repo.redundancyMode, repo.parityShards);
       if (activeOthers < needed) {
         const goConvert = await dialogs.confirm({
           title: "Not enough spare Google Drives to Drain",
@@ -765,12 +866,15 @@ export function BackupsDashboard() {
   };
 
   const loadSnapshotEntries = async (snap: Snapshot, parentPath: string, q: string, changeKind: string, offset: number) => {
+    snapAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    snapAbortRef.current = ctrl;
     setSnapLoading(true);
     try {
       const qs = new URLSearchParams({ parentPath, offset: String(offset), limit: "150" });
       if (q.trim()) qs.set("q", q.trim());
       if (changeKind) qs.set("changeKind", changeKind);
-      const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(snap.id)}/files?${qs.toString()}`);
+      const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(snap.id)}/files?${qs.toString()}`, { signal: ctrl.signal });
       if (!res.ok) {
         toast.error("Could not load snapshot entries");
         return;
@@ -779,10 +883,12 @@ export function BackupsDashboard() {
       setSnapEntries(d.entries ?? []);
       setSnapTotal(Number(d.total ?? (d.entries?.length ?? 0)));
       setSnapParent(typeof d.parentPath === "string" ? d.parentPath : parentPath);
-      if (Array.isArray(d.rootPaths) && d.rootPaths.length > 0) setSnapRoots(d.rootPaths);
+      if (Array.isArray(d.rootPaths)) setSnapRoots(d.rootPaths);
       setSnapOffset(offset);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") toast.error("Network error loading snapshot entries");
     } finally {
-      setSnapLoading(false);
+      if (snapAbortRef.current === ctrl) setSnapLoading(false);
     }
   };
 
@@ -794,18 +900,20 @@ export function BackupsDashboard() {
     void loadSnapshotEntries(snap, "", "", "", 0);
   };
 
-  const openRestoreModal = (snap: Snapshot, relativePath = "") => {
+  const openRestoreModal = (snap: Snapshot, relativePath = "", knownSizeBytes: number | null = null) => {
+    const firstConnected = driveAccounts.find((a) => a.status === "CONNECTED");
     setRestoreTarget({
       snap,
       relativePath,
       target: "SSD",
       destDir: "",
       replaceExisting: true,
-      driveAccountId: driveAccounts[0]?.id ?? "",
+      driveAccountId: firstConnected?.id ?? "",
       folderId: "root",
       folderName: "My Drive",
       encrypt: false,
       passphrase: "",
+      subfolderBytes: knownSizeBytes,
     });
   };
 
@@ -814,8 +922,35 @@ export function BackupsDashboard() {
     const { snap, relativePath, target, destDir, replaceExisting, driveAccountId, folderId, encrypt, passphrase } = restoreTarget;
 
     if (target === "DEVICE") {
-      // Stream decrypted file(s) directly to the user's PC or smartphone via POST form
-      // (so passphrases never appear in URLs and streaming handles large ZIP64 cleanly!).
+      // Preflight via JSON `?check=1` so errors never wipe the SPA inside a hidden form POST!
+      setRestoreSubmitting(true);
+      try {
+        const checkRes = await fetch(`/api/backups/snapshots/${encodeURIComponent(snap.id)}/download?check=1`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ relativePath, passphrase: passphrase || undefined }),
+        });
+        const checkData = await checkRes.json().catch(() => ({}));
+        if (!checkRes.ok) {
+          toast.error(checkData.error ?? "Cannot prepare download");
+          return;
+        }
+        const totalBytes = Number(checkData.totalBytes ?? 0);
+        if (totalBytes > 2 * 1024 ** 3) {
+          const ok = await dialogs.confirm({
+            title: "Large browser download",
+            message: `This download is ${formatBytes(totalBytes)}. Browser downloads stop if your tab closes or connection drops — continue anyway?`,
+            confirmLabel: "Download",
+          });
+          if (!ok) return;
+        }
+      } catch {
+        toast.error("Network error checking backup download");
+        return;
+      } finally {
+        setRestoreSubmitting(false);
+      }
+
       const tid = toast.loading("Preparing decrypted backup download…");
       setTimeout(() => toast.dismiss(tid), 6000);
       const form = document.createElement("form");
@@ -1052,7 +1187,12 @@ export function BackupsDashboard() {
         <BackupMap
           onJumpTab={(t) => setTab(t)}
           onProtectFolder={(folderPath) => {
-            const base = emptyPolicyForm(repos[0]?.id ?? "");
+            if (repos.length === 0) {
+              toast.info("Create a Backup Vault first before adding a folder policy.");
+              setShowRepoForm(true);
+              return;
+            }
+            const base = emptyPolicyForm(repos[0].id);
             setPolicyForm({
               ...base,
               name: folderPath ? `Backup ${folderPath.split("/").pop()}` : "Full Library Backup",
@@ -1060,6 +1200,7 @@ export function BackupsDashboard() {
               includePaths: folderPath ? [folderPath] : [],
             });
             setPreview(null);
+            setPgEstimate(null);
             setShowPolicyForm(true);
           }}
         />
@@ -1093,7 +1234,7 @@ export function BackupsDashboard() {
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    <button onClick={() => setPoolModalRepo(r)} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Settings2 size={12} /> Manage Pool</button>
+                    <button onClick={() => openPoolModal(r)} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><Settings2 size={12} /> Manage Pool</button>
                     <button onClick={() => setConvertModal({ repo: r, targetMode: r.redundancyMode === "NONE" ? "MIRROR_2X" : "NONE", dataShards: r.redundancyMode === "NONE" ? 1 : r.dataShards, parityShards: r.parityShards, busy: false })} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><ArrowRightLeft size={12} /> Convert</button>
                     <button onClick={() => void runMaintenance(r.id, "VERIFY")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1"><ShieldCheck size={12} /> Verify</button>
                     <button onClick={() => void runMaintenance(r.id, "SCRUB")} className="px-2.5 py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]">Deep Scrub</button>
@@ -1177,7 +1318,18 @@ export function BackupsDashboard() {
                       {p.name}
                       {!p.enabled && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">Paused</span>}
                       {p.autoPruneAfterBackup && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">Auto-prune</span>}
-                      {Boolean(p.priority && p.priority !== 0) && <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300">Priority {p.priority}</span>}
+                      {Boolean(p.priority && p.priority !== 0) && (
+                        <span
+                          className={cn(
+                            "text-[10px] px-1.5 py-0.5 rounded",
+                            (p.priority ?? 0) < 0
+                              ? "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                              : "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                          )}
+                        >
+                          Priority {p.priority}
+                        </span>
+                      )}
                     </p>
                     <p className="text-[hsl(var(--muted-foreground))]">
                       Vault: {p.repository.name} · {p.scopeMode === "FULL_LIBRARY" ? "Full library" : `${(p.includePaths ?? []).join(", ") || "Selected folders"}`} · {p.scheduleMode}
@@ -1353,13 +1505,13 @@ export function BackupsDashboard() {
             {(repoForm.redundancyMode === "XOR_PARITY" || repoForm.redundancyMode === "REED_SOLOMON") && (
               <div>
                 <label className="font-medium mb-1 block">Data shards (k): {repoForm.dataShards}</label>
-                <input type="range" min={2} max={10} value={repoForm.dataShards} onChange={(e) => setRepoForm((f) => ({ ...f, dataShards: Number(e.target.value) }))} className="w-full" />
+                <input type="range" min={2} max={16} value={repoForm.dataShards} onChange={(e) => setRepoForm((f) => ({ ...f, dataShards: Number(e.target.value) }))} className="w-full" />
               </div>
             )}
             {repoForm.redundancyMode === "REED_SOLOMON" && (
               <div>
                 <label className="font-medium mb-1 block">Parity shards (m): {repoForm.parityShards}</label>
-                <input type="range" min={1} max={4} value={repoForm.parityShards} onChange={(e) => setRepoForm((f) => ({ ...f, parityShards: Number(e.target.value) }))} className="w-full" />
+                <input type="range" min={1} max={6} value={repoForm.parityShards} onChange={(e) => setRepoForm((f) => ({ ...f, parityShards: Number(e.target.value) }))} className="w-full" />
               </div>
             )}
             <div>
@@ -1389,14 +1541,14 @@ export function BackupsDashboard() {
           {repoForm.encryptionKeyMode === "PASSPHRASE_ONLY" && (
             <div>
               <label className="font-medium mb-1 block">Vault passphrase (required for backup/restore/verify)</label>
-              <input type="password" value={repoForm.passphrase} onChange={(e) => setRepoForm((f) => ({ ...f, passphrase: e.target.value }))} required minLength={8} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" placeholder="Minimum 8 characters" />
+              <input type="password" value={repoForm.passphrase} onChange={(e) => setRepoForm((f) => ({ ...f, passphrase: e.target.value }))} required minLength={10} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" placeholder="Minimum 10 characters" />
             </div>
           )}
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="font-medium">Pool Google Drives ({repoForm.driveAccountIds.length} selected)</label>
               <span className={cn("text-[11px] font-medium", createCountOk ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400")}>
-                Need at least {minNeededForCreate} Drive{minNeededForCreate === 1 ? "" : "s"}
+                Full stripe: {fullWidthForCreate} Drive{fullWidthForCreate === 1 ? "" : "s"} (min {minNeededForCreate})
               </span>
             </div>
             {driveAccounts.length === 0 ? (
@@ -1474,9 +1626,9 @@ export function BackupsDashboard() {
               <input type="number" min={1} value={policyForm.bandwidthLimitMbps} onChange={(e) => setPolicyForm((f) => ({ ...f, bandwidthLimitMbps: e.target.value }))} placeholder="Unlimited" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
             </div>
             <div>
-              <label className="font-medium mb-1 block">Queue priority (optional, default 0)</label>
+              <label className="font-medium mb-1 block">Queue priority (optional, -10 to 100)</label>
               <input type="number" min={-10} max={100} value={policyForm.priority} onChange={(e) => setPolicyForm((f) => ({ ...f, priority: Number(e.target.value) }))} placeholder="0 = Normal" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
-              <p className="text-[10px] text-[hsl(var(--muted-foreground))] mt-0.5">Higher runs first when multiple policies queue together.</p>
+              <p className="text-[10px] text-[hsl(var(--muted-foreground))] mt-0.5">Higher runs first. Restores &amp; Drains always jump ahead.</p>
             </div>
           </div>
 
@@ -1534,13 +1686,32 @@ export function BackupsDashboard() {
             </div>
           </div>
 
+          <div className="space-y-1">
+            <label className="font-medium block">Exclude patterns (one glob per line)</label>
+            <textarea
+              value={policyForm.excludeText}
+              onChange={(e) => setPolicyForm((f) => ({ ...f, excludeText: e.target.value }))}
+              className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono text-[11px]"
+              rows={2}
+            />
+          </div>
+
+          {pgEstimate && !preview && (
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))] bg-[hsl(var(--accent)/0.4)] px-3 py-2 rounded-lg border">
+              Instant DB estimate (0 SSD reads): <strong>{pgEstimate.fileCount.toLocaleString()}</strong> file(s) · <strong>{formatBytes(Number(pgEstimate.estimatedRawBytes))}</strong>
+              {Number(pgEstimate.estimatedDeltaBytes) > 0 ? ` · ~${formatBytes(Number(pgEstimate.estimatedDeltaBytes))} growth since last snapshot` : ""}.
+            </p>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button type="button" onClick={() => void runDryRunPreview()} disabled={previewing} className="flex items-center gap-1.5 px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">
               {previewing ? <Loader2 size={13} className="animate-spin" /> : <SearchCheck size={13} />} Preview (Dry Run)
             </button>
             <div className="flex gap-2">
               <button type="button" onClick={() => setShowPolicyForm(false)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button type="submit" className="px-4 py-1.5 font-medium bg-[hsl(var(--primary))] text-white rounded-lg">{policyForm.id ? "Save Changes" : "Create Policy"}</button>
+              <button type="submit" disabled={savingPolicy} className="px-4 py-1.5 font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5 disabled:opacity-50">
+                {savingPolicy && <Loader2 size={12} className="animate-spin" />} {policyForm.id ? "Save Changes" : "Create Policy"}
+              </button>
             </div>
           </div>
 
@@ -1557,10 +1728,44 @@ export function BackupsDashboard() {
         </form>
       </Dialog>
 
-      {/* Manage Pool Dialog */}
-      <Dialog open={Boolean(poolModalRepo)} onClose={() => setPoolModalRepo(null)} title={poolModalRepo ? `Add Google Drives to "${poolModalRepo.name}"` : "Manage Pool"}>
+      {/* Manage Pool & Vault Settings Dialog */}
+      <Dialog open={Boolean(poolModalRepo)} onClose={() => { setPoolModalRepo(null); setAddPoolIds([]); }} title={poolModalRepo ? `Manage Pool — ${poolModalRepo.name}` : "Manage Pool"} wide>
         {poolModalRepo && (
           <div className="space-y-4 text-xs">
+            <div className="p-3 rounded-lg bg-[hsl(var(--accent)/0.35)] border space-y-2.5">
+              <p className="font-semibold flex items-center gap-1.5"><Lock size={11} /> Locked Vault Layout: {poolModalRepo.redundancyMode} ({poolModalRepo.dataShards}+{poolModalRepo.parityShards}) · {poolModalRepo.encryptionEnabled ? "AES-256-GCM" : "Unencrypted"}</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-medium block mb-0.5">Vault Name</label>
+                  <input value={vaultEditDraft.name} onChange={(e) => setVaultEditDraft((v) => ({ ...v, name: e.target.value }))} className="w-full px-2.5 py-1 bg-[hsl(var(--card))] border rounded" />
+                </div>
+                <div>
+                  <label className="font-medium block mb-0.5">Placement Strategy</label>
+                  <select value={vaultEditDraft.placementStrategy} onChange={(e) => setVaultEditDraft((v) => ({ ...v, placementStrategy: e.target.value as "WEIGHTED_HEADROOM" | "BALANCED" | "SEQUENTIAL" }))} className="w-full px-2 py-1 bg-[hsl(var(--card))] border rounded">
+                    <option value="WEIGHTED_HEADROOM">Weighted by free headroom</option>
+                    <option value="BALANCED">Balanced evenly</option>
+                    <option value="SEQUENTIAL">Fill one Drive at a time</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-medium block mb-0.5">Description</label>
+                  <input value={vaultEditDraft.description} onChange={(e) => setVaultEditDraft((v) => ({ ...v, description: e.target.value }))} placeholder="Optional notes" className="w-full px-2.5 py-1 bg-[hsl(var(--card))] border rounded" />
+                </div>
+                <div>
+                  <label className="font-medium block mb-0.5">Compression Codec</label>
+                  <select value={vaultEditDraft.compressionCodec} onChange={(e) => setVaultEditDraft((v) => ({ ...v, compressionCodec: e.target.value }))} className="w-full px-2 py-1 bg-[hsl(var(--card))] border rounded">
+                    <option value="zstd">Zstandard</option>
+                    <option value="none">None</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button type="button" disabled={savingVaultEdit} onClick={() => void saveVaultSettings()} className="px-3 py-1 rounded bg-[hsl(var(--card))] border hover:bg-[hsl(var(--accent))] font-medium">
+                  {savingVaultEdit ? "Saving…" : "Save Vault Settings"}
+                </button>
+              </div>
+            </div>
+
             <div className="max-h-44 overflow-y-auto border rounded-lg divide-y">
               {driveAccounts.filter((a) => !poolModalRepo.poolMembers.some((m) => m.driveAccountId === a.id)).length === 0 ? (
                 <p className="p-3 text-[hsl(var(--muted-foreground))]">All connected Google Drives are already in this pool.</p>
@@ -1569,26 +1774,31 @@ export function BackupsDashboard() {
                   .filter((a) => !poolModalRepo.poolMembers.some((m) => m.driveAccountId === a.id))
                   .map((a) => (
                     <label key={a.id} className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[hsl(var(--accent))]">
-                      <input type="checkbox" checked={addPoolIds.includes(a.id)} onChange={(e) => setAddPoolIds((ids) => (e.target.checked ? [...ids, a.id] : ids.filter((x) => x !== a.id)))} />
+                      <input type="checkbox" disabled={a.status !== "CONNECTED"} checked={addPoolIds.includes(a.id)} onChange={(e) => setAddPoolIds((ids) => (e.target.checked ? [...ids, a.id] : ids.filter((x) => x !== a.id)))} />
                       <DriveAvatar accountId={a.id} label={a.label} color={a.color} avatarUrl={a.avatarUrl} size="sm" />
-                      <span className="truncate">{a.label} ({a.email})</span>
+                      <span className="truncate">{a.label} ({a.email}){a.status !== "CONNECTED" ? ` — ${a.status}` : ""}</span>
                     </label>
                   ))
               )}
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="font-medium block mb-1">Keep free (GB)</label>
-                <input type="number" min={0} step={0.5} value={poolKeepFreeGb} onChange={(e) => setPoolKeepFreeGb(Number(e.target.value))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+                <input type="number" min={0} step={0.5} value={poolKeepFreeGb} onChange={(e) => setPoolKeepFreeGb(e.target.value)} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
               </div>
               <div>
-                <label className="font-medium block mb-1">Max backup %</label>
-                <input type="number" min={10} max={100} value={poolMaxPct} onChange={(e) => setPoolMaxPct(Number(e.target.value))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+                <label className="font-medium block mb-1">Max backup % (global)</label>
+                <input type="number" min={1} max={100} value={poolMaxPct} onChange={(e) => setPoolMaxPct(e.target.value)} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+              </div>
+              <div>
+                <label className="font-medium block mb-1">Max backup GB (global)</label>
+                <input type="number" min={0} step={0.5} placeholder="Optional" value={poolMaxGb} onChange={(e) => setPoolMaxGb(e.target.value)} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
               </div>
             </div>
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))]">Reserve &amp; cap limits apply across ALL Vaults sharing the same Google account (strictest limit wins).</p>
             <div className="flex justify-end gap-2">
-              <button onClick={() => setPoolModalRepo(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button onClick={() => void addPoolMembers()} disabled={addPoolIds.length === 0} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50">Add Selected</button>
+              <button onClick={() => { setPoolModalRepo(null); setAddPoolIds([]); }} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Close</button>
+              <button onClick={() => void addPoolMembers()} disabled={addPoolIds.length === 0} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50">Add Selected Drives</button>
             </div>
           </div>
         )}
@@ -1603,7 +1813,23 @@ export function BackupsDashboard() {
             </p>
             <div>
               <label className="font-medium block mb-1">Target redundancy mode</label>
-              <select value={convertModal.targetMode} onChange={(e) => setConvertModal((m) => (m ? { ...m, targetMode: e.target.value as Repo["redundancyMode"] } : null))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg">
+              <select
+                value={convertModal.targetMode}
+                onChange={(e) => {
+                  const next = e.target.value as Repo["redundancyMode"];
+                  setConvertModal((m) =>
+                    m
+                      ? {
+                          ...m,
+                          targetMode: next,
+                          dataShards: next === "XOR_PARITY" || next === "REED_SOLOMON" ? Math.max(2, m.dataShards) : 1,
+                          parityShards: next === "NONE" ? 0 : next === "MIRROR_2X" || next === "XOR_PARITY" ? 1 : Math.max(1, m.parityShards),
+                        }
+                      : null
+                  );
+                }}
+                className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+              >
                 <option value="NONE">None (1× — cleans up mirror &amp; parity shards)</option>
                 <option value="MIRROR_2X">Mirror 2× (future writes)</option>
                 <option value="XOR_PARITY">XOR Parity k+1 (future writes)</option>
@@ -1686,7 +1912,7 @@ export function BackupsDashboard() {
                 <input
                   value={snapSearch}
                   onChange={(e) => setSnapSearch(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, 0); }}
+                  onKeyDown={(e) => { if (e.key === "Enter") void loadSnapshotEntries(openSnap, snapChangeFilter ? snapParent : "", snapSearch, snapChangeFilter, 0); }}
                   placeholder="Search snapshot files…"
                   className="w-full pl-8 pr-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
                 />
@@ -1716,8 +1942,8 @@ export function BackupsDashboard() {
                 ))}
               </div>
             )}
-            {snapParent && !snapSearch && (
-              <button onClick={() => void loadSnapshotEntries(openSnap, snapParent.includes("/") ? snapParent.slice(0, snapParent.lastIndexOf("/")) : "", "", snapChangeFilter, 0)} className="text-[hsl(var(--primary))] hover:underline">
+            {snapParent && !snapSearch && !snapChangeFilter && !(snapRoots.length === 1 && snapParent === snapRoots[0]) && (
+              <button onClick={() => void loadSnapshotEntries(openSnap, snapParent.includes("/") ? snapParent.slice(0, snapParent.lastIndexOf("/")) : "", "", "", 0)} className="text-[hsl(var(--primary))] hover:underline">
                 ← Up from /{snapParent}
               </button>
             )}
@@ -1734,7 +1960,7 @@ export function BackupsDashboard() {
                       <span className="truncate">{snapSearch || snapChangeFilter ? e.relativePath : e.name}</span>
                     </button>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] shrink-0">{e.changeKind}</span>
-                    <button onClick={() => openRestoreModal(openSnap, e.relativePath)} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
+                    <button onClick={() => openRestoreModal(openSnap, e.relativePath, e.type === "FILE" ? Number(e.size || 0) : null)} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
                   </div>
                 ))
               )}
@@ -1743,8 +1969,8 @@ export function BackupsDashboard() {
               <div className="flex items-center justify-between pt-1">
                 <span className="text-[hsl(var(--muted-foreground))]">Showing {snapOffset + 1}–{Math.min(snapTotal, snapOffset + snapEntries.length)} of {snapTotal}</span>
                 <div className="flex gap-1.5">
-                  <button disabled={snapOffset === 0} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, Math.max(0, snapOffset - 150))} className="px-2.5 py-1 border rounded disabled:opacity-40">Prev</button>
-                  <button disabled={snapOffset + 150 >= snapTotal} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, snapOffset + 150)} className="px-2.5 py-1 border rounded disabled:opacity-40">Next</button>
+                  <button disabled={snapLoading || snapOffset === 0} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, Math.max(0, snapOffset - 150))} className="px-2.5 py-1 border rounded disabled:opacity-40">Prev</button>
+                  <button disabled={snapLoading || snapOffset + 150 >= snapTotal} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, snapOffset + 150)} className="px-2.5 py-1 border rounded disabled:opacity-40">Next</button>
                 </div>
               </div>
             )}
@@ -1827,15 +2053,23 @@ export function BackupsDashboard() {
                   </p>
                   <div>
                     <label className="font-medium block mb-1">Destination Google Drive account</label>
-                    <select
-                      value={restoreTarget.driveAccountId}
-                      onChange={(e) => setRestoreTarget((t) => (t ? { ...t, driveAccountId: e.target.value, folderId: "root", folderName: "My Drive" } : null))}
-                      className="w-full px-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
-                    >
-                      {driveAccounts.map((a) => (
-                        <option key={a.id} value={a.id}>{a.label} ({a.email})</option>
-                      ))}
-                    </select>
+                    {driveAccounts.filter((a) => a.status === "CONNECTED").length === 0 ? (
+                      <div className="p-2.5 rounded-lg border text-[hsl(var(--muted-foreground))]">
+                        No connected Google Drives available — <Link href="/drive" className="text-[hsl(var(--primary))] hover:underline">connect or reconnect one</Link>.
+                      </div>
+                    ) : (
+                      <select
+                        value={restoreTarget.driveAccountId}
+                        onChange={(e) => setRestoreTarget((t) => (t ? { ...t, driveAccountId: e.target.value, folderId: "root", folderName: "My Drive" } : null))}
+                        className="w-full px-2.5 py-1.5 bg-[hsl(var(--accent))] border rounded-lg"
+                      >
+                        {driveAccounts.map((a) => (
+                          <option key={a.id} value={a.id} disabled={a.status !== "CONNECTED"}>
+                            {a.label} ({a.email}){a.status !== "CONNECTED" ? ` — ${a.status}` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <div>
                     <label className="font-medium block mb-1">Destination folder</label>
@@ -1873,11 +2107,11 @@ export function BackupsDashboard() {
                   <p className="text-[hsl(var(--muted-foreground))]">
                     Streams decrypted files directly to your PC or smartphone browser (direct file download for 1 file, or streaming ZIP64 for folders).
                   </p>
-                  {!restoreTarget.relativePath && rawSnapBytes > 2 * 1024 ** 3 && (
+                  {((!restoreTarget.relativePath && rawSnapBytes > 2 * 1024 ** 3) || (restoreTarget.subfolderBytes !== null && restoreTarget.subfolderBytes > 2 * 1024 ** 3)) && (
                     <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 flex items-start gap-2">
                       <AlertTriangle size={14} className="shrink-0 mt-0.5" />
                       <span>
-                        This snapshot is {formatBytes(rawSnapBytes)}. Browser downloads stop if your tab closes or connection drops — for very large folders, <strong>Local SSD</strong> or <strong>Google Drive</strong> restore is more reliable.
+                        This download is {formatBytes(restoreTarget.subfolderBytes ?? rawSnapBytes)}. Browser downloads stop if your tab closes or connection drops — for very large folders, <strong>Local SSD</strong> or <strong>Google Drive</strong> restore is more reliable.
                       </span>
                     </div>
                   )}

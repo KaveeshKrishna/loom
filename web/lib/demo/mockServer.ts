@@ -973,11 +973,124 @@ function route(method: string, path: string, ctx: Ctx): unknown {
       },
     };
   }
-  if (p === "/backups/repos" && M("GET")) return { repos: [] };
-  if (p === "/backups/policies" && M("GET")) return { policies: [] };
-  if (p === "/backups/snapshots" && M("GET")) return { snapshots: [] };
+  if (p === "/backups/repos" && M("GET")) {
+    return {
+      repos: [
+        {
+          id: "demo_repo_1",
+          name: "Primary Vault",
+          description: "Unified encrypted backup vault across demo Google Drives.",
+          redundancyMode: "MIRROR_2X",
+          dataShards: 1,
+          parityShards: 1,
+          placementStrategy: "WEIGHTED_HEADROOM",
+          compressionCodec: "zstd",
+          encryptionEnabled: true,
+          encryptionKeyMode: "SERVER_MANAGED_WRAPPED",
+          poolMembers: [
+            {
+              id: "demo_pm_1",
+              driveAccountId: "demo_gd_1",
+              state: "ACTIVE",
+              keepFreeBytes: String(3 * 1024 ** 3),
+              maxBackupBytes: null,
+              maxBackupPercent: 75,
+              usedByBackupBytes: String(4 * 1024 ** 3),
+              driveAccount: { id: "demo_gd_1", label: "Personal Gmail (Demo)", color: "sky", email: "demo.personal@example.com", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(6 * 1024 ** 3) },
+            },
+            {
+              id: "demo_pm_2",
+              driveAccountId: "demo_gd_2",
+              state: "ACTIVE",
+              keepFreeBytes: String(3 * 1024 ** 3),
+              maxBackupBytes: null,
+              maxBackupPercent: 75,
+              usedByBackupBytes: String(4 * 1024 ** 3),
+              driveAccount: { id: "demo_gd_2", label: "Backup Archive 1 (Demo)", color: "emerald", email: "demo.archive1@example.com", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(8 * 1024 ** 3) },
+            },
+          ],
+          _count: { snapshots: 3, policies: 2, packs: 12, stripes: 6 },
+        },
+      ],
+    };
+  }
+  if (p === "/backups/policies" && M("GET")) {
+    return {
+      policies: [
+        {
+          id: "demo_pol_1", repositoryId: "demo_repo_1", name: "Nightly Photos", scopeMode: "SELECTED_FOLDERS",
+          includePaths: ["Photos"], excludePatterns: [".LoomTrash/**"], scheduleMode: "CRON", intervalHours: null,
+          cronExpr: "0 3 * * *", bandwidthLimitMbps: null, retainLast: 3, retainDaily: 7, retainWeekly: 4,
+          retainMonthly: 6, retainYearly: 2, autoPruneAfterBackup: true, priority: 5, enabled: true,
+          nextRunAt: new Date(Date.now() + 86_400_000).toISOString(), lastRunAt: new Date(Date.now() - 3600_000).toISOString(),
+          repository: { id: "demo_repo_1", name: "Primary Vault" },
+        },
+        {
+          id: "demo_pol_2", repositoryId: "demo_repo_1", name: "Important Docs", scopeMode: "SELECTED_FOLDERS",
+          includePaths: ["Documents"], excludePatterns: [".LoomTrash/**"], scheduleMode: "INTERVAL", intervalHours: 12,
+          cronExpr: null, bandwidthLimitMbps: null, retainLast: 5, retainDaily: 7, retainWeekly: 4,
+          retainMonthly: 6, retainYearly: 2, autoPruneAfterBackup: true, priority: 10, enabled: true,
+          nextRunAt: new Date(Date.now() + 43_200_000).toISOString(), lastRunAt: new Date(Date.now() - 7200_000).toISOString(),
+          repository: { id: "demo_repo_1", name: "Primary Vault" },
+        },
+      ],
+    };
+  }
+  if (p === "/backups/policies" && M("POST")) {
+    return { policy: { id: nextId("pol"), ...ctx.body, repository: { id: "demo_repo_1", name: "Primary Vault" } } };
+  }
+  if (p === "/backups/snapshots" && M("GET")) {
+    return {
+      snapshots: [
+        {
+          id: "demo_snap_1", repositoryId: "demo_repo_1", status: "COMPLETE", isLocked: true, fileCount: 412,
+          rawBytes: String(3.2 * 1024 ** 3), dedupedBytes: String(2.8 * 1024 ** 3), compressedBytes: String(2.5 * 1024 ** 3),
+          uploadedBytes: String(2.5 * 1024 ** 3), addedCount: 12, modifiedCount: 3, unchangedCount: 397, deletedCount: 0,
+          createdAt: new Date(Date.now() - 3600_000).toISOString(),
+          policy: { id: "demo_pol_1", name: "Nightly Photos" }, repository: { id: "demo_repo_1", name: "Primary Vault" },
+        },
+        {
+          id: "demo_snap_2", repositoryId: "demo_repo_1", status: "COMPLETE", isLocked: false, fileCount: 84,
+          rawBytes: String(180 * 1024 ** 2), dedupedBytes: String(150 * 1024 ** 2), compressedBytes: String(92 * 1024 ** 2),
+          uploadedBytes: String(92 * 1024 ** 2), addedCount: 4, modifiedCount: 1, unchangedCount: 79, deletedCount: 0,
+          createdAt: new Date(Date.now() - 7200_000).toISOString(),
+          policy: { id: "demo_pol_2", name: "Important Docs" }, repository: { id: "demo_repo_1", name: "Primary Vault" },
+        },
+      ],
+    };
+  }
+  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && seg[3] === "files" && M("GET")) {
+    return {
+      entries: [
+        { id: "e1", relativePath: "Photos/Summer", name: "Summer", type: "DIRECTORY", size: "0", changeKind: "UNCHANGED" },
+        { id: "e2", relativePath: "Photos/cover.jpg", name: "cover.jpg", type: "FILE", size: String(2_400_000), changeKind: "ADDED" },
+      ],
+      parentPath: "",
+      rootPaths: ["Photos"],
+      total: 2,
+      offset: 0,
+      limit: 150,
+    };
+  }
+  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && seg[3] === "download" && M("POST")) {
+    return { ok: true, fileCount: 2, totalBytes: String(2_400_000) };
+  }
+  if (p === "/backups/restore" && M("POST")) {
+    return { runId: nextId("run"), target: String(ctx.body.target ?? "SSD") };
+  }
   if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("DELETE")) return { success: true };
-  if (p === "/backups/runs" && M("GET")) return { runs: [] };
+  if (p === "/backups/runs" && M("GET")) {
+    return {
+      runs: [
+        {
+          id: "demo_run_1", kind: "BACKUP", status: "COMPLETED", progress: 100, error: null,
+          stats: { fileCount: 412, uploadedBytes: String(2.5 * 1024 ** 3) },
+          createdAt: new Date(Date.now() - 3600_000).toISOString(),
+          policy: { id: "demo_pol_1", name: "Nightly Photos" }, repository: { name: "Primary Vault" },
+        },
+      ],
+    };
+  }
   if (p === "/backups/maintenance" && M("POST")) return { run: { id: nextId("run"), kind: String(ctx.body.kind ?? "VERIFY"), status: "COMPLETED" } };
   if (p === "/storage/mount-status" && M("GET")) {
     return {
@@ -1037,8 +1150,8 @@ function route(method: string, path: string, ctx: Ctx): unknown {
         },
       ],
       drives: [
-        { id: "demo_gd_1", label: "Archive Drive A", email: "archive-a@example.com", avatarUrl: null, color: "sky", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(7 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
-        { id: "demo_gd_2", label: "Archive Drive B", email: "archive-b@example.com", avatarUrl: null, color: "emerald", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(7 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
+        { id: "demo_gd_1", label: "Personal Gmail (Demo)", email: "demo.personal@example.com", avatarUrl: null, color: "sky", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(6 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
+        { id: "demo_gd_2", label: "Backup Archive 1 (Demo)", email: "demo.archive1@example.com", avatarUrl: null, color: "emerald", status: "CONNECTED", quotaLimitBytes: String(15 * 1024 ** 3), quotaUsedBytes: String(8 * 1024 ** 3), globalBackupUsedBytes: String(4 * 1024 ** 3), active: false },
       ],
       activeRuns: [],
     };
@@ -1051,10 +1164,6 @@ function route(method: string, path: string, ctx: Ctx): unknown {
     return { mediaMountWarning: false, warningReason: null, fileCount: 120, dirCount: 8, totalRawBytes: String(512 * 1024 * 1024), missingPaths: [], truncated: false };
   }
   if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("PATCH")) return { snapshot: { id: seg[2], isLocked: Boolean(ctx.body.isLocked) } };
-  if (p === "/backups/repos" && M("GET")) return { repos: [] };
-  if (p === "/backups/policies" && M("GET")) return { policies: [] };
-  if (p === "/backups/snapshots" && M("GET")) return { snapshots: [] };
-  if (p === "/backups/runs" && M("GET")) return { runs: [] };
 
   throw fail(404, `Demo: no mock handler for ${method} ${path}`);
 }

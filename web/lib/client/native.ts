@@ -243,20 +243,22 @@ export function useNativeTransfers(): NativeTransfers | null {
 
 /** Tell the app which folder (or Google Drive folder) is on screen. */
 export function useNativeLocation(path: string | null, canWrite: boolean, drive?: { accountId: string; folderId: string }) {
+  const driveAccountId = drive?.accountId;
+  const driveFolderId = drive?.folderId;
   useEffect(() => {
     const app = nativeApp();
     if (!app?.setLocation) return;
     call(() =>
       app.setLocation!(
-        drive
-          ? { path, canWrite, driveAccountId: drive.accountId, folderId: drive.folderId }
+        driveAccountId && driveFolderId
+          ? { path, canWrite, driveAccountId, folderId: driveFolderId }
           : { path, canWrite }
       )
     );
     return () => {
       call(() => app.setLocation?.({ path: null, canWrite: false }));
     };
-  }, [path, canWrite, drive?.accountId, drive?.folderId]);
+  }, [path, canWrite, driveAccountId, driveFolderId]);
 }
 
 /**
@@ -268,11 +270,16 @@ export function useNativeBridge(navigate: (path: string) => void) {
     const app = nativeApp();
     if (!app) return;
     const onClick = (e: MouseEvent) => {
-      if (!hasNative("downloads") || e.defaultPrevented || e.button !== 0) return;
+      if (!hasNative("downloads") || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
       const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
       // data-loom-browser: the browser download was chosen (or is the fallback).
       if (!a || a.dataset.loomBrowser != null) return;
-      const url = new URL(a.href, window.location.href);
+      let url: URL;
+      try {
+        url = new URL(a.href, window.location.href);
+      } catch {
+        return;
+      }
       if (url.origin !== window.location.origin || url.searchParams.get("download") !== "1") return;
       let dlPath: string | null = null;
       let dlName = a.getAttribute("download") || a.dataset.loomName || "";
@@ -284,8 +291,14 @@ export function useNativeBridge(navigate: (path: string) => void) {
       } else {
         const gdMatch = /^\/api\/gdrive\/accounts\/([^/]+)\/files\/([^/]+)\/serve$/.exec(url.pathname);
         if (!gdMatch) return;
-        const accId = decodeURIComponent(gdMatch[1]);
-        const fid = decodeURIComponent(gdMatch[2]);
+        let accId: string;
+        let fid: string;
+        try {
+          accId = decodeURIComponent(gdMatch[1]);
+          fid = decodeURIComponent(gdMatch[2]);
+        } catch {
+          return;
+        }
         const exportMime = url.searchParams.get("exportMime");
         dlPath = `gdrive://${accId}/${fid}${exportMime ? `?exportMime=${encodeURIComponent(exportMime)}` : ""}`;
         if (!dlName) dlName = "drive-download";

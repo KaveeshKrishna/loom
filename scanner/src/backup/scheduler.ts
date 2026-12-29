@@ -69,7 +69,11 @@ function isInsideQuietHours(now: Date, start?: string | null, end?: string | nul
   if (!start || !end) return false;
   const parse = (s: string) => {
     const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
-    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return h * 60 + min;
   };
   const a = parse(start);
   const b = parse(end);
@@ -86,7 +90,9 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
        LEFT JOIN "backup_policies" bp ON bp.id = br."policyId"
        WHERE br.status = 'PENDING'
        ORDER BY
-         CASE WHEN br.kind IN ('RESTORE', 'RESTORE_TO_DRIVE', 'DRAIN') THEN 1000 ELSE COALESCE(bp.priority, 0) END DESC,
+         CASE WHEN br.kind IN ('RESTORE', 'RESTORE_TO_DRIVE', 'DRAIN') THEN 1000
+              ELSE COALESCE(bp.priority, 0) + LEAST(20, FLOOR(EXTRACT(EPOCH FROM (now() - br."createdAt")) / 3600))
+         END DESC,
          br."createdAt" ASC
        LIMIT 1
        FOR UPDATE OF br SKIP LOCKED
@@ -98,11 +104,15 @@ export async function claimAndRunNextBackup(): Promise<boolean> {
   if (!run) return false;
 
   try {
-    await runBackupJob(run);
-    // Ensure any ephemeral passphrase material is always scrubbed after completion.
-    await prisma.backupRun
-      .update({ where: { id: run.id }, data: { payload: scrubRunPayload(run.payload) as object } })
-      .catch(() => {});
+    const outcome = await runBackupJob(run);
+    // If the run was skipped (no changes) and removed itself, do not attempt to update it.
+    if (outcome?.skippedNoChanges) return true;
+    const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { payload: true } }).catch(() => null);
+    if (latest) {
+      await prisma.backupRun
+        .updateMany({ where: { id: run.id }, data: { payload: scrubRunPayload(latest.payload) as object } })
+        .catch(() => {});
+    }
   } catch (err) {
     log("ERROR", `Backup run ${run.id} (${run.kind}) failed`, { error: String(err) });
     const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { snapshotId: true, payload: true } }).catch(() => null);
@@ -162,7 +172,7 @@ export async function tickBackupScheduler(): Promise<void> {
     if (isInsideQuietHours(now, policy.quietHoursStart, policy.quietHoursEnd)) continue;
 
     const alreadyQueued = await prisma.backupRun.count({
-      where: { policyId: policy.id, status: { in: ["PENDING", "RUNNING"] } },
+      where: { policyId: policy.id, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
     });
     if (alreadyQueued > 0) continue;
 

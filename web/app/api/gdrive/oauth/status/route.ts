@@ -1,7 +1,7 @@
 /**
- * GET /api/gdrive/oauth/status?ref=<stateHash> — authenticated polling endpoint
- * used by Loom for Windows & Android apps to auto-refresh right after the user
- * finishes Google OAuth in the system browser.
+ * GET /api/gdrive/oauth/status?ref=<sha256hex> — authenticated polling endpoint
+ * backed directly by `GDriveOAuthState.resultStatus` (no AuditLog coupling or
+ * mid-exchange false failure race).
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
@@ -11,35 +11,20 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const user = await requireBrowserUser();
-  const ref = (req.nextUrl.searchParams.get("ref") ?? "").trim();
-  if (!ref || ref.length < 32) throw badRequest("ref is required");
+  const ref = (req.nextUrl.searchParams.get("ref") ?? "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(ref)) throw badRequest("Invalid ref");
 
   const row = await prisma.gDriveOAuthState.findUnique({ where: { stateHash: ref } });
   if (!row || row.userId !== user.id) {
     return NextResponse.json({ status: "expired" });
   }
-  if (!row.consumedAt) {
-    if (row.expiresAt.getTime() < Date.now()) {
-      return NextResponse.json({ status: "expired" });
-    }
-    return NextResponse.json({ status: "pending" });
+  if (row.resultStatus === "CONNECTED") return NextResponse.json({ status: "connected" });
+  if (row.resultStatus === "RECONNECTED") return NextResponse.json({ status: "reconnected" });
+  if (row.resultStatus === "CANCELLED") return NextResponse.json({ status: "cancelled", error: row.resultError ?? "Google sign-in was cancelled." });
+  if (row.resultStatus === "FAILED") return NextResponse.json({ status: "failed", error: row.resultError ?? "Google sign-in failed." });
+  if (row.resultStatus === "PROCESSING") return NextResponse.json({ status: "pending" });
+  if (row.expiresAt.getTime() < Date.now()) {
+    return NextResponse.json({ status: "expired" });
   }
-
-  // Match exact stateRef in AuditLog to distinguish success vs. cancel/error cleanly.
-  const logs = await prisma.auditLog.findMany({
-    where: {
-      userId: user.id,
-      action: { in: ["GDRIVE_ACCOUNT_CONNECTED", "GDRIVE_ACCOUNT_RECONNECTED"] },
-      timestamp: { gte: row.createdAt },
-    },
-    orderBy: { timestamp: "desc" },
-    take: 10,
-  });
-  const hit = logs.find((l) => (l.details as Record<string, unknown> | null)?.stateRef === ref);
-  if (hit) {
-    return NextResponse.json({
-      status: hit.action === "GDRIVE_ACCOUNT_RECONNECTED" ? "reconnected" : "connected",
-    });
-  }
-  return NextResponse.json({ status: "failed" });
+  return NextResponse.json({ status: "pending" });
 });

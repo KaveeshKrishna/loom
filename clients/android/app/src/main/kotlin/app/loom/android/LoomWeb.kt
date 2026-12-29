@@ -43,7 +43,18 @@ class LoomWeb(
     }
 
     val server = app.config.serverUrl!!.trimEnd('/')
+    private val serverUri = Uri.parse(server)
     val view = WebView(context)
+
+    private fun isSameOrigin(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val u = Uri.parse(url)
+        val uPort = if (u.port != -1) u.port else if (u.scheme == "https") 443 else if (u.scheme == "http") 80 else -1
+        val sPort = if (serverUri.port != -1) serverUri.port else if (serverUri.scheme == "https") 443 else if (serverUri.scheme == "http") 80 else -1
+        return u.scheme.equals(serverUri.scheme, ignoreCase = true) &&
+            u.host.equals(serverUri.host, ignoreCase = true) &&
+            uPort == sPort
+    }
 
     /**
      * What the screen shows: the WebView filling a plain container. A WebView
@@ -87,11 +98,17 @@ class LoomWeb(
         view.webChromeClient = Chrome()
         view.setDownloadListener { url, _, disposition, _, _ ->
             val u = Uri.parse(url)
-            if (url.startsWith(server) && u.path == "/api/files/serve") {
+            val gdMatch = Regex("^/api/gdrive/accounts/([A-Za-z0-9_-]+)/files/([A-Za-z0-9_-]+)/serve$").matchEntire(u.path.orEmpty())
+            val dispName = Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)").find(disposition ?: "")?.groupValues?.get(1)?.let { Uri.decode(it) }
+            if (isSameOrigin(url) && u.path == "/api/files/serve") {
                 val path = u.getQueryParameter("path") ?: return@setDownloadListener
-                val name = Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)").find(disposition ?: "")?.groupValues?.get(1)?.let { Uri.decode(it) }
-                    ?: path.substringAfterLast('/')
-                events.onDownload(path, name)
+                events.onDownload(path, dispName ?: path.substringAfterLast('/'))
+            } else if (isSameOrigin(url) && gdMatch != null) {
+                val acc = gdMatch.groupValues[1]
+                val fid = gdMatch.groupValues[2]
+                val exportMime = u.getQueryParameter("exportMime")
+                val dlPath = if (!exportMime.isNullOrEmpty()) "gdrive://$acc/$fid?exportMime=${Uri.encode(exportMime)}" else "gdrive://$acc/$fid"
+                events.onDownload(dlPath, dispName ?: "drive-download")
             } else {
                 openOutside(url)
             }
@@ -106,7 +123,7 @@ class LoomWeb(
     /** Open Loom at a folder (e.g. "Show in Loom"). */
     fun openFolder(path: String) {
         val url = "$server/files" + (if (path.isEmpty()) "" else "/" + path.split('/').joinToString("/") { Uri.encode(it) })
-        if (offline.value) lastUrl = url else bridge.navigate(path).also { if (!view.url.orEmpty().startsWith(server)) load(url) }
+        if (offline.value) lastUrl = url else bridge.navigate(path).also { if (!isSameOrigin(view.url)) load(url) }
     }
 
     fun reload() {
@@ -117,13 +134,15 @@ class LoomWeb(
     /** Ask Loom's loaded web page to re-fetch folder/device state without full navigation. */
     fun triggerRefresh() {
         view.post {
-            if (!pairing && view.url.orEmpty().startsWith(server)) {
+            if (!pairing && isSameOrigin(view.url)) {
                 view.evaluateJavascript("window.dispatchEvent(new Event('loom-refresh'))", null)
             }
         }
     }
 
     private fun openOutside(url: String) {
+        val scheme = Uri.parse(url).scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return
         runCatching { view.context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
@@ -151,7 +170,7 @@ class LoomWeb(
         if (pairing) return
         scope.launch {
             if (healthy()) return@launch
-            lastUrl = url.takeIf { it.startsWith(server) && !it.contains("/api/") } ?: lastUrl
+            lastUrl = url.takeIf { isSameOrigin(it) && !it.contains("/api/") } ?: lastUrl
             offline.value = true
             retry?.cancel()
             retry = scope.launch {
@@ -176,7 +195,7 @@ class LoomWeb(
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
             if (request.isForMainFrame) android.util.Log.i("LoomPage", "navigate ${if (request.isRedirect) "(redirect) " else ""}${url.substringBefore("?t=")}")
-            if (url.startsWith(server)) return false
+            if (isSameOrigin(url)) return false
             if (url.startsWith("loom://")) return true
             openOutside(url)
             return true
@@ -188,7 +207,7 @@ class LoomWeb(
             bridge.pageStarted()
             // Loom asks to sign in: the device token does that.
             val path = Uri.parse(url).path.orEmpty()
-            if (!pairing && url.startsWith(server) && path == "/login") {
+            if (!pairing && isSameOrigin(url) && path == "/login") {
                 val next = Uri.parse(url).getQueryParameter("next") ?: "/files"
                 webLogin("$server$next")
             }
@@ -198,7 +217,7 @@ class LoomWeb(
             android.util.Log.i("LoomPage", "loaded $url")
             if (BuildConfig.DEBUG) view.evaluateJavascript(DIAGNOSE, null)
             loading.value = false
-            if (url.startsWith(server) && !url.contains("/login") && !pairing) lastUrl = url
+            if (isSameOrigin(url) && !url.contains("/login") && !pairing) lastUrl = url
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {

@@ -18,17 +18,6 @@ export const GET = route(async (req) => {
     take: 200,
   });
 
-  const failedRepoIds = [...new Set(snapshots.filter((s) => s.status === "FAILED").map((s) => s.repositoryId))];
-  const repoStoredMap = new Map<string, bigint>();
-  if (failedRepoIds.length > 0) {
-    const grouped = await prisma.backupPack.groupBy({
-      by: ["repositoryId"],
-      where: { repositoryId: { in: failedRepoIds } },
-      _sum: { storedSize: true },
-    });
-    for (const g of grouped) repoStoredMap.set(g.repositoryId, g._sum.storedSize ?? BigInt(0));
-  }
-
   const failedSnapIds = snapshots.filter((s) => s.status === "FAILED").map((s) => s.id);
   const failedRunMap = new Map<string, { uploadedBytes: string; filesDone: number; filesTotal: number }>();
   if (failedSnapIds.length > 0) {
@@ -51,12 +40,13 @@ export const GET = route(async (req) => {
   const enriched = snapshots.map((s) => {
     if (s.status !== "FAILED") return s;
     const runInfo = failedRunMap.get(s.id);
-    const uploadedFromRun = BigInt(runInfo?.uploadedBytes ?? "0");
-    const repoStored = repoStoredMap.get(s.repositoryId) ?? BigInt(0);
-    const reusableBytes = uploadedFromRun > BigInt(0) ? uploadedFromRun : repoStored;
+    let uploadedFromRun = BigInt(0);
+    if (runInfo?.uploadedBytes && /^\d+$/.test(runInfo.uploadedBytes)) {
+      uploadedFromRun = BigInt(runInfo.uploadedBytes);
+    }
     return {
       ...s,
-      reusableBytes: reusableBytes.toString(),
+      reusableBytes: uploadedFromRun.toString(),
       filesDone: runInfo?.filesDone ?? 0,
       filesTotal: runInfo?.filesTotal ?? 0,
     };

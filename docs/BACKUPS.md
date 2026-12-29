@@ -87,18 +87,21 @@ Each pool member enforces:
 ### What Happens When a Drive Fills Mid-Backup?
 
 - The scanner runs **one backup job at a time** (Postgres `FOR UPDATE OF br SKIP LOCKED`).
-- **Priority ordering (optional):** When multiple scheduled runs wait in the queue, `RESTORE`, `RESTORE_TO_DRIVE`, and `DRAIN` run first, followed by Policies ordered by optional `priority DESC` (default `0`), then oldest `createdAt ASC`.
+- **Priority ordering (optional):** When multiple scheduled runs wait in the queue, `RESTORE`, `RESTORE_TO_DRIVE`, and `DRAIN` run first, followed by Policies ordered by optional `priority DESC` (default `0`, with light hourly wait aging so low-priority policies never starve), then oldest `createdAt ASC`.
+- **No-change backup skip:** If a manual (**Back up now**) or scheduled policy run finds zero added, modified, or deleted files since the previous snapshot, Loom creates no snapshot or run row and sends a `BACKUP_NO_CHANGES` notification to enabled Owners instead.
 - **Full-stripe rollback & dedup-resume:** If a Drive runs out of space while uploading a stripe, Loom rolls back the **incomplete current stripe** cleanly (deleting partial Drive files and DB rows), marks the snapshot `FAILED`, and keeps **earlier committed packs**. Re-running the policy deduplicates those earlier chunks and resumes without re-uploading them; alternatively, deleting the failed snapshot and running **Prune & GC** reclaims space.
 
 ```mermaid
 flowchart TD
   Start["Backup Run Starts"] --> Pre["Live quota refresh + pre-flight Drive count check"]
-  Pre -->|"Eligible >= minRequired"| Stripe["Pack chunks & upload stripe (data + parity)"]
+  Pre -->|"Eligible >= minRequired"| Stripe["Pack chunks & upload stripe (shrinks dynamically if < fullWidth)"]
   Pre -->|"Eligible < minRequired"| Fail["Fail fast with per-Drive headroom reasons"]
   Stripe -->|"All shards OK"| Commit["Commit stripe & update global backup usage"]
   Stripe -->|"Drive full / error mid-stripe"| Rollback["Delete partial stripe shards & DB rows; mark snapshot FAILED"]
   Rollback --> Resume["Retry reuses committed packs OR Delete + GC reclaims"]
-  Commit --> Manifest["Sync encrypted manifest quorum (up to 3 Drives)"]
+  Commit --> Manifest["Sync encrypted manifest quorum (up to manifestQuorum Drives)"]
+  Start --> Diff["Compare walk vs previous snapshot"]
+  Diff -->|"No changes"| Skip["Skip snapshot & run row; post BACKUP_NO_CHANGES notification"]
 ```
 
 ## Three Restore Targets
@@ -106,8 +109,8 @@ flowchart TD
 Every Snapshot (or individual file/folder inside **Browse**) offers three restore targets:
 
 1. **Local SSD (Default):** Restores to the original path or a chosen folder on `/media`. SHA-256 verified before moving replaced files to Loom Trash, auto-indexes `FileNode`s, queues thumbnails, and shows an **Open Restored Folder** link in Runs.
-2. **Google Drive (`RESTORE_TO_DRIVE`):** Streams decrypted, SHA-256-verified files directly into a chosen Google Drive account & folder via resumable 8 MiB chunks (minimal VPS RAM). Includes an **optional unchecked-by-default `"Re-encrypt as .lmenc"`** toggle (leave unchecked so files stay viewable on `drive.google.com`). Checks destination free space & reserve before queueing.
-3. **This Device (PC / Smartphone):** `POST /api/backups/snapshots/:id/download` streams decrypted bytes straight to your browser — direct file download for a single file, or streaming **ZIP64** (store mode) for folders/selections. Passphrases for zero-knowledge vaults travel in the `POST` body only (never in URLs). For very large multi-GB folders, prefer **Local SSD** or **Google Drive** so a dropped connection never interrupts the transfer.
+2. **Google Drive (`RESTORE_TO_DRIVE`):** Streams decrypted, SHA-256-verified files directly into a chosen Google Drive account & folder via resumable 8 MiB chunks (minimal VPS RAM, partial HTTP `308` safe). Includes an **optional unchecked-by-default `"Re-encrypt as .lmenc"`** toggle (leave unchecked so files stay viewable on `drive.google.com`). Refreshes live destination quota and checks global `keepFreeBytes` reserves, 128 MiB margin, `.lmenc` overhead, and the 750 GB/day upload cap before queueing.
+3. **This Device (PC / Smartphone):** `POST /api/backups/snapshots/:id/download` streams decrypted bytes straight to your browser — direct file download for a single file, or streaming **ZIP64** (store mode) for folders/selections. Runs a `?check=1` JSON preflight before downloading so errors show inline, enforces concurrency limits matching local ZIP downloads, and sends passphrases in the `POST` body only (never in URLs). For very large multi-GB folders, prefer **Local SSD** or **Google Drive** so a dropped connection never interrupts the transfer.
 
 ## Maintenance, Automatic Draining & Immutable Settings
 

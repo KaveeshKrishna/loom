@@ -41,11 +41,15 @@ type NodeMeta = {
   coverage?: "COVERED" | "PARTIAL" | "UNPROTECTED";
   folderPath?: string;
   active?: boolean;
+  enabled?: boolean;
+  encryptionEnabled?: boolean;
   degraded?: number;
   state?: string;
   avatar?: { id: string; label: string; color: string; avatarUrl: string | null };
   bars?: { otherPct: number; backupPct: number; freePct: number };
   onProtect?: (folderPath: string) => void;
+  onFocus?: (id: string | null) => void;
+  nodeId: string;
 };
 
 function FolderCard({ data }: NodeProps<Node<NodeMeta>>) {
@@ -53,8 +57,11 @@ function FolderCard({ data }: NodeProps<Node<NodeMeta>>) {
   const isPartial = data.coverage === "PARTIAL";
   return (
     <div
+      tabIndex={0}
+      onFocus={() => data.onFocus?.(data.nodeId)}
+      onBlur={() => data.onFocus?.(null)}
       className={cn(
-        "w-52 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs",
+        "w-52 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs focus:outline-none",
         isUnprotected && "border-dashed border-amber-500/70 bg-amber-500/5",
         isPartial && "border-sky-500/60",
         data.highlighted && "ring-2 ring-[hsl(var(--primary))]",
@@ -69,7 +76,7 @@ function FolderCard({ data }: NodeProps<Node<NodeMeta>>) {
         <span
           className={cn(
             "text-[9px] px-1.5 py-0.5 rounded-full font-medium shrink-0",
-            isUnprotected ? "bg-amber-500/15 text-amber-700 dark:text-amber-400" : isPartial ? "bg-sky-500/15 text-sky-600" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+            isUnprotected ? "bg-amber-500/15 text-amber-700 dark:text-amber-400" : isPartial ? "bg-sky-500/15 text-sky-700 dark:text-sky-400" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
           )}
         >
           {isUnprotected ? "Not backed up" : isPartial ? "Partial" : "Protected"}
@@ -98,9 +105,13 @@ function FolderCard({ data }: NodeProps<Node<NodeMeta>>) {
 function PolicyCard({ data }: NodeProps<Node<NodeMeta>>) {
   return (
     <div
+      tabIndex={0}
+      onFocus={() => data.onFocus?.(data.nodeId)}
+      onBlur={() => data.onFocus?.(null)}
       className={cn(
-        "w-52 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs",
+        "w-52 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs focus:outline-none",
         data.active && "border-sky-500",
+        data.enabled === false && "opacity-60 border-dashed",
         data.highlighted && "ring-2 ring-[hsl(var(--primary))]",
         data.dimmed && "opacity-25"
       )}
@@ -112,6 +123,7 @@ function PolicyCard({ data }: NodeProps<Node<NodeMeta>>) {
           <span className="truncate">{data.title}</span>
         </span>
         {data.active && <Loader2 size={11} className="animate-spin text-sky-500 shrink-0" />}
+        {data.enabled === false && <span className="text-[9px] px-1 rounded bg-[hsl(var(--accent))]">Paused</span>}
       </div>
       <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1 truncate">{data.subtitle}</p>
       <Handle type="source" position={Position.Right} className="!w-2 !h-2 !bg-[hsl(var(--primary))]" />
@@ -122,8 +134,11 @@ function PolicyCard({ data }: NodeProps<Node<NodeMeta>>) {
 function RepoCard({ data }: NodeProps<Node<NodeMeta>>) {
   return (
     <div
+      tabIndex={0}
+      onFocus={() => data.onFocus?.(data.nodeId)}
+      onBlur={() => data.onFocus?.(null)}
       className={cn(
-        "w-56 rounded-xl border-2 p-3 bg-[hsl(var(--card))] shadow-md transition-all text-xs",
+        "w-56 rounded-xl border-2 p-3 bg-[hsl(var(--card))] shadow-md transition-all text-xs focus:outline-none",
         data.degraded && data.degraded > 0 ? "border-amber-500/70" : "border-[hsl(var(--primary)/0.45)]",
         data.highlighted && "ring-2 ring-[hsl(var(--primary))]",
         data.dimmed && "opacity-25"
@@ -135,7 +150,7 @@ function RepoCard({ data }: NodeProps<Node<NodeMeta>>) {
           <ArchiveRestore size={14} className="text-[hsl(var(--primary))] shrink-0" />
           <span className="truncate">{data.title}</span>
         </span>
-        <Lock size={11} className="text-emerald-500 shrink-0" />
+        {data.encryptionEnabled !== false && <Lock size={11} className="text-emerald-500 shrink-0" />}
       </div>
       <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-1">{data.subtitle}</p>
       {Boolean(data.degraded && data.degraded > 0) && (
@@ -151,8 +166,11 @@ function RepoCard({ data }: NodeProps<Node<NodeMeta>>) {
 function DriveCard({ data }: NodeProps<Node<NodeMeta>>) {
   return (
     <div
+      tabIndex={0}
+      onFocus={() => data.onFocus?.(data.nodeId)}
+      onBlur={() => data.onFocus?.(null)}
       className={cn(
-        "w-56 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs",
+        "w-56 rounded-xl border p-2.5 bg-[hsl(var(--card))] shadow-sm transition-all text-xs focus:outline-none",
         data.state === "OFFLINE" && "opacity-65 border-rose-500/40",
         data.state === "DRAINING" && "border-amber-500/70",
         data.highlighted && "ring-2 ring-[hsl(var(--primary))]",
@@ -208,12 +226,40 @@ export function BackupMap({
     }
   }, []);
 
+  const [isDesktop, setIsDesktop] = useState(true);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    setIsDesktop(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   useEffect(() => {
     void load();
   }, [load]);
 
-  const { nodes, edges, adjacency } = useMemo(() => {
-    if (!data) return { nodes: [] as Node<NodeMeta>[], edges: [] as Edge[], adjacency: new Map<string, Set<string>>() };
+  // Poll topology automatically while any backup/restore/drain run is active.
+  useEffect(() => {
+    if (!data?.activeRuns?.length) return;
+    const t = setInterval(() => void load(), 4000);
+    return () => clearInterval(t);
+  }, [data?.activeRuns?.length, load]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectedId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedId]);
+
+  const activeFocusId = hoveredId || selectedId;
+
+  const { nodes, edges } = useMemo(() => {
+    if (!data) return { nodes: [] as Node<NodeMeta>[], edges: [] as Edge[] };
     const adj = new Map<string, Set<string>>();
     const link = (a: string, b: string) => {
       if (!adj.has(a)) adj.set(a, new Set());
@@ -268,11 +314,11 @@ export function BackupMap({
       }
     }
 
-    // BFS from hovered node to highlight connected upstream/downstream paths.
+    // BFS from hovered/focused/selected node to highlight connected upstream/downstream paths.
     const focusSet = new Set<string>();
-    if (hoveredId) {
-      const queue = [hoveredId];
-      focusSet.add(hoveredId);
+    if (activeFocusId) {
+      const queue = [activeFocusId];
+      focusSet.add(activeFocusId);
       while (queue.length > 0) {
         const cur = queue.shift()!;
         for (const nxt of adj.get(cur) ?? []) {
@@ -284,94 +330,115 @@ export function BackupMap({
       }
     }
 
-    const rowGap = 96;
     const xCols = [20, 290, 560, 860];
     const outNodes: Node<NodeMeta>[] = [];
 
-    data.folders.forEach((f, i) => {
+    let curFolderY = 0;
+    data.folders.forEach((f) => {
       const id = `f:${f.path}`;
       outNodes.push({
         id,
         type: "folder",
-        position: { x: xCols[0], y: i * (f.coverage === "UNPROTECTED" ? 116 : rowGap) },
+        position: { x: xCols[0], y: curFolderY },
         data: {
+          nodeId: id,
           kind: "folder",
           title: f.name,
           subtitle: `${f.fileCount.toLocaleString()} file(s) · ${formatBytes(Number(f.rawBytes))}`,
           coverage: f.coverage,
           folderPath: f.path,
           onProtect: onProtectFolder,
-          highlighted: hoveredId === id,
-          dimmed: Boolean(hoveredId && !focusSet.has(id)),
+          onFocus: setHoveredId,
+          highlighted: activeFocusId === id,
+          dimmed: Boolean(activeFocusId && !focusSet.has(id)),
         },
       });
+      curFolderY += f.coverage === "UNPROTECTED" ? 124 : 96;
     });
 
-    data.policies.forEach((p, i) => {
+    let curPolicyY = 20;
+    data.policies.forEach((p) => {
       const id = `p:${p.id}`;
       outNodes.push({
         id,
         type: "policy",
-        position: { x: xCols[1], y: i * rowGap + 20 },
+        position: { x: xCols[1], y: curPolicyY },
         data: {
+          nodeId: id,
           kind: "policy",
           title: p.name,
           subtitle: `${p.scheduleMode}${p.priority !== 0 ? ` · Priority ${p.priority}` : ""}${p.autoPruneAfterBackup ? " · Auto-prune" : ""}`,
           active: p.active,
-          highlighted: hoveredId === id,
-          dimmed: Boolean(hoveredId && !focusSet.has(id)),
+          enabled: p.enabled,
+          onFocus: setHoveredId,
+          highlighted: activeFocusId === id,
+          dimmed: Boolean(activeFocusId && !focusSet.has(id)),
         },
       });
+      curPolicyY += 96;
     });
 
-    data.repos.forEach((r, i) => {
+    let curRepoY = 30;
+    data.repos.forEach((r) => {
       const id = `r:${r.id}`;
       const modeLabel =
         r.redundancyMode === "REED_SOLOMON" ? `RS ${r.dataShards}+${r.parityShards}` : r.redundancyMode === "XOR_PARITY" ? `XOR ${r.dataShards}+1` : r.redundancyMode === "MIRROR_2X" ? "Mirror 2×" : "None 1×";
       outNodes.push({
         id,
         type: "repo",
-        position: { x: xCols[2], y: i * 130 + 30 },
+        position: { x: xCols[2], y: curRepoY },
         data: {
+          nodeId: id,
           kind: "repo",
           title: r.name,
           subtitle: `${modeLabel} · ${r.packCount} packs · ${r.snapshotCount} snaps`,
           degraded: r.degradedStripes,
           active: r.active,
-          highlighted: hoveredId === id,
-          dimmed: Boolean(hoveredId && !focusSet.has(id)),
+          encryptionEnabled: r.encryptionEnabled,
+          onFocus: setHoveredId,
+          highlighted: activeFocusId === id,
+          dimmed: Boolean(activeFocusId && !focusSet.has(id)),
         },
       });
+      curRepoY += r.degradedStripes > 0 ? 148 : 126;
     });
 
-    data.drives.forEach((d, i) => {
+    let curDriveY = 20;
+    data.drives.forEach((d) => {
       const id = `d:${d.id}`;
       const lim = Number(d.quotaLimitBytes ?? 0);
       const totalUsed = Number(d.quotaUsedBytes ?? 0);
       const bak = Number(d.globalBackupUsedBytes ?? 0);
       const other = Math.max(0, totalUsed - bak);
       const memberStates = data.repos.flatMap((r) => r.pool.filter((m) => m.driveAccountId === d.id).map((m) => m.state));
-      const state = memberStates.includes("DRAINING") ? "DRAINING" : memberStates.every((s) => s === "OFFLINE") ? "OFFLINE" : "ACTIVE";
+      const state = memberStates.includes("DRAINING")
+        ? "DRAINING"
+        : memberStates.length > 0 && memberStates.every((s) => s === "OFFLINE")
+          ? "OFFLINE"
+          : "ACTIVE";
       outNodes.push({
         id,
         type: "drive",
-        position: { x: xCols[3], y: i * 102 + 20 },
+        position: { x: xCols[3], y: curDriveY },
         data: {
+          nodeId: id,
           kind: "drive",
           title: d.label,
           subtitle: `${formatBytes(bak)} backups${lim > 0 ? ` / ${formatBytes(lim)}` : ""}`,
           state,
+          onFocus: setHoveredId,
           avatar: { id: d.id, label: d.label, color: d.color, avatarUrl: d.avatarUrl },
           bars: lim > 0 ? { otherPct: Math.min(100, (other / lim) * 100), backupPct: Math.min(100, (bak / lim) * 100), freePct: 0 } : undefined,
-          highlighted: hoveredId === id,
-          dimmed: Boolean(hoveredId && !focusSet.has(id)),
+          highlighted: activeFocusId === id,
+          dimmed: Boolean(activeFocusId && !focusSet.has(id)),
         },
       });
+      curDriveY += 102;
     });
 
     const maxBytes = Math.max(1, ...rawEdges.map((e) => e.bytes));
     const outEdges: Edge[] = rawEdges.map((e) => {
-      const isFocus = !hoveredId || (focusSet.has(e.source) && focusSet.has(e.target));
+      const isFocus = !activeFocusId || (focusSet.has(e.source) && focusSet.has(e.target));
       const width = 1.5 + Math.min(4.5, Math.sqrt(e.bytes / maxBytes) * 4.5);
       return {
         id: e.id,
@@ -386,8 +453,8 @@ export function BackupMap({
       };
     });
 
-    return { nodes: outNodes, edges: outEdges, adjacency: adj };
-  }, [data, hoveredId, onProtectFolder]);
+    return { nodes: outNodes, edges: outEdges };
+  }, [data, activeFocusId, onProtectFolder]);
 
   const selectedDetail = useMemo(() => {
     if (!data || !selectedId) return null;
@@ -410,15 +477,14 @@ export function BackupMap({
     return null;
   }, [data, selectedId]);
 
-  void adjacency;
-
   if (loading) {
     return <div className="py-16 flex justify-center"><Loader2 size={22} className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>;
   }
   if (error || !data) {
     return (
-      <div className="border rounded-xl p-6 text-center text-xs text-rose-500">
-        {error ?? "Could not render Backup Map."}
+      <div className="border rounded-xl p-6 text-center text-xs text-rose-500 space-y-2">
+        <p>{error ?? "Could not render Backup Map."}</p>
+        <button type="button" onClick={() => void load()} className="px-3 py-1 rounded border text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))]">Retry</button>
       </div>
     );
   }
@@ -430,7 +496,7 @@ export function BackupMap({
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" /> Protected</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-sky-500" /> Partial</span>
           <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm border border-dashed border-amber-500 bg-amber-500/20" /> Not backed up</span>
-          <span className="flex items-center gap-1.5"><Layers size={12} /> Hover any card to trace path · Postgres-only (0 SSD reads)</span>
+          <span className="hidden sm:flex items-center gap-1.5"><Layers size={12} /> Hover or tap any card to trace path · Postgres-only (0 SSD reads)</span>
         </div>
         <button
           type="button"
@@ -472,21 +538,26 @@ export function BackupMap({
         )}
       </div>
 
-      {/* Interactive pan/zoom canvas */}
-      <div className={cn("relative border rounded-2xl bg-[hsl(var(--card))] overflow-hidden h-[540px]", !showMobileCanvas && "hidden md:block")}>
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={NODE_TYPES}
-          fitView
-          fitViewOptions={{ padding: 0.2 }}
-          minZoom={0.35}
-          maxZoom={1.75}
-          onNodeMouseEnter={(_e, n) => setHoveredId(n.id)}
-          onNodeMouseLeave={() => setHoveredId(null)}
-          onNodeClick={(_e, n) => setSelectedId(n.id)}
-          proOptions={{ hideAttribution: true }}
+      {/* Interactive pan/zoom canvas — conditionally mounted when visible so fitView measures correctly */}
+      {(isDesktop || showMobileCanvas) && (
+        <div
+          className="relative border rounded-2xl bg-[hsl(var(--card))] overflow-hidden h-[540px]"
+          style={{ ["--xy-background-color" as string]: "hsl(var(--card))" }}
         >
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={NODE_TYPES}
+            fitView
+            fitViewOptions={{ padding: 0.2 }}
+            minZoom={0.35}
+            maxZoom={1.75}
+            onNodeMouseEnter={(_e, n) => setHoveredId(n.id)}
+            onNodeMouseLeave={() => setHoveredId(null)}
+            onNodeClick={(_e, n) => setSelectedId((prev) => (prev === n.id ? null : n.id))}
+            onPaneClick={() => setSelectedId(null)}
+            proOptions={{ hideAttribution: true }}
+          >
           <Background gap={22} size={1} />
           <Controls
             showInteractive={false}
@@ -507,7 +578,7 @@ export function BackupMap({
               <p className="font-semibold text-sm truncate">
                 {selectedDetail.kind === "folder" ? selectedDetail.item.name : selectedDetail.kind === "policy" ? selectedDetail.item.name : selectedDetail.kind === "repo" ? selectedDetail.item.name : selectedDetail.item.label}
               </p>
-              <button onClick={() => setSelectedId(null)} className="p-0.5 rounded hover:bg-[hsl(var(--accent))]"><X size={13} /></button>
+              <button onClick={() => setSelectedId(null)} aria-label="Close" className="p-0.5 rounded hover:bg-[hsl(var(--accent))]"><X size={13} /></button>
             </div>
             {selectedDetail.kind === "folder" && (
               <>
@@ -547,6 +618,7 @@ export function BackupMap({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

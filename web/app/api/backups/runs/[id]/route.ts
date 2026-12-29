@@ -31,8 +31,17 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   const existing = await prisma.backupRun.findUnique({ where: { id } });
   if (!existing) throw notFound("Backup run not found");
   const { action } = await readJson<{ action?: unknown }>(req);
+  // Resume restores RUNNING if the worker had already started this run (otherwise PENDING).
   const nextStatus =
-    action === "pause" ? "PAUSED" : action === "resume" ? "PENDING" : action === "cancel" ? "CANCELLED" : null;
+    action === "pause"
+      ? "PAUSED"
+      : action === "resume"
+        ? existing.startedAt
+          ? "RUNNING"
+          : "PENDING"
+        : action === "cancel"
+          ? "CANCELLED"
+          : null;
   if (!nextStatus) throw badRequest("action must be pause, resume, or cancel");
 
   // Guard state transitions so finished runs can never be replayed accidentally.
@@ -46,7 +55,19 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
     throw conflict("Only paused jobs can be resumed.");
   }
 
-  const updated = await prisma.backupRun.update({ where: { id }, data: { status: nextStatus } });
+  const nextPayload = nextStatus === "CANCELLED" ? scrubPayload(existing.payload) : undefined;
+  const changed = await prisma.backupRun.updateMany({
+    where: { id, status: existing.status },
+    data: {
+      status: nextStatus,
+      ...(nextStatus === "CANCELLED" ? { completedAt: new Date() } : {}),
+      ...(nextPayload !== undefined ? { payload: nextPayload as object } : {}),
+    },
+  });
+  if (changed.count === 0) {
+    throw conflict("Run state changed concurrently. Refresh and try again.");
+  }
+  const updated = await prisma.backupRun.findUniqueOrThrow({ where: { id } });
   // If cancelling a queued or paused DRAIN before the worker finishes, restore its prior ACTIVE/OFFLINE state right away.
   if (nextStatus === "CANCELLED" && existing.kind === "DRAIN" && existing.status !== "RUNNING") {
     const p = (existing.payload ?? {}) as Record<string, unknown>;
@@ -61,6 +82,6 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
         .catch(() => {});
     }
   }
-  if (nextStatus === "PENDING") await notifyScanner();
+  if (nextStatus === "PENDING" || nextStatus === "RUNNING") await notifyScanner();
   return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload) } }));
 });

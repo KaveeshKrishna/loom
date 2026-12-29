@@ -30,33 +30,30 @@ export const POST = route(async (req) => {
   const repo = await prisma.backupRepository.findUnique({ where: { id: repositoryId }, include: { policies: true, poolMembers: true } });
   if (!repo) throw notFound("Backup repository not found");
 
-  const dup = await prisma.backupRun.count({ where: { repositoryId, status: { in: ["PENDING", "RUNNING"] } } });
-  if (dup > 0) {
-    throw conflict("Another backup or maintenance job is already running for this vault. Wait for it to finish or cancel it first.");
-  }
-
-  let drainPreviousState: "ACTIVE" | "OFFLINE" | undefined;
-  if (kind === "DRAIN") {
-    if (typeof body.driveAccountId !== "string") throw badRequest("driveAccountId is required for DRAIN");
-    const member = repo.poolMembers.find((m) => m.driveAccountId === body.driveAccountId);
-    if (!member) throw notFound("Drive account is not a member of this vault pool");
-    if (member.state === "DRAINING") {
-      throw conflict("This Drive account is already draining.");
-    }
-    drainPreviousState = member.state === "OFFLINE" ? "OFFLINE" : "ACTIVE";
-    // Automatically switch to DRAINING while the Drain job runs; engine/scheduler/cancel restores previous state.
-    await prisma.backupPoolMember.update({ where: { id: member.id }, data: { state: "DRAINING" } });
-  }
-
   if (kind === "CONVERT") {
     const targetMode = body.targetRedundancyMode;
     if (targetMode !== "NONE" && targetMode !== "MIRROR_2X" && targetMode !== "XOR_PARITY" && targetMode !== "REED_SOLOMON") {
       throw badRequest("targetRedundancyMode must be NONE, MIRROR_2X, XOR_PARITY, or REED_SOLOMON");
     }
-    const activeMembers = repo.poolMembers.filter((m) => m.state === "ACTIVE").length;
-    const minNeed = targetMode === "NONE" ? 1 : targetMode === "MIRROR_2X" ? 2 : targetMode === "XOR_PARITY" ? 2 : 1 + Math.max(1, Number(body.targetParityShards ?? 2));
-    if (activeMembers < minNeed) {
-      throw badRequest(`${targetMode} needs at least ${minNeed} active Google Drive account(s) in this pool (currently ${activeMembers}).`);
+    if (body.targetDataShards !== undefined && body.targetDataShards !== null) {
+      const td = Number(body.targetDataShards);
+      if (!Number.isFinite(td) || td < 1 || td > 16) throw badRequest("targetDataShards must be 1–16");
+    }
+    if (body.targetParityShards !== undefined && body.targetParityShards !== null) {
+      const tp = Number(body.targetParityShards);
+      if (!Number.isFinite(tp) || tp < 0 || tp > 6) throw badRequest("targetParityShards must be 0–6");
+    }
+    const membersWithStatus = await prisma.backupPoolMember.findMany({
+      where: { repositoryId, state: "ACTIVE" },
+      include: { driveAccount: { select: { status: true, scopeMode: true } } },
+    });
+    const activeEligibleMembers = membersWithStatus.filter(
+      (m) => m.driveAccount.status === "CONNECTED" && m.driveAccount.scopeMode !== "READONLY"
+    ).length;
+    const minNeed =
+      targetMode === "NONE" ? 1 : targetMode === "MIRROR_2X" ? 2 : targetMode === "XOR_PARITY" ? 2 : 1 + Math.max(1, Number(body.targetParityShards ?? 2));
+    if (activeEligibleMembers < minNeed) {
+      throw badRequest(`${targetMode} needs at least ${minNeed} active, connected, writable Google Drive account(s) in this pool (currently ${activeEligibleMembers}).`);
     }
   }
 
@@ -72,29 +69,52 @@ export const POST = route(async (req) => {
     }
   }
 
-  const run = await prisma.backupRun.create({
-    data: {
-      repositoryId,
-      kind: kind as "VERIFY" | "SCRUB" | "REPAIR" | "GC" | "DRAIN" | "CONVERT",
-      status: "PENDING",
-      requestedBy: owner.id,
-      payload: {
-        ...(typeof body.driveAccountId === "string" ? { driveAccountId: body.driveAccountId } : {}),
-        ...(drainPreviousState ? { previousMemberState: drainPreviousState } : {}),
-        ...(typeof body.passphrase === "string" && body.passphrase
-          ? { passphraseEnc: encryptSecret(body.passphrase, "backup-run-passphrase") }
-          : {}),
-        ...(kind === "CONVERT" && typeof body.targetRedundancyMode === "string"
-          ? {
-              targetRedundancyMode: body.targetRedundancyMode,
-              ...(body.targetDataShards ? { targetDataShards: Number(body.targetDataShards) } : {}),
-              ...(body.targetParityShards !== undefined && body.targetParityShards !== null ? { targetParityShards: Number(body.targetParityShards) } : {}),
-            }
-          : {}),
+  const run = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "backup_repositories" WHERE id = ${repositoryId} FOR UPDATE`;
+    const dup = await tx.backupRun.count({ where: { repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } } });
+    if (dup > 0) {
+      throw conflict("Another backup or maintenance job is already active or paused for this vault. Finish, resume, or cancel it first.");
+    }
+
+    let drainPreviousState: "ACTIVE" | "OFFLINE" | undefined;
+    if (kind === "DRAIN") {
+      if (typeof body.driveAccountId !== "string") throw badRequest("driveAccountId is required for DRAIN");
+      const member = await tx.backupPoolMember.findUnique({
+        where: { repositoryId_driveAccountId: { repositoryId, driveAccountId: body.driveAccountId } },
+      });
+      if (!member) throw notFound("Drive account is not a member of this vault pool");
+      if (member.state === "DRAINING") {
+        throw conflict("This Drive account is already draining.");
+      }
+      drainPreviousState = member.state === "OFFLINE" ? "OFFLINE" : "ACTIVE";
+      await tx.backupPoolMember.update({ where: { id: member.id }, data: { state: "DRAINING" } });
+    }
+
+    const created = await tx.backupRun.create({
+      data: {
+        repositoryId,
+        kind: kind as "VERIFY" | "SCRUB" | "REPAIR" | "GC" | "DRAIN" | "CONVERT",
+        status: "PENDING",
+        requestedBy: owner.id,
+        payload: {
+          ...(typeof body.driveAccountId === "string" ? { driveAccountId: body.driveAccountId } : {}),
+          ...(drainPreviousState ? { previousMemberState: drainPreviousState } : {}),
+          ...(typeof body.passphrase === "string" && body.passphrase
+            ? { passphraseEnc: encryptSecret(body.passphrase, "backup-run-passphrase") }
+            : {}),
+          ...(kind === "CONVERT" && typeof body.targetRedundancyMode === "string"
+            ? {
+                targetRedundancyMode: body.targetRedundancyMode,
+                ...(body.targetDataShards !== undefined && body.targetDataShards !== null ? { targetDataShards: Math.round(Number(body.targetDataShards)) } : {}),
+                ...(body.targetParityShards !== undefined && body.targetParityShards !== null ? { targetParityShards: Math.round(Number(body.targetParityShards)) } : {}),
+              }
+            : {}),
+        },
       },
-    },
+    });
+    await tx.auditLog.create({ data: { userId: owner.id, action: `BACKUP_${kind}_QUEUED`, details: { repositoryId, runId: created.id } } });
+    return created;
   });
-  await prisma.auditLog.create({ data: { userId: owner.id, action: `BACKUP_${kind}_QUEUED`, details: { repositoryId, runId: run.id } } });
   await notifyScanner();
   return NextResponse.json({ runId: run.id }, { status: 202 });
 });

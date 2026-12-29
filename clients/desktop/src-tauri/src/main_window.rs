@@ -182,13 +182,15 @@ pub fn build_main_window(
         // confirmation and the bridge), not to Tauri.
         .disable_drag_drop_handler()
         .initialization_script(bridge::init_script(&origin, VERSION))
-        // Stay on the server (or the app's own offline page); anything else opens in the browser.
+        // Stay on the server (or the app's own offline page); only http(s) links open in the browser.
         .on_navigation(move |u| {
             if bridge::same_origin(u.as_str(), &nav_origin) || u.scheme() == "about" || is_app_page(u) {
                 return true;
             }
-            use tauri_plugin_opener::OpenerExt;
-            let _ = nav_handle.opener().open_url(u.as_str(), None::<&str>);
+            if matches!(u.scheme(), "http" | "https") {
+                use tauri_plugin_opener::OpenerExt;
+                let _ = nav_handle.opener().open_url(u.as_str(), None::<&str>);
+            }
             false
         })
         // The browser-style downloads that are left (Download as ZIP).

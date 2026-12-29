@@ -265,7 +265,7 @@ internal class Downloader(private val c: Ctx) {
         var etag = item.etag
         while (true) {
             var offset = if (part.exists()) part.length() else 0L
-            if (isExport || (offset > 0 && etag == null && !isGDrive)) offset = 0
+            if (isExport || (offset > 0 && etag == null)) offset = 0
             progress.set(offset)
             val res = c.api.download(item.remotePath, offset, etag)
             res.use {

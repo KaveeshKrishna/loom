@@ -3,20 +3,31 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, toJson } from "@/lib/http";
+import { route, requireOwner, notFound, toJson } from "@/lib/http";
 
 type Ctx = { params: Promise<{ id: string }> };
 
-function pathDepth(p: string): number {
-  if (!p) return 0;
-  return p.split("/").filter(Boolean).length;
+const ALLOWED_CHANGE_KINDS = new Set(["ADDED", "MODIFIED", "UNCHANGED"]);
+
+function minimalDisjointRoots(paths: string[]): string[] {
+  const unique = [...new Set(paths.filter(Boolean))].sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const roots: string[] = [];
+  for (const p of unique) {
+    if (roots.some((r) => p === r || p.startsWith(r + "/"))) continue;
+    roots.push(p);
+  }
+  return roots.sort();
 }
 
 export const GET = route<Ctx>(async (req, { params }) => {
   await requireOwner();
   const { id } = await params;
+  const snapExists = await prisma.backupSnapshot.findUnique({ where: { id }, select: { id: true } });
+  if (!snapExists) throw notFound("Snapshot not found");
+
   const rawParent = (req.nextUrl.searchParams.get("parentPath") ?? "").replace(/^\/+|\/+$/g, "");
-  const changeKind = req.nextUrl.searchParams.get("changeKind") || "";
+  const rawChangeKind = (req.nextUrl.searchParams.get("changeKind") ?? "").trim().toUpperCase();
+  const changeKind = ALLOWED_CHANGE_KINDS.has(rawChangeKind) ? rawChangeKind : "";
   const q = (req.nextUrl.searchParams.get("q") ?? "").trim();
   const offset = Math.max(0, parseInt(req.nextUrl.searchParams.get("offset") ?? "0", 10) || 0);
   const limit = Math.min(500, Math.max(1, parseInt(req.nextUrl.searchParams.get("limit") ?? "200", 10) || 200));
@@ -55,58 +66,79 @@ export const GET = route<Ctx>(async (req, { params }) => {
   let effectiveParent = rawParent;
   let rootPaths: string[] = [];
 
-  // When browsing "All changes" at root (`parentPath === ""`), nested-folder snapshots
-  // (e.g. `Parent/SubFolder`) have 0 rows with `parentPath === ""`. Auto-resolve to the
-  // shallowest existing folder level so the snapshot is immediately browsable!
-  if (!q && !changeKind && rawParent === "" && total === 0) {
-    const distinctParents = await prisma.backupSnapshotEntry.findMany({
-      where: { snapshotId: id },
-      distinct: ["parentPath"],
-      select: { parentPath: true },
-      orderBy: { parentPath: "asc" },
-      take: 2000,
-    });
-    const parents = distinctParents.map((r) => r.parentPath).filter((p) => p !== "");
-    if (parents.length > 0) {
-      const minDepth = Math.min(...parents.map(pathDepth));
-      rootPaths = parents.filter((p) => pathDepth(p) === minDepth).sort();
-      if (rootPaths.length === 1) {
-        effectiveParent = rootPaths[0];
-        const nestedWhere = { snapshotId: id, parentPath: effectiveParent };
-        [entries, total] = await Promise.all([
-          prisma.backupSnapshotEntry.findMany({
-            where: nestedWhere,
-            select: {
-              id: true,
-              snapshotId: true,
-              relativePath: true,
-              parentPath: true,
-              name: true,
-              type: true,
-              size: true,
-              modifiedAt: true,
-              changeKind: true,
-            },
-            orderBy: [{ type: "desc" }, { name: "asc" }],
-            skip: offset,
-            take: limit,
-          }),
-          prisma.backupSnapshotEntry.count({ where: nestedWhere }),
-        ]);
-      } else {
-        // Multiple disjoint top-level roots: expose them as virtual clickable directories.
-        total = rootPaths.length;
-        entries = rootPaths.slice(offset, offset + limit).map((rp) => ({
+  // When browsing "All changes" at root (`parentPath === ""`), compute minimal disjoint top-level
+  // roots via SQL across ALL entries (no take cutoff!) and merge synthetic folders cleanly even
+  // if root-level files exist alongside nested folders.
+  if (!q && !changeKind && rawParent === "") {
+    const parentRows = await prisma.$queryRaw<{ parentPath: string }[]>`
+      SELECT DISTINCT "parentPath" FROM "backup_snapshot_entries"
+      WHERE "snapshotId" = ${id} AND "parentPath" <> ''
+      ORDER BY "parentPath" ASC
+    `;
+    const candidates = parentRows.map((r) => r.parentPath).filter(Boolean);
+    rootPaths = minimalDisjointRoots(candidates);
+    if (total === 0 && rootPaths.length === 1) {
+      effectiveParent = rootPaths[0];
+      const nestedWhere = { snapshotId: id, parentPath: effectiveParent };
+      [entries, total] = await Promise.all([
+        prisma.backupSnapshotEntry.findMany({
+          where: nestedWhere,
+          select: {
+            id: true,
+            snapshotId: true,
+            relativePath: true,
+            parentPath: true,
+            name: true,
+            type: true,
+            size: true,
+            modifiedAt: true,
+            changeKind: true,
+          },
+          orderBy: [{ type: "desc" }, { name: "asc" }],
+          skip: offset,
+          take: limit,
+        }),
+        prisma.backupSnapshotEntry.count({ where: nestedWhere }),
+      ]);
+    } else if (rootPaths.length > 0) {
+      const existingPaths = new Set(entries.map((e) => e.relativePath));
+      const syntheticRoots = rootPaths.filter((rp) => {
+        if (existingPaths.has(rp)) return false;
+        // Skip roots whose top-level ancestor already appears as a direct root entry.
+        const firstSeg = rp.split("/")[0];
+        return !existingPaths.has(firstSeg);
+      });
+      if (syntheticRoots.length > 0) {
+        const changeRows = await prisma.$queryRaw<{ root: string; hasChanged: boolean }[]>`
+          SELECT r.root, EXISTS(
+            SELECT 1 FROM "backup_snapshot_entries" e
+            WHERE e."snapshotId" = ${id}
+              AND (e."relativePath" = r.root OR e."relativePath" LIKE r.root || '/%')
+              AND e."changeKind" IN ('ADDED', 'MODIFIED')
+          ) AS "hasChanged"
+          FROM unnest(${syntheticRoots}::text[]) AS r(root)
+        `.catch(() => [] as { root: string; hasChanged: boolean }[]);
+        const changedMap = new Map(changeRows.map((r) => [r.root, r.hasChanged]));
+        const vEntries = syntheticRoots.map((rp) => ({
           id: `vroot:${rp}`,
           snapshotId: id,
           relativePath: rp,
           parentPath: "",
           name: rp,
-          type: "DIRECTORY",
+          type: "DIRECTORY" as const,
           size: BigInt(0),
           modifiedAt: null,
-          changeKind: "UNCHANGED",
+          changeKind: changedMap.get(rp) ? "MODIFIED" : "UNCHANGED",
         }));
+        if (total === 0) {
+          total = vEntries.length;
+          entries = vEntries.slice(offset, offset + limit);
+        } else if (offset === 0) {
+          entries = [...vEntries, ...entries].slice(0, limit);
+          total += vEntries.length;
+        } else {
+          total += vEntries.length;
+        }
       }
     }
   }

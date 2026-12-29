@@ -2,6 +2,23 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.3.1
+
+- **No-Change Backup Skip:** When a manual (**Back up now**) or scheduled backup policy detects zero added, modified, or deleted files since the previous snapshot, Loom skips creating a snapshot or run entry and posts a `BACKUP_NO_CHANGES` notification for enabled Owners (with an `auditLog` entry `BACKUP_SKIPPED_NO_CHANGES`).
+- **OAuth Handoff CSRF Protection & Direct Status Tracking:** Native Windows/Android Google OAuth handoffs (`nativeHandoff: true`) now present a `script-src 'none'` `POST` confirmation screen displaying the target Loom account, Drive label, and access mode before linking — preventing cross-user Drive-linking CSRF. Added `resultStatus`/`resultError` columns on `GDriveOAuthState` (`20261229210000_v3_3_1_oauth_result_status`) to eliminate transient `"failed"` poll races and decouple status polling from `AuditLog`.
+- **Google Drive & Streaming Download Hardening:**
+  - `/api/gdrive/accounts/:id/files/:fileId/serve` emits strong `ETag`s and honors `If-Range` for both regular and `.lmenc` files, streams full `200 OK` `.lmenc` downloads in a single pass, returns `416` on `Range` for 0-byte files, and forwards upstream `404`/`403` statuses cleanly.
+  - Fixed Workspace export filenames (`ensureExportExtension`), stopped forcing stale `.lmenc` `download` attributes on decrypted downloads, added `?check=1` preflight before streaming ZIP64 downloads (matching Snapshot downloads), and added live `__gdrive__` SSE refresh in Drive Hub, Drive Browser, and Settings.
+  - Added **Edit / Rotate Secret** modal for OAuth client profiles and **Pause / Enable** Drive toggle with affected-vault confirmation in Settings → Google Drive.
+- **Backup Engine, Restore & Topology Reliability:**
+  - Fixed partial HTTP `308` commit handling in `RESTORE_TO_DRIVE` and `gdrive.ts` (re-prepends unaccepted bytes, treats missing `Range` as `0`, caps zero-progress retries).
+  - Hardened `readPackWithRecovery` & `reader.ts` (skips unhealthy primary packs, verifies size + MD5, supports parity shard reconstruction, validates `dek && !nonce`).
+  - Verified all `DATA` packs before `CONVERT` to `NONE`, added transactional rollback preserving reassigned chunks, fixed `PAUSED` run state transitions/guards across all backup routes, enforced strictest cross-Vault caps (`max(keepFreeBytes)`, `min(maxBackup*)`) and `globalUsedByBackupBytes` in `BALANCED` strategy, aligned UTC cron/quiet-hours across `web` and `scanner`, enabled dynamic stripe shrinking when `minRequired <= eligible < fullWidth`, tracked manifest sizes for GC accounting, and paginated snapshot/chunk queries to stay bounded on low-RAM hosts.
+  - Hardened snapshot ZIP64 downloads (`archiver` error/warning listeners, abort stream cleanup, drain race guard, `?check=1` preflight, `Origin` check, concurrency cap).
+  - Upgraded `topology/route.ts` to single SQL `GROUP BY` + `DISTINCT ON`, fixed nested root discovery in `snapshots/[id]/files`, fixed `preview/route.ts` exclusions, and hardened `BackupMap`, `BackupsDashboard`, `Dialog` (full-width mobile sheets), `HelpGuide`, `DriveActivityContext`, `Menu`, `TopBar`, and unified `loom-demo` fixtures.
+- **Native Clients Parity (`Desktop 1.7.1`, `Android 1.6.1`):** Enabled ETag-verified Drive resume on both clients, added `Store::set_size` progress tracking in Rust, validated `gdrive://` IDs and re-encoded `exportMime`, routed Android WebView Drive downloads into native Transfers, enforced strict origin equality and `http(s)` external link checks, and guarded FAT/exFAT reserved names in `LocalFiles.kt`.
+- **Database migration:** Additive migration (`20261229210000_v3_3_1_oauth_result_status`) adding `resultStatus` (`DEFAULT 'PENDING'`) and `resultError` to `gdrive_oauth_states`.
+
 ## 3.3.0
 
 - **Interactive Backup Map & Contextual `?` Help Guide.**

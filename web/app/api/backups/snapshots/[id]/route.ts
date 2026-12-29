@@ -39,21 +39,33 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
     throw conflict("This snapshot is locked. Unlock it before deleting.");
   }
   const activeRun = await prisma.backupRun.count({
-    where: { snapshotId: id, status: { in: ["PENDING", "RUNNING"] } },
+    where: { snapshotId: id, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
   });
   if (activeRun > 0) {
-    throw conflict("Cannot delete a snapshot while a backup or restore job is actively using it.");
+    throw conflict("Cannot delete a snapshot while a backup or restore job is actively using or paused on it.");
   }
-  await prisma.$transaction([
-    prisma.backupSnapshot.delete({ where: { id } }),
-    prisma.auditLog.create({
-      data: { userId: owner.id, action: "BACKUP_SNAPSHOT_DELETED", details: { snapshotId: id, repositoryId: existing.repositoryId, status: existing.status } },
-    }),
-  ]);
+  const hasManifests = Array.isArray(existing.manifestFileIds) && existing.manifestFileIds.length > 0;
+  // Mark PRUNED (instead of hard-deleting) when manifest files need Drive GC cleanup so they aren't leaked!
+  if (hasManifests) {
+    await prisma.$transaction([
+      prisma.backupSnapshotEntry.deleteMany({ where: { snapshotId: id } }),
+      prisma.backupSnapshot.update({ where: { id }, data: { status: "PRUNED", isLocked: false } }),
+      prisma.auditLog.create({
+        data: { userId: owner.id, action: "BACKUP_SNAPSHOT_DELETED", details: { snapshotId: id, repositoryId: existing.repositoryId, status: existing.status, markedPrunedForGc: true } },
+      }),
+    ]);
+  } else {
+    await prisma.$transaction([
+      prisma.backupSnapshot.delete({ where: { id } }),
+      prisma.auditLog.create({
+        data: { userId: owner.id, action: "BACKUP_SNAPSHOT_DELETED", details: { snapshotId: id, repositoryId: existing.repositoryId, status: existing.status } },
+      }),
+    ]);
+  }
   const runGc = req.nextUrl.searchParams.get("gc") !== "0" && (existing.status === "COMPLETE" || existing.status === "DEGRADED" || existing.status === "PRUNED");
   let gcQueued = false;
   if (runGc) {
-    const busy = await prisma.backupRun.count({ where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING"] } } });
+    const busy = await prisma.backupRun.count({ where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } } });
     if (busy === 0) {
       await prisma.backupRun.create({
         data: { repositoryId: existing.repositoryId, kind: "GC", status: "PENDING", requestedBy: owner.id, payload: { trigger: "snapshot-delete" } },

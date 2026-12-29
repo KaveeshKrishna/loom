@@ -258,6 +258,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
           className="md:hidden p-1.5 rounded-md hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]"
           onClick={onMenuToggle}
           id="topbar-menu-toggle"
+          aria-label="Toggle navigation menu"
         >
           <Menu size={18} />
         </button>
@@ -295,6 +296,8 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
             <button
               id="topbar-grid-view"
               onClick={() => setViewMode("grid")}
+              aria-label="Grid view"
+              title="Grid view"
               className={cn(
                 "p-1.5 transition-colors rounded-l-[7px] border-r border-transparent",
                 viewMode === "grid"
@@ -306,6 +309,8 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
             </button>
             <button
               onClick={() => setGridMenuOpen(v => !v)}
+              aria-label="Grid size options"
+              title="Grid size"
               className={cn(
                 "p-1.5 transition-colors flex items-center justify-center",
                 viewMode === "grid"
@@ -348,6 +353,8 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
           <button
             id="topbar-list-view"
             onClick={() => setViewMode("list")}
+            aria-label="List view"
+            title="List view"
             className={cn(
               "p-1.5 transition-colors rounded-r-[7px]",
               viewMode === "list"
@@ -379,6 +386,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
               notificationsOpen ? "bg-[hsl(var(--accent))] text-[hsl(var(--foreground))]" : "text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]"
             )}
             title="Notifications"
+            aria-label="Notifications"
           >
             <Bell size={18} />
             {unreadCount > 0 && (

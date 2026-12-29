@@ -629,15 +629,22 @@ class Api(config: ServerConfig, private val userAgent: String) {
                 val rest = path.removePrefix("gdrive://")
                 val base = rest.substringBefore('?')
                 val qs = if ('?' in rest) rest.substringAfter('?') else ""
-                val acc = base.substringBefore('/')
-                val fid = base.substringAfter('/', "")
-                if (acc.isEmpty() || fid.isEmpty()) throw LoomException.Permanent("Invalid Google Drive download path")
-                val sb = StringBuilder("/api/gdrive/accounts/").append(q(acc)).append("/files/").append(q(fid)).append("/serve?download=1")
+                val parts = base.split('/')
+                val idRegex = Regex("^[A-Za-z0-9_-]+$")
+                if (parts.size != 2 || !idRegex.matches(parts[0]) || !idRegex.matches(parts[1])) {
+                    throw LoomException.Permanent("Invalid Google Drive download path")
+                }
+                val acc = parts[0]
+                val fid = parts[1]
+                val sb = StringBuilder("/api/gdrive/accounts/").append(acc).append("/files/").append(fid).append("/serve?download=1")
                 if (qs.isNotEmpty()) {
                     for (pair in qs.split('&')) {
                         val k = pair.substringBefore('=')
                         val v = pair.substringAfter('=', "")
-                        if (k == "exportMime" && v.isNotEmpty()) sb.append("&exportMime=").append(v)
+                        if (k == "exportMime" && v.isNotEmpty()) {
+                            val decoded = java.net.URLDecoder.decode(v, "UTF-8")
+                            sb.append("&exportMime=").append(q(decoded))
+                        }
                     }
                 }
                 return sb.toString()

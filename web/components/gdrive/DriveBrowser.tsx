@@ -58,6 +58,9 @@ import { MediaViewer, type MediaSourceAdapter } from "@/components/viewer/MediaV
 import type { LNode } from "@/lib/client/types";
 import { DriveFolderPicker } from "./DriveFolderPicker";
 import { DriveAvatar } from "./DriveAvatar";
+import { HelpTriggerButton } from "@/components/help/HelpGuide";
+import { ensureExportExtension } from "@/lib/gdrive/names";
+import { useDirChanges } from "@/lib/client/live";
 import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 import { useDriveActivity } from "./DriveActivityContext";
 
@@ -267,7 +270,12 @@ export function DriveBrowser() {
     void loadFiles();
   }, [loadFiles]);
 
-  // Refresh automatically when background Drive uploads/transfers finish.
+  // Refresh automatically when background Drive uploads/transfers or server Drive events finish.
+  useDirChanges("__gdrive__", () => {
+    void loadFiles();
+    void loadAccounts();
+  }, 400);
+
   useEffect(() => {
     const onRefresh = () => {
       void loadFiles();
@@ -642,8 +650,23 @@ export function DriveBrowser() {
     }
   };
 
-  const downloadZip = (ids: string[]) => {
+  const downloadZip = async (ids: string[]) => {
     if (ids.length === 0) return;
+    try {
+      const checkRes = await fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/download/zip?check=1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileIds: ids, name: `${account?.label ?? "drive"}.zip` }),
+      });
+      if (!checkRes.ok) {
+        const d = await checkRes.json().catch(() => ({}));
+        toast.error(d.error ?? "Could not start ZIP download");
+        return;
+      }
+    } catch {
+      toast.error("Network error checking ZIP download");
+      return;
+    }
     toast.info(`Starting streaming ZIP download for ${ids.length} item(s)…`);
     submitStreamingZipForm(accountId, ids, `${account?.label ?? "drive"}.zip`);
   };
@@ -792,7 +815,7 @@ export function DriveBrowser() {
         if (item.isGoogleWorkspace && item.exportOptions.length > 0) {
           out.push({ label: "Export / Download…", icon: <Download size={14} />, onClick: () => setExportItem(item), separatorBefore: true });
         } else {
-          out.push({ label: "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, download: item.name, separatorBefore: true });
+          out.push({ label: "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, download: item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name, separatorBefore: true });
         }
       } else {
         out.push({ label: `Download ZIP (${targets.length})`, icon: <Download size={14} />, onClick: () => downloadZip(targets.map((t) => t.id)), separatorBefore: true });
@@ -934,6 +957,7 @@ export function DriveBrowser() {
           </button>
         ))}
         <div className="ml-auto flex items-center gap-1.5 shrink-0">
+          <HelpTriggerButton guideId="gdrive" label="Google Drive help" className="sm:hidden" />
           {account?.permissions.isOwner && (
             <Link href="/backups" className="hidden sm:inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full border hover:bg-[hsl(var(--accent))]">
               <ArchiveRestore size={11} /> Backups
@@ -1249,7 +1273,7 @@ export function DriveBrowser() {
                       item.isGoogleWorkspace && item.exportOptions.length > 0 ? (
                         <button onClick={() => setExportItem(item)} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Export / Download"><Download size={14} /></button>
                       ) : (
-                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} download={item.name} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Download"><Download size={14} /></a>
+                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} download={item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name} data-loom-name={item.name} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Download"><Download size={14} /></a>
                       )
                     )}
                     <button
@@ -1340,7 +1364,7 @@ export function DriveBrowser() {
                 <a
                   key={opt.mimeType}
                   href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(exportItem.id)}/serve?download=1&exportMime=${encodeURIComponent(opt.mimeType)}`}
-                  download={`${exportItem.name}.${opt.label.toLowerCase().includes("pdf") ? "pdf" : opt.label.toLowerCase().includes("word") ? "docx" : opt.label.toLowerCase().includes("excel") ? "xlsx" : opt.label.toLowerCase().includes("powerpoint") ? "pptx" : "bin"}`}
+                  download={ensureExportExtension(exportItem.name, opt.ext)}
                   onClick={() => setExportItem(null)}
                   className="block w-full px-3 py-2 text-xs rounded-lg border hover:bg-[hsl(var(--accent))]"
                 >

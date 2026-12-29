@@ -815,6 +815,8 @@ model GDriveOAuthState {
   returnTo           String             @default("/drive")
   expiresAt          DateTime
   consumedAt         DateTime?
+  resultStatus       String             @default("PENDING")
+  resultError        String?
   createdAt          DateTime           @default(now())
 
   user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)

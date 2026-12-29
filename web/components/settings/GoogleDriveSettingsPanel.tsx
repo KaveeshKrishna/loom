@@ -15,6 +15,9 @@ import {
   ExternalLink,
   Search,
   Lock,
+  Pencil,
+  Pause,
+  Play,
 } from "lucide-react";
 import Link from "next/link";
 import { formatBytes } from "@/lib/utils";
@@ -24,6 +27,7 @@ import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
 import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
 import { DriveHygieneCard } from "@/components/settings/DriveHygieneCard";
 import { HelpTriggerButton } from "@/components/help/HelpGuide";
+import { useDirChanges } from "@/lib/client/live";
 import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 
 interface OAuthClient {
@@ -91,9 +95,16 @@ export function GoogleDriveSettingsPanel() {
   const [showAddClient, setShowAddClient] = useState(false);
   const [clientForm, setClientForm] = useState({ name: "Primary Google Cloud App", clientId: "", clientSecret: "", isDefault: true });
   const [savingClient, setSavingClient] = useState(false);
+  // Edit / rotate secret modal
+  const [editClient, setEditClient] = useState<OAuthClient | null>(null);
+  const [editClientForm, setEditClientForm] = useState({ name: "", clientId: "", clientSecret: "", isDefault: false });
+  const [updatingClient, setUpdatingClient] = useState(false);
 
   // Permissions modal
   const [permAccount, setPermAccount] = useState<DriveAccount | null>(null);
+  const [permLoading, setPermLoading] = useState(false);
+  const [permError, setPermError] = useState<string | null>(null);
+  const [permBusy, setPermBusy] = useState(false);
   const [grants, setGrants] = useState<Grant[]>([]);
   const [eligibleUsers, setEligibleUsers] = useState<EligibleUser[]>([]);
   const [permUserId, setPermUserId] = useState("");
@@ -133,8 +144,24 @@ export function GoogleDriveSettingsPanel() {
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
+    const sp = new URLSearchParams(window.location.search);
+    const ok = sp.get("gdSuccess");
+    const err = sp.get("gdError");
+    if (ok) toast.success(ok === "reconnected" ? "Google Drive reconnected" : "Google Drive connected!");
+    if (err) toast.error(err);
+    if (ok || err) {
+      sp.delete("gdSuccess");
+      sp.delete("gdError");
+      const qs = sp.toString();
+      window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+    }
+    const onRefresh = () => void load();
+    window.addEventListener("loom-refresh", onRefresh);
+    return () => window.removeEventListener("loom-refresh", onRefresh);
   }, [load]);
+
+  useDirChanges("__gdrive__", () => void load(), 400);
 
   const toggleEnabled = async () => {
     const next = !enabled;
@@ -189,48 +216,132 @@ export function GoogleDriveSettingsPanel() {
     else load();
   };
 
+  const openEditClient = (c: OAuthClient) => {
+    setEditClient(c);
+    setEditClientForm({ name: c.name, clientId: c.clientId, clientSecret: "", isDefault: c.isDefault });
+  };
+
+  const saveEditClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editClient) return;
+    setUpdatingClient(true);
+    try {
+      const payload: Record<string, unknown> = {
+        name: editClientForm.name,
+        isDefault: editClientForm.isDefault,
+      };
+      if (editClient.accountCount === 0 && editClientForm.clientId.trim() !== editClient.clientId) {
+        payload.clientId = editClientForm.clientId.trim();
+      }
+      if (editClientForm.clientSecret.trim()) {
+        payload.clientSecret = editClientForm.clientSecret.trim();
+      }
+      const res = await fetch(`/api/gdrive/oauth-clients/${editClient.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error ?? "Could not update OAuth client");
+        return;
+      }
+      toast.success("OAuth Client updated");
+      setEditClient(null);
+      await load();
+    } finally {
+      setUpdatingClient(false);
+    }
+  };
+
+  const toggleAccountPaused = async (acc: DriveAccount) => {
+    const pausing = acc.status !== "DISABLED";
+    if (pausing) {
+      const ok = await dialogs.confirm({
+        title: `Pause "${acc.label}"?`,
+        message:
+          (acc.backupPoolCount ?? 0) > 0
+            ? `This Drive belongs to ${acc.backupPoolCount} backup vault(s). Pausing it stops new writes, restores, and browsing for this Drive until you re-enable it.`
+            : "Browsing and uploads to this Google Drive will be paused until re-enabled.",
+        confirmLabel: "Pause Drive",
+      });
+      if (!ok) return;
+    }
+    const res = await fetch(`/api/gdrive/accounts/${acc.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: pausing ? "DISABLED" : "CONNECTED" }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) toast.error(d.error ?? "Failed to update Drive status");
+    else {
+      toast.success(pausing ? `Paused "${acc.label}"` : `Enabled "${acc.label}"`);
+      await load();
+    }
+  };
+
   const openPermissions = async (acc: DriveAccount) => {
     setPermAccount(acc);
     setPermUserId("");
-    const res = await fetch(`/api/gdrive/accounts/${acc.id}/permissions`);
-    if (res.ok) {
-      const d = await res.json();
+    setPermError(null);
+    setPermLoading(true);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${acc.id}/permissions`);
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPermError(d.error ?? "Could not load permissions");
+        return;
+      }
       setGrants(d.grants ?? []);
       setEligibleUsers(d.eligibleUsers ?? []);
+    } catch {
+      setPermError("Network error loading permissions");
+    } finally {
+      setPermLoading(false);
     }
   };
 
   const saveGrant = async () => {
     if (!permAccount || !permUserId) return;
-    const res = await fetch(`/api/gdrive/accounts/${permAccount.id}/permissions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: permUserId, ...permDraft }),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast.error(d.error ?? "Could not save permissions");
-      return;
+    setPermBusy(true);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${permAccount.id}/permissions`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: permUserId, ...permDraft }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not save permissions");
+        return;
+      }
+      toast.success("Permissions updated");
+      await openPermissions(permAccount);
+      await load();
+    } finally {
+      setPermBusy(false);
     }
-    toast.success("Permissions updated");
-    openPermissions(permAccount);
-    load();
   };
 
   const revokeGrant = async (userId: string) => {
     if (!permAccount) return;
-    const res = await fetch(`/api/gdrive/accounts/${permAccount.id}/permissions`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId }),
-    });
-    if (res.ok) {
-      toast.success("Access revoked");
-      openPermissions(permAccount);
-      load();
-    } else {
-      const d = await res.json().catch(() => ({}));
-      toast.error(d.error ?? "Could not revoke access");
+    setPermBusy(true);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${permAccount.id}/permissions`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId }),
+      });
+      if (res.ok) {
+        toast.success("Access revoked");
+        await openPermissions(permAccount);
+        await load();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error ?? "Could not revoke access");
+      }
+    } finally {
+      setPermBusy(false);
     }
   };
 
@@ -453,7 +564,7 @@ export function GoogleDriveSettingsPanel() {
                     <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] text-[10px]">
                       {c.source === "env" ? ".env" : "Encrypted DB"}
                     </span>
-                    {c.accountCount > 0 && (
+                    {c.source === "db" && c.accountCount > 0 && (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] text-[10px]" title="Client ID cannot be changed while accounts are linked (prevents token refresh failure)">
                         <Lock size={9} /> Client ID locked
                       </span>
@@ -464,9 +575,14 @@ export function GoogleDriveSettingsPanel() {
                 <div className="flex items-center gap-2 shrink-0">
                   <span className="text-[hsl(var(--muted-foreground))]">{c.accountCount} account{c.accountCount === 1 ? "" : "s"}</span>
                   {c.source === "db" && (
-                    <button onClick={() => deleteClient(c)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]" title="Delete OAuth profile">
-                      <Trash2 size={13} />
-                    </button>
+                    <>
+                      <button onClick={() => openEditClient(c)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]" title="Edit / rotate secret" aria-label="Edit OAuth profile">
+                        <Pencil size={13} />
+                      </button>
+                      <button onClick={() => deleteClient(c)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]" title="Delete OAuth profile" aria-label="Delete OAuth profile">
+                        <Trash2 size={13} />
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -551,6 +667,9 @@ export function GoogleDriveSettingsPanel() {
                         <RefreshCw size={12} /> Reconnect
                       </button>
                     )}
+                    <button onClick={() => void toggleAccountPaused(acc)} className="p-1.5 rounded-lg border hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]" title={acc.status === "DISABLED" ? "Enable Drive" : "Pause Drive"} aria-label={acc.status === "DISABLED" ? "Enable Drive" : "Pause Drive"}>
+                      {acc.status === "DISABLED" ? <Play size={13} /> : <Pause size={13} />}
+                    </button>
                     <button onClick={() => openPermissions(acc)} className="px-2.5 py-1.5 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))] flex items-center gap-1">
                       <Shield size={12} /> Permissions
                     </button>
@@ -565,6 +684,36 @@ export function GoogleDriveSettingsPanel() {
         </div>
       </div>
 
+      {/* Edit / Rotate Secret OAuth Client Dialog */}
+      <Dialog open={Boolean(editClient)} onClose={() => { if (!updatingClient) setEditClient(null); }} title={editClient ? `Edit OAuth Profile — ${editClient.name}` : "Edit OAuth Profile"}>
+        {editClient && (
+          <form onSubmit={saveEditClient} className="space-y-3 text-xs">
+            <div>
+              <label className="font-medium mb-1 block">Profile Name</label>
+              <input value={editClientForm.name} onChange={(e) => setEditClientForm((f) => ({ ...f, name: e.target.value }))} required className={inputCls} />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Client ID {editClient.accountCount > 0 && <span className="text-[hsl(var(--muted-foreground))] font-normal">(locked while accounts are linked)</span>}</label>
+              <input value={editClientForm.clientId} onChange={(e) => setEditClientForm((f) => ({ ...f, clientId: e.target.value }))} disabled={editClient.accountCount > 0} className={inputCls + " font-mono text-xs disabled:opacity-60"} />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Rotate Client Secret (leave blank to keep current)</label>
+              <input type="password" value={editClientForm.clientSecret} onChange={(e) => setEditClientForm((f) => ({ ...f, clientSecret: e.target.value }))} placeholder="GOCSPX-..." className={inputCls + " font-mono text-xs"} />
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={editClientForm.isDefault} onChange={(e) => setEditClientForm((f) => ({ ...f, isDefault: e.target.checked }))} />
+              Set as default client
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setEditClient(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button type="submit" disabled={updatingClient} className="px-4 py-1.5 font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
+                {updatingClient && <Loader2 size={12} className="animate-spin" />} Save Changes
+              </button>
+            </div>
+          </form>
+        )}
+      </Dialog>
+
       {/* Permissions Modal (shared Dialog — immune to drag-out backdrop close) */}
       <Dialog
         open={Boolean(permAccount)}
@@ -576,6 +725,8 @@ export function GoogleDriveSettingsPanel() {
             <p className="text-[11px] text-[hsl(var(--muted-foreground))] flex items-center gap-1 -mt-1">
               <Lock size={10} /> All Owner accounts have irrevocable access (cannot be disabled).
             </p>
+            {permLoading && <div className="py-4 flex justify-center"><Loader2 size={16} className="animate-spin" /></div>}
+            {permError && <p className="text-xs text-rose-500">{permError}</p>}
 
             {/* Existing grants */}
             {grants.length > 0 && (
@@ -598,7 +749,7 @@ export function GoogleDriveSettingsPanel() {
                         )}
                       </p>
                     </div>
-                    <button onClick={() => revokeGrant(g.userId)} className="p-1 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]" title="Revoke access">
+                    <button disabled={permBusy} onClick={() => revokeGrant(g.userId)} className="p-1 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))] disabled:opacity-50" title="Revoke access">
                       <Trash2 size={13} />
                     </button>
                   </div>
@@ -688,8 +839,8 @@ export function GoogleDriveSettingsPanel() {
                       )}
                     </div>
                   </div>
-                  <button onClick={saveGrant} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90">
-                    Save Permissions
+                  <button disabled={permBusy} onClick={saveGrant} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-1.5">
+                    {permBusy && <Loader2 size={12} className="animate-spin" />} Save Permissions
                   </button>
                 </>
               )}

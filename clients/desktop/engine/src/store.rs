@@ -458,6 +458,10 @@ impl Store {
         self.with(|c| c.execute("UPDATE items SET bytes_done = ? WHERE id = ?", params![bytes, id]).map(|_| ()))
     }
 
+    pub fn set_size(&self, id: ItemId, size: i64) -> Result<()> {
+        self.with(|c| c.execute("UPDATE items SET size = ? WHERE id = ?", params![size.max(0), id]).map(|_| ()))
+    }
+
     pub fn set_etag(&self, id: ItemId, etag: Option<&str>) -> Result<()> {
         self.with(|c| c.execute("UPDATE items SET etag = ? WHERE id = ?", params![etag, id]).map(|_| ()))
     }

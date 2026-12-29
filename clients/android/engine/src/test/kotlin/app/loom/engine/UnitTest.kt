@@ -115,5 +115,22 @@ class UnitTest {
             "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf",
             Api.downloadEndpoint("gdrive://acc_1/doc_3?exportMime=application%2Fpdf"),
         )
+        assertEquals(
+            "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf",
+            Api.downloadEndpoint("gdrive://acc_1/doc_3?exportMime=application/pdf&extra=1"),
+        )
+        var rejected = false
+        try {
+            Api.downloadEndpoint("gdrive://../admin/files")
+        } catch (_: LoomException.Permanent) {
+            rejected = true
+        }
+        assertTrue(rejected)
+        assertEquals("_CON", safeLocalName("CON"))
+        assertEquals("_nul.txt", safeLocalName("nul.txt"))
+        val longName = "a".repeat(260) + ".mp4"
+        val safeLong = safeLocalName(longName)
+        assertTrue(safeLong.toByteArray(Charsets.UTF_8).size <= 240)
+        assertTrue(safeLong.endsWith(".mp4"))
     }
 }

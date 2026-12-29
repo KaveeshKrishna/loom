@@ -4,6 +4,10 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.7.1
+
+- **Google Drive download resume & progress fixes:** Enabled `ETag`/`If-Range`-verified resume for Google Drive downloads (matching Loom `3.3.1`), added `Store::set_size` so downloaded size updates immediately from `Content-Range`/`Content-Length` instead of staying at `0 B / 0 B`, strictly validated `gdrive://` account/file IDs and re-encoded `exportMime`, and restricted external link launches to `http`/`https` schemes.
+
 ## 1.7.0
 
 - **Single-file Google Drive downloads in Transfers:** Clicking Download on a Google Drive file or Workspace export inside Loom for Windows now queues directly inside the native **Transfers** engine (`gdrive://<accountId>/<fileId>`) with progress, speed limit, pause/resume (Range-aware for regular & `.lmenc` files), retry, and `"Open Transfers"` toast.

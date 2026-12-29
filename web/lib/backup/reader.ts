@@ -139,14 +139,19 @@ export function resolveVaultDekForDownload(repo: BackupRepository, passphrase?: 
     return unwrapDek(repo.wrappedDekServerEnc, serverBackupKek());
   }
   if (passphrase && repo.salt && repo.wrappedDekPassphraseEnc) {
-    return unwrapDek(repo.wrappedDekPassphraseEnc, deriveKeyFromPassphrase(passphrase, repo.salt));
+    try {
+      return unwrapDek(repo.wrappedDekPassphraseEnc, deriveKeyFromPassphrase(passphrase, repo.salt));
+    } catch {
+      throw new Error("Incorrect vault passphrase or recovery key. Please verify and try again.");
+    }
   }
   throw new Error("This vault is passphrase-locked. Enter your vault passphrase to download.");
 }
 
 export function decryptAndDecompressChunk(ciphertextWithTag: Buffer, dek: Buffer | null, nonceHex: string | null, compression: string): Buffer {
   let buf = ciphertextWithTag;
-  if (dek && nonceHex) {
+  if (dek) {
+    if (!nonceHex) throw new Error("Encrypted chunk is missing its AES-GCM nonce metadata");
     if (buf.length < 16) throw new Error("Encrypted chunk truncated");
     const iv = Buffer.from(nonceHex, "hex");
     const tag = buf.subarray(buf.length - 16);
@@ -164,40 +169,63 @@ export function decryptAndDecompressChunk(ciphertextWithTag: Buffer, dek: Buffer
   throw new Error(`Unsupported chunk compression: ${compression}`);
 }
 
-async function downloadPackFromDrive(accountId: string, fileId: string, signal?: AbortSignal): Promise<Buffer> {
-  const res = await streamDriveMedia(accountId, fileId, { signal });
+async function downloadVerifiedPackFromDrive(
+  pack: { driveAccountId: string; driveFileId: string; storedSize: bigint; driveMd5: string | null },
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const res = await streamDriveMedia(pack.driveAccountId, pack.driveFileId, { signal });
   if (!res.ok) throw new Error(`Drive pack download failed (HTTP ${res.status})`);
-  return Buffer.from(await res.arrayBuffer());
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (BigInt(buf.length) !== pack.storedSize) {
+    throw new Error(`Drive pack size mismatch (expected ${pack.storedSize}, got ${buf.length})`);
+  }
+  if (pack.driveMd5) {
+    const md5 = crypto.createHash("md5").update(buf).digest("hex");
+    if (md5 !== pack.driveMd5.toLowerCase()) throw new Error("Drive pack MD5 mismatch");
+  }
+  return buf;
 }
 
 export async function readVaultPackWithRecovery(packId: string, signal?: AbortSignal): Promise<Buffer> {
   const pack = await prisma.backupPack.findUniqueOrThrow({ where: { id: packId } });
-  try {
-    return await downloadPackFromDrive(pack.driveAccountId, pack.driveFileId, signal);
-  } catch (err) {
-    if (!pack.stripeId) throw err;
-    const stripe = await prisma.backupStripe.findUnique({ where: { id: pack.stripeId }, include: { packs: true } });
-    if (!stripe) throw err;
-    if (stripe.redundancyMode === "MIRROR_2X") {
-      const peer = stripe.packs.find((p) => p.id !== pack.id);
-      if (!peer) throw err;
-      return downloadPackFromDrive(peer.driveAccountId, peer.driveFileId, signal);
+  let primaryErr: unknown = new Error(`Pack ${pack.id} is marked ${pack.status}`);
+  if (pack.status === "HEALTHY") {
+    try {
+      return await downloadVerifiedPackFromDrive(pack, signal);
+    } catch (err) {
+      primaryErr = err;
     }
-    const dataPacks = stripe.packs.filter((p) => p.role === "DATA").sort((a, b) => a.shardIndex - b.shardIndex);
-    const parityPacks = stripe.packs.filter((p) => p.role === "PARITY").sort((a, b) => a.shardIndex - b.shardIndex);
-    const dataBufs: (Buffer | null)[] = [];
-    for (const dp of dataPacks) {
-      dataBufs.push(dp.id === pack.id ? null : await downloadPackFromDrive(dp.driveAccountId, dp.driveFileId, signal).catch(() => null));
-    }
-    const parityBufs: (Buffer | null)[] = [];
-    for (const pp of parityPacks) {
-      parityBufs.push(pp.id === pack.id ? null : await downloadPackFromDrive(pp.driveAccountId, pp.driveFileId, signal).catch(() => null));
-    }
-    const origLens = dataPacks.map((dp) => Number(dp.storedSize));
-    const shardSize = Number(stripe.shardSizeBytes);
-    if (stripe.redundancyMode === "XOR_PARITY") {
-      return reconstructXor(dataBufs, parityBufs[0] ?? null, origLens, shardSize)[pack.shardIndex];
-    }
-    return reconstructRs([...dataBufs, ...parityBufs], stripe.dataShards, stripe.parityShards, origLens, shardSize)[pack.shardIndex];
   }
+  if (!pack.stripeId) throw primaryErr;
+  const stripe = await prisma.backupStripe.findUnique({ where: { id: pack.stripeId }, include: { packs: true } });
+  if (!stripe) throw primaryErr;
+  if (stripe.redundancyMode === "MIRROR_2X") {
+    const peers = stripe.packs.filter((p) => p.id !== pack.id).sort((a, b) => (a.status === "HEALTHY" ? -1 : 1) - (b.status === "HEALTHY" ? -1 : 1));
+    for (const peer of peers) {
+      try {
+        return await downloadVerifiedPackFromDrive(peer, signal);
+      } catch (err) {
+        primaryErr = err;
+      }
+    }
+    throw primaryErr;
+  }
+  const dataPacks = stripe.packs.filter((p) => p.role === "DATA").sort((a, b) => a.shardIndex - b.shardIndex);
+  const parityPacks = stripe.packs.filter((p) => p.role === "PARITY").sort((a, b) => a.shardIndex - b.shardIndex);
+  const targetIdx = dataPacks.findIndex((dp) => dp.id === pack.id);
+  if (targetIdx < 0) throw new Error("Requested pack is not a DATA shard in its stripe");
+  const tryRead = async (p: typeof pack): Promise<Buffer | null> => {
+    if (p.id === pack.id || p.status !== "HEALTHY") return null;
+    return downloadVerifiedPackFromDrive(p, signal).catch(() => null);
+  };
+  const dataBufs: (Buffer | null)[] = [];
+  for (const dp of dataPacks) dataBufs.push(await tryRead(dp));
+  const parityBufs: (Buffer | null)[] = [];
+  for (const pp of parityPacks) parityBufs.push(await tryRead(pp));
+  const origLens = dataPacks.map((dp) => Number(dp.storedSize));
+  const shardSize = Number(stripe.shardSizeBytes);
+  if (stripe.redundancyMode === "XOR_PARITY") {
+    return reconstructXor(dataBufs, parityBufs[0] ?? null, origLens, shardSize)[targetIdx];
+  }
+  return reconstructRs([...dataBufs, ...parityBufs], stripe.dataShards, stripe.parityShards, origLens, shardSize)[targetIdx];
 }

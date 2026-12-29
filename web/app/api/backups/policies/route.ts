@@ -4,8 +4,23 @@
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { route, requireOwner, readJson, badRequest, toJson } from "@/lib/http";
+import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/lib/http";
 import { computeNextRunAt } from "@/lib/backup/policy";
+
+function parseQuietHour(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v !== "string") throw badRequest("Quiet hours must be HH:MM");
+  const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw badRequest("Quiet hours must be valid HH:MM (00:00–23:59 UTC)");
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
+}
+
+function parseRetain(v: unknown, fallback: number): number {
+  if (v === undefined || v === null || v === "") return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw badRequest("Retention counts must be valid numbers");
+  return Math.max(0, Math.min(365, Math.round(n)));
+}
 
 export const GET = route(async () => {
   await requireOwner();
@@ -22,6 +37,8 @@ export const POST = route(async (req) => {
   const repositoryId = typeof body.repositoryId === "string" ? body.repositoryId : "";
   const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
   if (!repositoryId || !name) throw badRequest("repositoryId and name are required");
+  const repo = await prisma.backupRepository.findUnique({ where: { id: repositoryId }, select: { id: true } });
+  if (!repo) throw notFound("Backup repository not found");
 
   const scopeMode = body.scopeMode === "SELECTED_FOLDERS" ? "SELECTED_FOLDERS" : "FULL_LIBRARY";
   const includePaths = Array.isArray(body.includePaths)
@@ -31,14 +48,31 @@ export const POST = route(async (req) => {
     throw badRequest("Select at least one folder when scope is Specific folder(s).");
   }
   const rawPriority = body.priority !== undefined && body.priority !== null && body.priority !== "" ? Number(body.priority) : 0;
-  const priority = Number.isFinite(rawPriority) ? Math.max(-10, Math.min(100, Math.round(rawPriority))) : 0;
+  if (!Number.isFinite(rawPriority)) throw badRequest("priority must be a valid number");
+  const priority = Math.max(-10, Math.min(100, Math.round(rawPriority)));
   const excludePatterns = Array.isArray(body.excludePatterns)
-    ? body.excludePatterns.filter((x): x is string => typeof x === "string")
+    ? body.excludePatterns.filter((x): x is string => typeof x === "string").map((s) => s.trim()).filter(Boolean)
     : [".LoomTrash/**", ".tmp-upload/**", "**/.loom-tmp-*"];
   const scheduleMode =
     body.scheduleMode === "INTERVAL" || body.scheduleMode === "CRON" ? body.scheduleMode : "MANUAL";
-  const intervalHours = scheduleMode === "INTERVAL" ? Math.max(1, Math.min(8760, Number(body.intervalHours ?? 24))) : null;
+  let intervalHours: number | null = null;
+  if (scheduleMode === "INTERVAL") {
+    const ih = Number(body.intervalHours ?? 24);
+    if (!Number.isFinite(ih) || ih < 1 || ih > 8760) throw badRequest("intervalHours must be 1–8760");
+    intervalHours = Math.round(ih);
+  }
   const cronExpr = scheduleMode === "CRON" && typeof body.cronExpr === "string" ? body.cronExpr.trim() : null;
+  if (scheduleMode === "CRON" && (!cronExpr || cronExpr.split(/\s+/).length !== 5)) {
+    throw badRequest("Cron expression must have 5 space-separated fields (UTC).");
+  }
+  let bandwidthLimitMbps: number | null = null;
+  if (body.bandwidthLimitMbps !== undefined && body.bandwidthLimitMbps !== null && body.bandwidthLimitMbps !== "") {
+    const bw = Number(body.bandwidthLimitMbps);
+    if (!Number.isFinite(bw) || bw < 1 || bw > 10000) throw badRequest("bandwidthLimitMbps must be 1–10000");
+    bandwidthLimitMbps = Math.round(bw);
+  }
+  const quietHoursStart = parseQuietHour(body.quietHoursStart);
+  const quietHoursEnd = parseQuietHour(body.quietHoursEnd);
   const nextRunAt = computeNextRunAt(scheduleMode, { intervalHours, cronExpr });
 
   const policy = await prisma.backupPolicy.create({
@@ -51,15 +85,15 @@ export const POST = route(async (req) => {
       scheduleMode,
       intervalHours,
       cronExpr,
-      quietHoursStart: typeof body.quietHoursStart === "string" ? body.quietHoursStart : null,
-      quietHoursEnd: typeof body.quietHoursEnd === "string" ? body.quietHoursEnd : null,
-      bandwidthLimitMbps: body.bandwidthLimitMbps ? Math.max(1, Number(body.bandwidthLimitMbps)) : null,
+      quietHoursStart,
+      quietHoursEnd,
+      bandwidthLimitMbps,
       deferDuringUploads: body.deferDuringUploads !== false,
-      retainLast: body.retainLast !== undefined ? Number(body.retainLast) : 10,
-      retainDaily: body.retainDaily !== undefined ? Number(body.retainDaily) : 7,
-      retainWeekly: body.retainWeekly !== undefined ? Number(body.retainWeekly) : 4,
-      retainMonthly: body.retainMonthly !== undefined ? Number(body.retainMonthly) : 6,
-      retainYearly: body.retainYearly !== undefined ? Number(body.retainYearly) : 2,
+      retainLast: parseRetain(body.retainLast, 10),
+      retainDaily: parseRetain(body.retainDaily, 7),
+      retainWeekly: parseRetain(body.retainWeekly, 4),
+      retainMonthly: parseRetain(body.retainMonthly, 6),
+      retainYearly: parseRetain(body.retainYearly, 2),
       autoPruneAfterBackup: body.autoPruneAfterBackup !== false,
       priority,
       enabled: body.enabled !== false,

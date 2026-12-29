@@ -46,30 +46,45 @@ export const POST = route<Ctx>(async (req, { params }) => {
     if (!Number.isFinite(n) || n < 0) throw badRequest("maxBackupGb must be a non-negative number");
     maxBackupBytes = BigInt(Math.round(n * 1024 ** 3));
   }
-  const maxBackupPercent =
-    typeof body.maxBackupPercent === "number" && Number.isFinite(body.maxBackupPercent) && body.maxBackupPercent >= 1 && body.maxBackupPercent <= 100
-      ? Math.round(body.maxBackupPercent)
-      : null;
+  let maxBackupPercent: number | null = null;
+  if (body.maxBackupPercent !== undefined && body.maxBackupPercent !== null && body.maxBackupPercent !== "") {
+    const pct = Number(body.maxBackupPercent);
+    if (!Number.isFinite(pct) || pct < 1 || pct > 100) {
+      throw badRequest("maxBackupPercent must be between 1 and 100");
+    }
+    maxBackupPercent = Math.round(pct);
+  }
 
+  const candidateIds = [...new Set(body.driveAccountIds.filter((x): x is string => typeof x === "string"))];
+  const accounts = await prisma.googleDriveAccount.findMany({
+    where: { id: { in: candidateIds } },
+    select: { id: true, label: true, status: true, scopeMode: true },
+  });
+  if (accounts.length === 0) throw notFound("No matching Google Drive accounts found");
+  const warnings: string[] = [];
   const added = [];
-  for (const driveAccountId of [...new Set(body.driveAccountIds)]) {
-    if (typeof driveAccountId !== "string") continue;
+  for (const acc of accounts) {
+    if (acc.status === "DISABLED" || acc.status === "NEEDS_REAUTH") {
+      throw conflict(`Google Drive "${acc.label}" is ${acc.status}. Enable or reconnect it before adding it to a backup pool.`);
+    }
+    if (acc.scopeMode === "READONLY") {
+      throw conflict(`Google Drive "${acc.label}" is read-only. Switch access mode to Read/Write before using it for backups.`);
+    }
     const m = await prisma.backupPoolMember.upsert({
-      where: { repositoryId_driveAccountId: { repositoryId: id, driveAccountId } },
-      // Preserve existing state (OFFLINE / DRAINING) when updating reserve limits on an existing member.
+      where: { repositoryId_driveAccountId: { repositoryId: id, driveAccountId: acc.id } },
       update: { keepFreeBytes, maxBackupBytes, maxBackupPercent },
-      create: { repositoryId: id, driveAccountId, keepFreeBytes, maxBackupBytes, maxBackupPercent, state: "ACTIVE" },
+      create: { repositoryId: id, driveAccountId: acc.id, keepFreeBytes, maxBackupBytes, maxBackupPercent, state: "ACTIVE" },
     });
     added.push(m);
   }
   await prisma.auditLog.create({
     data: { userId: owner.id, action: "BACKUP_POOL_UPDATED", details: { repoId: id, addedCount: added.length } },
   });
-  return NextResponse.json(toJson({ members: added }), { status: 201 });
+  return NextResponse.json(toJson({ members: added, warnings }), { status: 201 });
 });
 
 export const PATCH = route<Ctx>(async (req, { params }) => {
-  await requireOwner();
+  const owner = await requireOwner();
   const { id } = await params;
   const repo = await prisma.backupRepository.findUnique({ where: { id }, include: { poolMembers: true } });
   if (!repo) throw notFound("Backup repository not found");
@@ -125,11 +140,21 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       data.maxBackupPercent = Math.max(1, Math.min(100, Math.round(n)));
     }
   }
-  if (typeof body.priority === "number") data.priority = Math.round(body.priority);
+  if (body.priority !== undefined) {
+    const pr = Number(body.priority);
+    if (!Number.isFinite(pr)) throw badRequest("priority must be a valid number");
+    data.priority = Math.round(pr);
+  }
 
-  await prisma.backupPoolMember.updateMany({
-    where: { repositoryId: id, driveAccountId: { in: ids } },
+  const updateRes = await prisma.backupPoolMember.updateMany({
+    where: { repositoryId: id, driveAccountId: { in: ids }, state: { not: "DRAINING" } },
     data,
+  });
+  if (updateRes.count === 0) {
+    throw conflict("Cannot update pool member while it is draining or no matching member was found.");
+  }
+  await prisma.auditLog.create({
+    data: { userId: owner.id, action: "BACKUP_POOL_MEMBER_UPDATED", details: { repoId: id, driveAccountIds: ids, changed: Object.keys(data) } },
   });
 
   const activeCount = await prisma.backupPoolMember.count({ where: { repositoryId: id, state: "ACTIVE" } });
@@ -146,31 +171,44 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
 });
 
 export const DELETE = route<Ctx>(async (req, { params }) => {
-  await requireOwner();
+  const owner = await requireOwner();
   const { id } = await params;
   const body = await readJson<{ driveAccountId?: unknown }>(req);
   if (typeof body.driveAccountId !== "string") throw badRequest("driveAccountId is required");
+  const targetAccountId = body.driveAccountId;
 
-  const activeRun = await prisma.backupRun.count({
-    where: { repositoryId: id, status: { in: ["PENDING", "RUNNING"] } },
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "backup_repositories" WHERE id = ${id} FOR UPDATE`;
+    const activeRun = await tx.backupRun.count({
+      where: { repositoryId: id, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
+    });
+    if (activeRun > 0) {
+      throw conflict("Wait for active or paused backup/maintenance runs to finish before removing a pool member.");
+    }
+    const member = await tx.backupPoolMember.findUnique({
+      where: { repositoryId_driveAccountId: { repositoryId: id, driveAccountId: targetAccountId } },
+    });
+    if (!member) throw notFound("Drive account is not a member of this vault pool");
+    if (member.state === "DRAINING") {
+      throw conflict("Cannot remove this Drive while it is draining. Wait for the drain job to complete.");
+    }
+    const packs = await tx.backupPack.count({ where: { repositoryId: id, driveAccountId: targetAccountId } });
+    if (packs > 0) {
+      throw conflict(`Cannot remove this Drive from the pool while it holds ${packs} backup pack(s). Click Drain first (or downgrade vault redundancy if no spare Drive exists).`);
+    }
+    await tx.backupPoolMember.delete({ where: { id: member.id } });
+    await tx.auditLog.create({
+      data: { userId: owner.id, action: "BACKUP_POOL_MEMBER_REMOVED", details: { repoId: id, driveAccountId: targetAccountId } },
+    });
   });
-  if (activeRun > 0) {
-    throw conflict("Wait for active backup or maintenance runs to finish before removing a pool member.");
-  }
-  const packs = await prisma.backupPack.count({ where: { repositoryId: id, driveAccountId: body.driveAccountId } });
-  if (packs > 0) {
-    throw conflict(`Cannot remove this Drive from the pool while it holds ${packs} backup pack(s). Click Drain first (or downgrade vault redundancy if no spare Drive exists).`);
-  }
 
   const snaps = await prisma.backupSnapshot.findMany({
     where: { repositoryId: id, status: { in: ["COMPLETE", "DEGRADED"] } },
     select: { manifestDriveIds: true },
   });
   const manifestRefCount = snaps.filter(
-    (s) => Array.isArray(s.manifestDriveIds) && (s.manifestDriveIds as unknown[]).includes(body.driveAccountId)
+    (s) => Array.isArray(s.manifestDriveIds) && (s.manifestDriveIds as unknown[]).includes(targetAccountId)
   ).length;
-
-  await prisma.backupPoolMember.deleteMany({ where: { repositoryId: id, driveAccountId: body.driveAccountId } });
   const manifestWarning =
     manifestRefCount > 0
       ? `Removed from pool. Note: ${manifestRefCount} snapshot manifest copy/copies were stored on this Drive — run a backup soon to refresh manifest quorum across your remaining Drives.`

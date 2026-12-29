@@ -52,7 +52,7 @@ export function Dialog({
   onBeforeCloseRef.current = onBeforeClose;
 
   const stackTokenRef = useRef<symbol | null>(null);
-  const [stackDepth, setStackDepth] = useState(0);
+  const [stackDepth, setStackDepth] = useState(() => (open ? dialogStack.length : 0));
 
   const requestClose = async () => {
     if (onBeforeCloseRef.current) {
@@ -140,14 +140,14 @@ export function Dialog({
         className={cn(
           "bg-[hsl(var(--card))] border border-[hsl(var(--border))] shadow-2xl w-full overflow-hidden animate-in-pop outline-none flex flex-col",
           full
-            ? "max-w-[92vw] h-[100dvh] sm:h-[88vh] rounded-none sm:rounded-2xl max-h-[100dvh] sm:max-h-[88vh]"
+            ? "max-w-full sm:max-w-[92vw] h-[100dvh] sm:h-[88vh] rounded-none sm:rounded-2xl max-h-[100dvh] sm:max-h-[88vh]"
             : wide
               ? "max-w-2xl rounded-xl max-h-[90vh]"
               : "max-w-md rounded-xl max-h-[90vh]"
         )}
       >
         {title !== undefined && (
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b shrink-0">
+          <div className={cn("flex items-center justify-between gap-3 px-5 py-3.5 border-b shrink-0", full && "pt-[max(0.875rem,env(safe-area-inset-top))]")}>
             <h2 id={titleId} className="text-base font-semibold truncate text-[hsl(var(--foreground))]">
               {title}
             </h2>
@@ -159,7 +159,7 @@ export function Dialog({
           </div>
         )}
         <div className={cn("overflow-y-auto", full ? "px-4 sm:px-6 py-4 flex-1 min-h-0" : "px-5 py-4")}>{children}</div>
-        {footer && <div className="px-5 py-3 border-t flex justify-end gap-2 bg-[hsl(var(--muted)/0.4)] shrink-0">{footer}</div>}
+        {footer && <div className={cn("px-5 py-3 border-t flex justify-end gap-2 bg-[hsl(var(--muted)/0.4)] shrink-0", full && "pb-[max(0.75rem,env(safe-area-inset-bottom))]")}>{footer}</div>}
       </div>
     </div>,
     document.body

@@ -53,8 +53,8 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
         entries: [
           { term: "None (1×)", badge: "1+ Drive", summary: "Single encrypted copy per pack. Maximum usable capacity (100%). If a Drive is lost, packs stored on that Drive cannot be recovered." },
           { term: "Mirror 2×", badge: "2+ Drives", summary: "Uploads two identical copies to two distinct Google Drives (50% efficiency). Survives losing any 1 Drive." },
-          { term: "XOR Parity (k+1)", badge: "k+1 Drives", summary: "Stripes k data packs with 1 XOR parity shard across k+1 distinct Drives (e.g. 4+1 = 80% efficiency). Survives losing any 1 Drive per stripe." },
-          { term: "Reed-Solomon (k+m)", badge: "k+m Drives", summary: "Systematic Cauchy erasure coding across k+m distinct Drives. Survives losing any m simultaneous Drives per stripe (data or parity)." },
+          { term: "XOR Parity (k+1)", badge: "min 2 · full k+1", summary: "Stripes k data packs with 1 XOR parity shard across k+1 distinct Drives (e.g. 4+1 = 80% efficiency). Full stripes use k+1 Drives; degraded smaller stripes require at least 2 Drives. Survives losing any 1 Drive per stripe." },
+          { term: "Reed-Solomon (k+m)", badge: "min 1+m · full k+m", summary: "Systematic Cauchy erasure coding across k+m distinct Drives. Full stripes use k+m Drives; degraded smaller stripes require at least 1+m Drives. Survives losing any m simultaneous Drives per stripe (data or parity)." },
         ],
       },
       {
@@ -75,7 +75,8 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
           { term: "Offline", badge: "Manual", summary: "Temporarily paused from receiving new writes. Existing packs stay readable for restores. Switching below minimum Drives triggers a warning." },
           { term: "Draining", badge: "Automatic", summary: "Managed automatically while a Drain job runs — you don't toggle this manually. Reverts to Active or Offline automatically when draining ends, fails, or cancels." },
           { term: "Policy Priority (optional)", badge: "Queue", summary: "Default is 0 (Normal). Higher-priority policies run ahead of lower-priority ones when multiple scheduled backups wait in the queue. Restores and Drains always jump ahead." },
-          { term: "Global Reserve & Cap", badge: "Multi-Vault", summary: "When multiple Vaults share the same Google account, max backup % and GB caps are enforced across ALL Vaults combined, leaving Gmail/Photos space untouched." },
+          { term: "Global Reserve & Cap", badge: "Multi-Vault", summary: "When multiple Vaults share the same Google account, keep-free GB, max backup GB, and max backup % caps are enforced across ALL Vaults combined (strictest setting wins), leaving Gmail/Photos space untouched." },
+          { term: "No-Change Backup Skip", badge: "Clean", summary: "If a manual or scheduled policy run detects zero added, modified, or deleted files since the last snapshot, Loom skips creating a snapshot or run entry and posts a notification instead." },
           { term: "3 Restore Targets", badge: "Restore", summary: "1) Local SSD (default, SHA-256 verified, replaced files go to Trash). 2) Google Drive (streams decrypted files directly into a chosen Drive folder, with optional unchecked .lmenc re-encryption). 3) This Device (direct stream for 1 file or streaming ZIP64 for folders)." },
         ],
       },
@@ -144,6 +145,7 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
     id: "files",
     title: "Local Files Guide",
     subtitle: "Keyboard shortcuts, safe deletes, media playback, and upload resilience.",
+    docPath: "https://github.com/KaveeshKrishna/loom/blob/main/docs/USING.md",
     sections: [
       {
         id: "basics",
@@ -157,11 +159,79 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
       },
     ],
   },
+  health: {
+    id: "health",
+    title: "System Health Guide",
+    subtitle: "Monitor disk headroom, background workers, transcoding cache, and mount status.",
+    docPath: "https://github.com/KaveeshKrishna/loom/blob/main/docs/TROUBLESHOOTING.md",
+    sections: [
+      {
+        id: "metrics",
+        title: "Health Checks",
+        entries: [
+          { term: "Media Drive Status", summary: "Shows whether the local storage drive is mounted and healthy. If it appears empty while files are indexed, writes and backups pause automatically." },
+          { term: "Scanner & Jobs", summary: "Shows active thumbnail/transcode workers and queued LoomVault backup runs." },
+        ],
+      },
+    ],
+  },
+  devices: {
+    id: "devices",
+    title: "Connected Devices Guide",
+    subtitle: "Pair and manage Loom for Windows and Loom for Android devices.",
+    docPath: "https://github.com/KaveeshKrishna/loom/blob/main/docs/APPS.md",
+    sections: [
+      {
+        id: "pairing",
+        title: "Device Pairing & Tokens",
+        entries: [
+          { term: "Pair a Device", summary: "Approve pairing requests from Loom for Windows or Loom for Android to grant background resumable transfers." },
+          { term: "Revoke Device", summary: "Immediately invalidates that device's API token so it can no longer access your Loom server." },
+        ],
+      },
+    ],
+  },
+  trash: {
+    id: "trash",
+    title: "Trash Guide",
+    subtitle: "Recover recently deleted or restore-replaced files before permanent removal.",
+    docPath: "https://github.com/KaveeshKrishna/loom/blob/main/docs/USING.md",
+    sections: [
+      {
+        id: "recovery",
+        title: "Restoring & Emptying",
+        entries: [
+          { term: "Restore", summary: "Moves the selected file or folder back to its original path on the local SSD." },
+          { term: "Delete Forever", summary: "Permanently deletes files from disk and frees SSD space immediately." },
+        ],
+      },
+    ],
+  },
+  shared: {
+    id: "shared",
+    title: "Shared Links Guide",
+    subtitle: "Manage public share links, expiration dates, and optional passwords.",
+    docPath: "https://github.com/KaveeshKrishna/loom/blob/main/docs/USING.md",
+    sections: [
+      {
+        id: "links",
+        title: "Share Link Controls",
+        entries: [
+          { term: "Expiring Links", summary: "Set optional expiry times or download permissions on any shared link." },
+          { term: "Revoke Link", summary: "Stops public access immediately without deleting or moving the original file." },
+        ],
+      },
+    ],
+  },
 };
 
 export function resolveHelpGuideForPath(pathname: string): PageHelpGuide {
   if (pathname.startsWith("/backups")) return HELP_GUIDES.backups;
   if (pathname.startsWith("/drive")) return HELP_GUIDES.gdrive;
   if (pathname.startsWith("/settings")) return HELP_GUIDES.settings;
+  if (pathname.startsWith("/health")) return HELP_GUIDES.health;
+  if (pathname.startsWith("/devices")) return HELP_GUIDES.devices;
+  if (pathname.startsWith("/trash")) return HELP_GUIDES.trash;
+  if (pathname.startsWith("/shared")) return HELP_GUIDES.shared;
   return HELP_GUIDES.files;
 }

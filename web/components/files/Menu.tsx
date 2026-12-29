@@ -121,16 +121,18 @@ export function Menu({
         return (
           <div key={i}>
             {item.separatorBefore && <div className="my-1 border-t" />}
-            {item.href ? (
-              <a role="menuitem" href={item.href} download={item.download} className={cls} onClick={onClose} aria-disabled={item.disabled}>
+            {item.href && !item.disabled ? (
+              <a role="menuitem" href={item.href} download={item.download} className={cls} onClick={onClose}>
                 {inner}
               </a>
             ) : (
               <button
                 role="menuitem"
                 className={cls}
+                disabled={item.disabled}
                 aria-disabled={item.disabled}
                 onClick={() => {
+                  if (item.disabled) return;
                   onClose();
                   item.onClick?.();
                 }}

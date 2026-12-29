@@ -131,7 +131,11 @@ export function selectDistinctAccounts(
   if (strategy === "SEQUENTIAL") {
     scored.sort((a, b) => b.c.priority - a.c.priority || a.c.label.localeCompare(b.c.label));
   } else if (strategy === "BALANCED") {
-    scored.sort((a, b) => cmpBig(a.c.usedByBackupBytes, b.c.usedByBackupBytes) || cmpBig(b.hr.availableBytes, a.hr.availableBytes));
+    scored.sort(
+      (a, b) =>
+        cmpBig(a.c.globalUsedByBackupBytes ?? a.c.usedByBackupBytes, b.c.globalUsedByBackupBytes ?? b.c.usedByBackupBytes) ||
+        cmpBig(b.hr.availableBytes, a.hr.availableBytes)
+    );
   } else {
     // WEIGHTED_HEADROOM: pick accounts with most remaining budget above reserve first.
     scored.sort((a, b) => cmpBig(b.hr.availableBytes, a.hr.availableBytes) || b.c.priority - a.c.priority);

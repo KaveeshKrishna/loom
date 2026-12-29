@@ -11,7 +11,7 @@ const DRIVE_API = process.env.LOOM_GDRIVE_API_BASE?.replace(/\/+$/, "") || "http
 const DRIVE_UPLOAD_API = process.env.LOOM_GDRIVE_UPLOAD_BASE?.replace(/\/+$/, "") || "https://www.googleapis.com/upload/drive/v3";
 const OAUTH_TOKEN_URL = process.env.LOOM_GDRIVE_TOKEN_URL || "https://oauth2.googleapis.com/token";
 const ALLOW_TEST_HOSTS = process.env.LOOM_GDRIVE_ALLOW_TEST_HOSTS === "1";
-const USER_AGENT = "LoomVault/3.3.0";
+const USER_AGENT = "LoomVault/3.3.1";
 const DAY_MS = 86_400_000;
 const CHUNK_ALIGN = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB)
 
@@ -137,18 +137,18 @@ async function gdFetch(accountId: string, url: string, init: RequestInit = {}, r
   let refreshed = false;
   const maxAttempts = retry ? 5 : 1;
 
+  let hasAuth = true;
+  let curHeadersInit = init.headers;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${token}`);
+    const headers = new Headers(curHeadersInit);
+    if (hasAuth) headers.set("Authorization", `Bearer ${token}`);
     headers.set("User-Agent", USER_AGENT);
     const res = await fetch(url, { ...init, headers, redirect: "manual" });
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
       const next = new URL(res.headers.get("location")!, url).toString();
       if (!isAllowedHost(next)) throw new Error("Blocked non-Google redirect");
       if (new URL(next).origin !== new URL(url).origin) {
-        const nextHeaders = new Headers(init.headers);
-        nextHeaders.set("User-Agent", USER_AGENT);
-        return fetch(next, { ...init, headers: nextHeaders, redirect: "manual" });
+        hasAuth = false;
       }
       url = next;
       continue;
@@ -170,7 +170,7 @@ async function gdFetch(accountId: string, url: string, init: RequestInit = {}, r
 }
 
 function escQ(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/[\r\n\0]/g, " ");
 }
 
 export async function refreshQuota(accountId: string): Promise<{ limit: bigint | null; usage: bigint }> {
@@ -204,10 +204,11 @@ export async function refreshQuota(accountId: string): Promise<{ limit: bigint |
 export async function ensureDriveFolder(accountId: string, parentId: string, name: string): Promise<string> {
   const q = encodeURIComponent(`'${escQ(parentId)}' in parents and name = '${escQ(name)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
   const list = await gdFetch(accountId, `${DRIVE_API}/files?q=${q}&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)&pageSize=5`);
-  if (list.ok) {
-    const d = (await list.json()) as { files?: { id: string }[] };
-    if (d.files?.[0]?.id) return d.files[0].id;
+  if (!list.ok) {
+    throw new Error(`Failed to list folder ${name} (${list.status})`);
   }
+  const d = (await list.json()) as { files?: { id: string }[] };
+  if (d.files?.[0]?.id) return d.files[0].id;
   const create = await gdFetch(accountId, `${DRIVE_API}/files?supportsAllDrives=true&fields=id`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -242,6 +243,7 @@ export async function uploadPackBuffer(
   if (!sessionUri || !isAllowedHost(sessionUri)) throw new Error("Invalid resumable upload URI");
 
   let offset = 0;
+  let zeroProgressTries = 0;
   let uploadedFile: { id: string; md5Checksum?: string; size?: string } | null = null;
   try {
     while (offset < data.length || data.length === 0) {
@@ -261,7 +263,16 @@ export async function uploadPackBuffer(
       if (res.status !== 308) throw new Error(`Pack upload failed (${res.status})`);
       const range = res.headers.get("range");
       const m = range ? /^bytes=0-(\d+)$/.exec(range.trim()) : null;
-      offset = m ? Number(m[1]) + 1 : offset + take;
+      const nextOffset = m ? Number(m[1]) + 1 : 0;
+      if (nextOffset <= offset) {
+        zeroProgressTries++;
+        if (zeroProgressTries >= 5) throw new Error("Pack upload stalled (no forward progress after 5 retries)");
+        offset = nextOffset;
+        await sleep(500 * zeroProgressTries);
+        continue;
+      }
+      zeroProgressTries = 0;
+      offset = nextOffset;
       if (bandwidthBps > 0 && take > 0) {
         const expectedMs = (take / bandwidthBps) * 1000;
         const elapsed = Date.now() - t0;
@@ -396,7 +407,8 @@ export async function putDriveResumableChunk(
   if (res.status === 308) {
     const range = res.headers.get("range");
     const m = range ? /^bytes=0-(\d+)$/.exec(range.trim()) : null;
-    const nextOffset = m ? Number(m[1]) + 1 : offset + data.length;
+    // Per Google Drive resumable upload protocol, a 308 without Range means 0 bytes committed.
+    const nextOffset = m ? Number(m[1]) + 1 : 0;
     const delta = BigInt(Math.max(0, nextOffset - offset));
     if (delta > BigInt(0)) {
       const now = new Date();

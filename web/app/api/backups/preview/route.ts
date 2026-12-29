@@ -24,28 +24,63 @@ export const GET = route(async (req) => {
   const includePaths = Array.isArray(policy.includePaths)
     ? policy.includePaths.filter((x): x is string => typeof x === "string").map((s) => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean)
     : [];
-  const fileWhere =
-    policy.scopeMode === "SELECTED_FOLDERS" && includePaths.length > 0
-      ? {
-          inTrash: false,
-          type: "FILE" as const,
-          OR: includePaths.flatMap((p) => [{ relativePath: p }, { relativePath: { startsWith: p + "/" } }]),
-        }
-      : { inTrash: false, type: "FILE" as const };
-  const [agg, prevSnap] = await Promise.all([
-    prisma.fileNode.aggregate({ where: fileWhere, _count: { _all: true }, _sum: { size: true } }),
-    prisma.backupSnapshot.findFirst({
-      where: { policyId: policy.id, status: { in: ["COMPLETE", "DEGRADED"] } },
-      orderBy: { createdAt: "desc" },
-      select: { rawBytes: true, fileCount: true },
-    }),
-  ]);
-  const estimatedRawBytes = agg._sum.size ?? BigInt(0);
+  const excludePatterns = Array.isArray(policy.excludePatterns)
+    ? policy.excludePatterns.filter((x): x is string => typeof x === "string")
+    : [];
+  let fileCount = 0;
+  let estimatedRawBytes = BigInt(0);
+  if (policy.scopeMode === "SELECTED_FOLDERS" && includePaths.length === 0) {
+    fileCount = 0;
+    estimatedRawBytes = BigInt(0);
+  } else if (excludePatterns.length === 0) {
+    const fileWhere =
+      policy.scopeMode === "SELECTED_FOLDERS"
+        ? {
+            inTrash: false,
+            type: "FILE" as const,
+            OR: includePaths.flatMap((p) => [{ relativePath: p }, { relativePath: { startsWith: p + "/" } }]),
+          }
+        : { inTrash: false, type: "FILE" as const };
+    const agg = await prisma.fileNode.aggregate({ where: fileWhere, _count: { _all: true }, _sum: { size: true } });
+    fileCount = agg._count._all;
+    estimatedRawBytes = agg._sum.size ?? BigInt(0);
+  } else {
+    const fileWhere =
+      policy.scopeMode === "SELECTED_FOLDERS"
+        ? {
+            inTrash: false,
+            type: "FILE" as const,
+            OR: includePaths.flatMap((p) => [{ relativePath: p }, { relativePath: { startsWith: p + "/" } }]),
+          }
+        : { inTrash: false, type: "FILE" as const };
+    let cursor: string | undefined;
+    while (true) {
+      const batch = await prisma.fileNode.findMany({
+        where: fileWhere,
+        select: { id: true, relativePath: true, size: true },
+        orderBy: { id: "asc" },
+        take: 1000,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+      if (batch.length === 0) break;
+      for (const f of batch) {
+        if (matchesExclude(f.relativePath, excludePatterns)) continue;
+        fileCount++;
+        estimatedRawBytes += f.size ?? BigInt(0);
+      }
+      cursor = batch[batch.length - 1].id;
+    }
+  }
+  const prevSnap = await prisma.backupSnapshot.findFirst({
+    where: { policyId: policy.id, status: { in: ["COMPLETE", "DEGRADED"] } },
+    orderBy: { createdAt: "desc" },
+    select: { rawBytes: true, fileCount: true },
+  });
   const deltaHintBytes = prevSnap && estimatedRawBytes > prevSnap.rawBytes ? estimatedRawBytes - prevSnap.rawBytes : BigInt(0);
   return NextResponse.json(
     toJson({
       source: "postgres",
-      fileCount: agg._count._all,
+      fileCount,
       estimatedRawBytes: estimatedRawBytes.toString(),
       previousSnapshotBytes: (prevSnap?.rawBytes ?? BigInt(0)).toString(),
       estimatedDeltaBytes: deltaHintBytes.toString(),
@@ -54,6 +89,28 @@ export const GET = route(async (req) => {
 });
 
 const MAX_PREVIEW_ENTRIES = 100_000;
+
+const IGNORED_PREVIEW_NAMES = new Set([
+  "$RECYCLE.BIN",
+  "System Volume Information",
+  ".Trashes",
+  ".Spotlight-V100",
+  ".fseventsd",
+  ".TemporaryItems",
+  ".DS_Store",
+  "RECYCLER",
+  "FOUND.000",
+  ".tmp-upload",
+  ".LoomTrash",
+  "@eaDir",
+  "lost+found",
+]);
+const isIgnoredPreviewName = (name: string) =>
+  IGNORED_PREVIEW_NAMES.has(name) ||
+  name.startsWith("._") ||
+  name.startsWith(".loom-tmp-") ||
+  name.startsWith(".loom-rename-") ||
+  name.startsWith(".loom-edit-");
 
 async function walkCount(
   relDir: string,
@@ -76,7 +133,7 @@ async function walkCount(
       acc.truncated = true;
       return;
     }
-    if (e.name === ".LoomTrash" || e.name === ".tmp-upload" || e.name.startsWith(".loom-tmp-")) continue;
+    if (isIgnoredPreviewName(e.name)) continue;
     const rel = relDir ? `${relDir}/${e.name}` : e.name;
     if (matchesExclude(rel, excludePatterns)) continue;
     if (e.isSymbolicLink()) continue;

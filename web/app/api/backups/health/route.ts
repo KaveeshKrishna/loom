@@ -16,7 +16,7 @@ export const GET = route(async () => {
     prisma.backupPoolMember.findMany(),
     prisma.backupStripe.groupBy({ by: ["status"], _count: true }),
     prisma.backupSnapshot.count({ where: { status: { in: ["COMPLETE", "DEGRADED"] } } }),
-    prisma.backupRun.count({ where: { status: { in: ["PENDING", "RUNNING"] } } }),
+    prisma.backupRun.count({ where: { status: { in: ["PENDING", "RUNNING", "PAUSED"] } } }),
     getStorageMountStatus({ includeWriters: false }),
   ]);
 
@@ -46,23 +46,27 @@ export const GET = route(async () => {
     if (accMembers.length === 0) continue;
 
     const backupUsed = accMembers.reduce((s, m) => s + m.usedByBackupBytes, BigInt(0));
-    const reserve = accMembers.reduce((max, m) => (m.keepFreeBytes > max ? m.keepFreeBytes : max), BigInt(0));
+    const activeMembers = accMembers.filter((m) => m.state === "ACTIVE");
+    const reserve = (activeMembers.length > 0 ? activeMembers : accMembers).reduce(
+      (max, m) => (m.keepFreeBytes > max ? m.keepFreeBytes : max),
+      BigInt(0)
+    );
     const used = acc.quotaUsedBytes ?? BigInt(0);
     const otherUsed = used > backupUsed ? used - backupUsed : BigInt(0);
 
     totalBackupUsed += backupUsed;
     totalUsedOther += otherUsed;
-    totalReserved += reserve;
+    if (activeMembers.length > 0) totalReserved += reserve;
     if (acc.quotaLimitBytes && acc.quotaLimitBytes > BigInt(0)) {
       totalLimit += acc.quotaLimitBytes;
       // Match placer.ts headroom rules exactly (ACTIVE + CONNECTED + safety margin + maxBackupPercent/Bytes + 24h window).
-      const hasActive = accMembers.some((m) => m.state === "ACTIVE");
+      const hasActive = activeMembers.length > 0;
       if (hasActive && acc.status === "CONNECTED") {
         const winActive = acc.uploadedWindowResetAt && acc.uploadedWindowResetAt.getTime() > now;
         const dailyRem = DAILY_LIMIT > (winActive ? acc.uploadedBytes24h : BigInt(0)) ? DAILY_LIMIT - (winActive ? acc.uploadedBytes24h : BigInt(0)) : BigInt(0);
         let avail = acc.quotaLimitBytes - used - reserve - SAFETY_MARGIN;
         if (avail < BigInt(0)) avail = BigInt(0);
-        for (const m of accMembers.filter((x) => x.state === "ACTIVE")) {
+        for (const m of activeMembers) {
           if (m.maxBackupPercent !== null && m.maxBackupPercent >= 0 && m.maxBackupPercent <= 100) {
             const pctCap = (acc.quotaLimitBytes * BigInt(m.maxBackupPercent)) / BigInt(100);
             // Enforce cap globally across all Vaults sharing this Drive account.

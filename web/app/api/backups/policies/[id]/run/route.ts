@@ -15,9 +15,9 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const policy = await prisma.backupPolicy.findUnique({ where: { id } });
   if (!policy) throw notFound("Backup policy not found");
   const active = await prisma.backupRun.count({
-    where: { repositoryId: policy.repositoryId, status: { in: ["PENDING", "RUNNING"] } },
+    where: { repositoryId: policy.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
   });
-  if (active > 0) throw conflict("Another backup or maintenance run is already active for this vault.");
+  if (active > 0) throw conflict("Another backup or maintenance run is already active or paused for this vault.");
   const body = await readJson<{ note?: unknown; passphrase?: unknown }>(req).catch(() => ({} as { note?: unknown; passphrase?: unknown }));
 
   const run = await prisma.backupRun.create({

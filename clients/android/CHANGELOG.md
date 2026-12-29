@@ -1,5 +1,9 @@
 # Loom for Android: changes
 
+## 1.6.1
+
+- **Google Drive download routing, ETag resume & security hardening:** Routed single-file WebView Google Drive downloads into native **Transfers**, enabled `ETag`/`If-Range`-verified resume for Drive downloads (matching Loom `3.3.1`), strictly validated `gdrive://` IDs and re-encoded `exportMime`, replaced prefix URL checks with strict origin equality, restricted external intents to `http`/`https`, and guarded FAT/exFAT reserved filenames in `LocalFiles.kt`.
+
 ## 1.6.0
 
 - **Single-file Google Drive downloads in Transfers:** Clicking Download on a Google Drive file or Workspace export inside Loom for Android now queues directly inside the native **Transfers** manager (`gdrive://<accountId>/<fileId>`) with progress, speed limit, pause/resume (Range-aware for regular & `.lmenc` files), retry, and notification controls.

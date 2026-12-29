@@ -22,14 +22,28 @@ export function HelpGuideDialog({
 }) {
   const pathname = usePathname() || "/files";
   const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const guide = useMemo(
     () => (guideId && HELP_GUIDES[guideId] ? HELP_GUIDES[guideId] : resolveHelpGuideForPath(pathname)),
     [guideId, pathname]
   );
 
   useEffect(() => {
-    if (!open) setQuery("");
-  }, [open]);
+    if (open) {
+      setExpanded(new Set(guide.sections.slice(0, 2).map((s) => s.id)));
+    } else {
+      setQuery("");
+    }
+  }, [open, guide]);
+
+  const toggleSection = (id: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const filteredSections = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -74,6 +88,7 @@ export function HelpGuideDialog({
           )}
           <button
             type="button"
+            data-autofocus
             onClick={onClose}
             className="px-4 py-1.5 rounded-lg bg-[hsl(var(--primary))] text-white font-medium hover:opacity-90"
           >
@@ -99,33 +114,42 @@ export function HelpGuideDialog({
           {filteredSections.length === 0 ? (
             <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No matching help entries.</p>
           ) : (
-            filteredSections.map((sec, i) => (
-              <details
-                key={sec.id}
-                open={Boolean(query.trim()) || i === 0 || i === 1}
-                className="group border rounded-xl bg-[hsl(var(--background))] overflow-hidden"
-              >
-                <summary className="px-4 py-3 cursor-pointer select-none flex items-center justify-between gap-2 text-sm font-semibold hover:bg-[hsl(var(--accent)/0.5)] list-none">
-                  <span>{sec.title}</span>
-                  <ChevronDown size={15} className="text-[hsl(var(--muted-foreground))] transition-transform group-open:rotate-180 shrink-0" />
-                </summary>
-                <div className="divide-y border-t">
-                  {sec.entries.map((entry) => (
-                    <div key={entry.term} className="px-4 py-3 space-y-1 text-xs sm:text-sm">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-[hsl(var(--foreground))]">{entry.term}</span>
-                        {entry.badge && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-medium">
-                            {entry.badge}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs sm:text-[13px] text-[hsl(var(--muted-foreground))] leading-relaxed">{entry.summary}</p>
+            filteredSections.map((sec) => {
+              const isOpen = Boolean(query.trim()) || expanded.has(sec.id);
+              return (
+                <div
+                  key={sec.id}
+                  className="border rounded-xl bg-[hsl(var(--background))] overflow-hidden"
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleSection(sec.id)}
+                    className="w-full px-4 py-3 text-left flex items-center justify-between gap-2 text-sm font-semibold hover:bg-[hsl(var(--accent)/0.5)]"
+                  >
+                    <span>{sec.title}</span>
+                    <ChevronDown size={15} className={cn("text-[hsl(var(--muted-foreground))] transition-transform shrink-0", isOpen && "rotate-180")} />
+                  </button>
+                  {isOpen && (
+                    <div className="divide-y border-t">
+                      {sec.entries.map((entry) => (
+                        <div key={entry.term} className="px-4 py-3 space-y-1 text-xs sm:text-sm">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-[hsl(var(--foreground))]">{entry.term}</span>
+                            {entry.badge && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[hsl(var(--primary)/0.12)] text-[hsl(var(--primary))] font-medium">
+                                {entry.badge}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs sm:text-[13px] text-[hsl(var(--muted-foreground))] leading-relaxed">{entry.summary}</p>
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
-              </details>
-            ))
+              );
+            })
           )}
         </div>
       </div>

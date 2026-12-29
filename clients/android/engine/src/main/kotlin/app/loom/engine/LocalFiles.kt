@@ -49,7 +49,21 @@ fun skipName(name: String): Boolean {
 fun safeLocalName(name: String): String {
     var s = name.map { c -> if (c in "<>:\"/\\|?*" || c.code < 32) '_' else c }.joinToString("")
     s = s.trimEnd('.', ' ')
-    return s.ifEmpty { "_" }
+    if (s.isEmpty() || s == "." || s == "..") return "_"
+    if (Regex("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\.|$)", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+        s = "_$s"
+    }
+    if (s.toByteArray(Charsets.UTF_8).size > 240) {
+        val dot = s.lastIndexOf('.')
+        val ext = if (dot > 0 && s.length - dot <= 16) s.substring(dot) else ""
+        val stem = if (ext.isNotEmpty()) s.substring(0, dot) else s
+        var out = stem
+        while ((out + ext).toByteArray(Charsets.UTF_8).size > 240 && out.isNotEmpty()) {
+            out = out.dropLast(1)
+        }
+        s = (out + ext).ifEmpty { "_" }
+    }
+    return s
 }
 
 const val PART_SUFFIX = ".loomdownload"

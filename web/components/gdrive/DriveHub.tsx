@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -24,7 +24,9 @@ import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { FileIcon } from "@/components/files/FileIcon";
 import { DriveFolderPicker } from "./DriveFolderPicker";
 import { DriveAvatar } from "./DriveAvatar";
-import { startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
+import { HelpTriggerButton } from "@/components/help/HelpGuide";
+import { useDirChanges } from "@/lib/client/live";
+import { pollGoogleOAuthRef, readPendingOAuthRef, startGoogleOAuthFlow } from "@/lib/gdrive/client-oauth";
 
 interface DriveAccountCard {
   id: string;
@@ -88,6 +90,7 @@ export function DriveHub() {
   const [showConnect, setShowConnect] = useState(false);
   const [connectForm, setConnectForm] = useState({ label: "", color: "sky", scopeMode: "FULL" as "FULL" | "READONLY" });
   const [connecting, setConnecting] = useState(false);
+  const cancelOAuthPollRef = useRef<(() => void) | null>(null);
 
   // Creator/Owner quick share modal
   const [shareAcc, setShareAcc] = useState<DriveAccountCard | null>(null);
@@ -122,7 +125,7 @@ export function DriveHub() {
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
     const sp = new URLSearchParams(window.location.search);
     const ok = sp.get("gdSuccess");
     const err = sp.get("gdError");
@@ -134,22 +137,63 @@ export function DriveHub() {
       const qs = sp.toString();
       window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
     }
+    const pendingRef = readPendingOAuthRef();
+    if (pendingRef) {
+      setConnecting(true);
+      cancelOAuthPollRef.current = pollGoogleOAuthRef(pendingRef, {
+        onComplete: () => {
+          cancelOAuthPollRef.current = null;
+          setConnecting(false);
+          setShowConnect(false);
+          void load();
+        },
+        onError: () => {
+          cancelOAuthPollRef.current = null;
+          setConnecting(false);
+        },
+      });
+    }
+    const onRefresh = () => void load();
+    window.addEventListener("loom-refresh", onRefresh);
+    return () => {
+      window.removeEventListener("loom-refresh", onRefresh);
+      cancelOAuthPollRef.current?.();
+      cancelOAuthPollRef.current = null;
+    };
   }, [load]);
+
+  useDirChanges("__gdrive__", () => void load(), 400);
+
+  const cancelConnectWait = () => {
+    cancelOAuthPollRef.current?.();
+    cancelOAuthPollRef.current = null;
+    setConnecting(false);
+    setShowConnect(false);
+  };
 
   const startConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setConnecting(true);
     try {
-      const ok = await startGoogleOAuthFlow({
+      const res = await startGoogleOAuthFlow({
         payload: { ...connectForm, returnTo: "/drive" },
         onComplete: () => {
+          cancelOAuthPollRef.current = null;
+          setConnecting(false);
           setShowConnect(false);
           setConnectForm({ label: "", color: "sky", scopeMode: "FULL" });
           void load();
         },
+        onError: () => {
+          cancelOAuthPollRef.current = null;
+          setConnecting(false);
+        },
       });
-      if (!ok) setConnecting(false);
-      else setConnecting(false);
+      if (res.waiting && res.cancel) {
+        cancelOAuthPollRef.current = res.cancel;
+      } else if (!res.ok) {
+        setConnecting(false);
+      }
     } catch {
       setConnecting(false);
     }
@@ -233,10 +277,17 @@ export function DriveHub() {
   };
 
   const reconnect = async (acc: DriveAccountCard) => {
-    await startGoogleOAuthFlow({
+    const res = await startGoogleOAuthFlow({
       payload: { reconnectAccountId: acc.id, returnTo: "/drive" },
-      onComplete: () => void load(),
+      onComplete: () => {
+        cancelOAuthPollRef.current = null;
+        void load();
+      },
+      onError: () => {
+        cancelOAuthPollRef.current = null;
+      },
     });
+    if (res.waiting && res.cancel) cancelOAuthPollRef.current = res.cancel;
   };
 
   if (loading) {
@@ -259,6 +310,7 @@ export function DriveHub() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <HelpTriggerButton guideId="gdrive" label="Google Drive help" className="sm:hidden" />
           {caps.isOwner && (
             <>
               <Link href="/backups" className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))]">
@@ -469,9 +521,13 @@ export function DriveHub() {
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowConnect(false)} className="px-3 py-2 text-xs rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-            <button type="submit" disabled={connecting} className="px-4 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
-              {connecting && <Loader2 size={13} className="animate-spin" />} Continue to Google
+            {connecting ? (
+              <button type="button" onClick={cancelConnectWait} className="px-3 py-2 text-xs rounded-lg border hover:bg-[hsl(var(--accent))]">Cancel waiting</button>
+            ) : (
+              <button type="button" onClick={() => setShowConnect(false)} className="px-3 py-2 text-xs rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+            )}
+            <button type="submit" disabled={connecting} className="px-4 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5 disabled:opacity-70">
+              {connecting && <Loader2 size={13} className="animate-spin" />} {connecting ? "Waiting for browser…" : "Continue to Google"}
             </button>
           </div>
         </form>

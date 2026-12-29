@@ -8,6 +8,8 @@ import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, conflict, notFound } from "@/lib/http";
 import { encryptSecret } from "@/lib/gdrive/crypto";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
+import { DRIVE_FOLDER_MIME, isValidDriveId } from "@/lib/gdrive/names";
+import { getDriveFile, refreshDriveQuota } from "@/lib/gdrive/client";
 import { assertMediaWriteAllowed } from "@/lib/storage-health";
 import { notifyScanner } from "@/lib/jobs";
 
@@ -47,17 +49,41 @@ export const POST = route(async (req) => {
     const driveAccountId = typeof body.driveAccountId === "string" ? body.driveAccountId : "";
     const folderId = typeof body.folderId === "string" && body.folderId.trim() ? body.folderId.trim() : "root";
     if (!driveAccountId) throw badRequest("Select a destination Google Drive account.");
+    if (!isValidDriveId(folderId)) throw badRequest("Invalid destination Google Drive folder ID.");
     const access = await requireDrivePerm(owner, driveAccountId, "upload");
     if (access.account.status !== "CONNECTED") {
       throw conflict(`Destination Google Drive "${access.account.label}" is ${access.account.status}. Reconnect or enable it first.`);
     }
-    if (folderId !== "root") await assertInsideDriveRoot(access, folderId);
+    if (folderId !== "root") {
+      await assertInsideDriveRoot(access, folderId);
+      const destMeta = await getDriveFile(driveAccountId, folderId).catch(() => null);
+      if (!destMeta || destMeta.trashed || destMeta.mimeType !== DRIVE_FOLDER_MIME) {
+        throw badRequest("Destination folder does not exist or is trashed on Google Drive.");
+      }
+    }
 
-    // Check whether destination Drive also belongs to this Vault (warn user via response metadata).
-    const sameVaultMember = await prisma.backupPoolMember.findUnique({
+    // Block restoring directly into this repository's `.loom-backup/repo-<id>` folder.
+    const repoMemberHere = await prisma.backupPoolMember.findUnique({
       where: { repositoryId_driveAccountId: { repositoryId: snap.repositoryId, driveAccountId } },
-      select: { keepFreeBytes: true },
+      select: { driveBackupFolderId: true, keepFreeBytes: true },
     });
+    if (repoMemberHere?.driveBackupFolderId && folderId === repoMemberHere.driveBackupFolderId) {
+      throw conflict("Cannot restore directly into the Vault's internal backup folder (.loom-backup/repo-*). Pick another folder.");
+    }
+
+    // Enforce global keepFreeBytes across ALL Vaults sharing this Drive account + refresh quota.
+    const allMembersOnDrive = await prisma.backupPoolMember.findMany({
+      where: { driveAccountId },
+      select: { keepFreeBytes: true, driveBackupFolderId: true },
+    });
+    if (allMembersOnDrive.some((m) => m.driveBackupFolderId && m.driveBackupFolderId === folderId)) {
+      throw conflict("Cannot restore directly into a Vault's internal backup folder (.loom-backup/repo-*). Pick another folder.");
+    }
+    const maxKeepFree = allMembersOnDrive.reduce((mx, m) => (m.keepFreeBytes > mx ? m.keepFreeBytes : mx), BigInt(0));
+
+    const liveQuota = await refreshDriveQuota(driveAccountId).catch(() => null);
+    const quotaLimit = liveQuota ? liveQuota.limit : access.account.quotaLimitBytes;
+    const quotaUsed = liveQuota ? liveQuota.usage : (access.account.quotaUsedBytes ?? BigInt(0));
 
     const entryAgg = await prisma.backupSnapshotEntry.aggregate({
       where: {
@@ -68,19 +94,27 @@ export const POST = route(async (req) => {
       _sum: { size: true },
       _count: { _all: true },
     });
-    const estimatedBytes = entryAgg._sum.size ?? BigInt(0);
-    const keepFree = sameVaultMember?.keepFreeBytes ?? BigInt(0);
-    if (access.account.quotaLimitBytes && access.account.quotaLimitBytes > BigInt(0)) {
-      const free = access.account.quotaLimitBytes - (access.account.quotaUsedBytes ?? BigInt(0));
+    const encrypt = body.encrypt === true;
+    const lmencOverhead = encrypt ? BigInt(entryAgg._count._all) * BigInt(256 * 1024 + 4096) : BigInt(0);
+    const SAFETY_MARGIN = BigInt(128) * BigInt(1024) ** BigInt(2);
+    const DAILY_LIMIT = BigInt(750) * BigInt(1000) ** BigInt(3);
+    const estimatedBytes = (entryAgg._sum.size ?? BigInt(0)) + lmencOverhead;
+    const windowActive =
+      access.account.uploadedWindowResetAt && access.account.uploadedWindowResetAt.getTime() > Date.now();
+    const dailyUsed = windowActive ? access.account.uploadedBytes24h : BigInt(0);
+    if (dailyUsed + estimatedBytes > DAILY_LIMIT) {
+      throw conflict("This restore exceeds Google Drive's rolling 750 GB / 24h upload limit for the destination account.");
+    }
+    if (quotaLimit && quotaLimit > BigInt(0)) {
+      const free = quotaLimit - quotaUsed - SAFETY_MARGIN;
       if (free < estimatedBytes) {
-        throw conflict(`Destination Google Drive does not have enough free space (needs ~${Math.ceil(Number(estimatedBytes) / 1024 / 1024)} MiB, free ~${Math.max(0, Math.floor(Number(free) / 1024 / 1024))} MiB).`);
+        throw conflict(`Destination Google Drive does not have enough free space above the 128 MiB safety margin (needs ~${Math.ceil(Number(estimatedBytes) / 1024 / 1024)} MiB, available ~${Math.max(0, Math.floor(Number(free) / 1024 / 1024))} MiB).`);
       }
-      if (sameVaultMember && free - estimatedBytes < keepFree) {
-        throw conflict(`Restoring here would dip into this Drive's reserved Gmail free space (${Math.round(Number(keepFree) / 1024 ** 3 * 10) / 10} GB). Pick another Drive or folder.`);
+      if (allMembersOnDrive.length > 0 && free - estimatedBytes < maxKeepFree) {
+        throw conflict(`Restoring here would dip into this Drive's reserved Gmail free space (${Math.round((Number(maxKeepFree) / 1024 ** 3) * 10) / 10} GB). Pick another Drive or folder.`);
       }
     }
 
-    const encrypt = body.encrypt === true;
     const run = await prisma.backupRun.create({
       data: {
         repositoryId: snap.repositoryId,
@@ -113,7 +147,7 @@ export const POST = route(async (req) => {
       {
         runId: run.id,
         target: "GDRIVE",
-        warning: sameVaultMember ? "Note: destination Drive also stores Vault backups for this repository." : null,
+        warning: repoMemberHere ? "Note: destination Drive also stores Vault backups for this repository." : null,
       },
       { status: 202 }
     );

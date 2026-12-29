@@ -111,6 +111,7 @@ Google OAuth credentials are normally configured once in **Settings → Google D
 | `LOOM_GDRIVE_UPLOAD_CHUNK_MB` | `8` | Chunk size (MB) for resumable Drive uploads (rounded down to a multiple of 256 KiB; 1–32). |
 | `LOOM_GDRIVE_MAX_CONCURRENT` | `3` | Polite max concurrent API calls per Google Drive account (1–6). |
 | `LOOM_GDRIVE_CACHE_MAX_GB` | `10` | Max disk cache under `/cache/gdrive/` for thumbnails and HLS segments. |
+| `LOOM_MAINTENANCE_TOKEN` | unset | Optional bearer token (24+ random chars) enabling external host scripts to call `POST /api/storage/maintenance` before safely unmounting `/media`. |
 
 ## Advanced: in-container path overrides
 

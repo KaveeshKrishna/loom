@@ -804,15 +804,21 @@ impl Api {
                 None => (rest, None),
             };
             let (acc, fid) = base.split_once('/').ok_or_else(|| Error::Permanent("Invalid Google Drive download path".into()))?;
-            if acc.is_empty() || fid.is_empty() {
+            let valid_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid_id(acc) || !valid_id(fid) {
                 return Err(Error::Permanent("Invalid Google Drive download path".into()));
             }
-            let mut ep = format!("/api/gdrive/accounts/{}/files/{}/serve?download=1", q(acc), q(fid));
+            let mut ep = format!("/api/gdrive/accounts/{acc}/files/{fid}/serve?download=1");
             if let Some(raw_q) = qs {
                 for pair in raw_q.split('&') {
                     if let Some((k, v)) = pair.split_once('=') {
                         if k == "exportMime" && !v.is_empty() {
-                            ep.push_str(&format!("&exportMime={v}"));
+                            let decoded = url::form_urlencoded::parse(format!("m={v}").as_bytes())
+                                .next()
+                                .map(|(_, val)| val.into_owned())
+                                .unwrap_or_else(|| v.to_string());
+                            let enc = q(&decoded).replace('+', "%20");
+                            ep.push_str(&format!("&exportMime={enc}"));
                         }
                     }
                 }
@@ -924,7 +930,13 @@ mod tests {
             Api::download_endpoint("gdrive://acc_1/doc_3?exportMime=application%2Fpdf").unwrap(),
             "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf"
         );
+        assert_eq!(
+            Api::download_endpoint("gdrive://acc_1/doc_3?exportMime=application/pdf&x=1").unwrap(),
+            "/api/gdrive/accounts/acc_1/files/doc_3/serve?download=1&exportMime=application%2Fpdf"
+        );
         assert!(Api::download_endpoint("gdrive://badonly").is_err());
+        assert!(Api::download_endpoint("gdrive://../admin/files").is_err());
+        assert!(Api::download_endpoint("gdrive://acc_1/a/b").is_err());
     }
 }
 

@@ -134,13 +134,18 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     const onDownloadClick = (e: MouseEvent) => {
       if (e.defaultPrevented || e.button !== 0) return;
       const a = (e.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
-      if (!a) return;
+      if (!a || a.dataset.loomBrowser != null) return;
       try {
         const u = new URL(a.href, window.location.href);
         if (u.origin !== window.location.origin) return;
         if (!/^\/api\/gdrive\/accounts\/[^/]+\/files\/[^/]+\/serve$/.test(u.pathname)) return;
         if (u.searchParams.get("download") !== "1") return;
-        toast.info("Starting Google Drive download… (first byte waits for OAuth & decryption)");
+        const isExport = u.searchParams.has("exportMime");
+        toast.info(
+          isExport
+            ? "Preparing Google Workspace export download…"
+            : "Starting Google Drive download… (first byte waits for Google Drive)"
+        );
       } catch {
         /* ignore malformed href */
       }
@@ -519,7 +524,7 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     <DriveActivityCtx.Provider value={{ uploads, jobs, enqueueDriveUploads, pauseAll, resumeAll, togglePause, retry, cancelBatch, clearDone }}>
       {children}
       {visible && (
-        <div className="fixed bottom-[max(5.5rem,calc(env(safe-area-inset-bottom)+4.5rem))] md:bottom-6 right-4 md:right-6 z-50 w-80 max-w-[calc(100vw-2rem)] bg-[hsl(var(--card))] border rounded-2xl shadow-2xl overflow-hidden text-xs">
+        <div className="fixed bottom-[max(8.5rem,calc(env(safe-area-inset-bottom)+7.5rem))] md:bottom-6 right-4 md:right-6 z-40 w-80 max-w-[calc(100vw-2rem)] bg-[hsl(var(--card))] border rounded-2xl shadow-2xl overflow-hidden text-xs">
           <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b bg-[hsl(var(--accent)/0.4)]">
             <button onClick={() => setCollapsed((v) => !v)} className="flex items-center gap-1.5 font-semibold min-w-0 flex-1 text-left">
               {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
@@ -529,13 +534,23 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
             </button>
             <div className="flex items-center gap-1 shrink-0">
               {activeUploads.length > 0 && (
-                <button onClick={pauseAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause all"><Pause size={12} /></button>
+                <button onClick={pauseAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause all" aria-label="Pause all"><Pause size={12} /></button>
               )}
               {pausedUploads.length > 0 && (
-                <button onClick={resumeAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume all"><Play size={12} /></button>
+                <button onClick={resumeAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume all" aria-label="Resume all"><Play size={12} /></button>
               )}
-              {activeBatchIds.length > 0 && (
-                <button onClick={() => void cancelBatch(activeBatchIds[0])} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel / Wipe batch"><Trash2 size={12} /></button>
+              {activeBatchIds.length === 1 && (
+                <button onClick={() => void cancelBatch(activeBatchIds[0])} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel / Wipe batch" aria-label="Cancel and wipe batch"><Trash2 size={12} /></button>
+              )}
+              {activeBatchIds.length > 1 && (
+                <button
+                  onClick={() => void Promise.all(activeBatchIds.map((bid) => cancelBatch(bid)))}
+                  className="p-1 rounded text-rose-500 hover:bg-rose-500/10"
+                  title="Cancel all active batches"
+                  aria-label="Cancel all active batches"
+                >
+                  <Trash2 size={12} />
+                </button>
               )}
               <button onClick={clearDone} className="text-[10px] text-[hsl(var(--muted-foreground))] hover:underline px-1">Clear</button>
             </div>
@@ -587,7 +602,10 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
                           <button onClick={() => togglePause(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={11} /></button>
                         )}
                         {u.status === "error" && (
-                          <button onClick={() => retry(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Retry"><RotateCcw size={11} /></button>
+                          <button onClick={() => retry(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Retry" aria-label="Retry"><RotateCcw size={11} /></button>
+                        )}
+                        {u.status !== "done" && u.status !== "skipped" && (
+                          <button onClick={() => void cancelBatch(u.batchId)} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel this upload batch" aria-label="Cancel upload batch"><X size={11} /></button>
                         )}
                         <span className="text-[10px] tabular-nums text-[hsl(var(--muted-foreground))]">
                           {u.status === "waiting_offline" ? "Offline" : u.status === "paused" ? "Paused" : u.status === "error" ? "Failed" : u.status === "skipped" ? "Skipped" : `${u.pct}%`}

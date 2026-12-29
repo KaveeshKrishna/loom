@@ -44,6 +44,9 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
         select: { repository: { select: { name: true } } },
       });
       if (memberships.length > 0) {
+        if (user.role !== "OWNER") {
+          throw conflict("This Google Drive is currently part of an Owner backup vault pool and cannot be paused.");
+        }
         const names = memberships.map((m) => m.repository.name).join(", ");
         warning = `This Google Drive belongs to backup vault(s): ${names}. Scheduled backups and restores touching its packs will pause until re-enabled.`;
       }
@@ -80,6 +83,10 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
   if (packCount > 0 && force && user.role !== "OWNER") {
     throw conflict("Only the Owner can force-remove a Drive account holding backup packs.");
   }
+  // Check pool force-detach authorization BEFORE stopping active streams/transfers/sessions!
+  if (poolCount > 0 && force && user.role !== "OWNER") {
+    throw conflict("Only the Owner can remove a Drive account from a backup pool.");
+  }
 
   stopDriveHlsForAccount(id);
   abortDriveTransfersForAccount(id);
@@ -103,11 +110,6 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
       }
     }
     if (uri) await abortResumableUpload(id, uri).catch(() => {});
-  }
-
-  // Only allow the Owner to force-detach a Drive from backup pools (even when packCount === 0).
-  if (poolCount > 0 && force && user.role !== "OWNER") {
-    throw conflict("Only the Owner can remove a Drive account from a backup pool.");
   }
 
   await prisma.$transaction(async (tx) => {
