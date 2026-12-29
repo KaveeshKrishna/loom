@@ -95,7 +95,8 @@ export function DriveHub() {
   // Creator/Owner quick share modal
   const [shareAcc, setShareAcc] = useState<DriveAccountCard | null>(null);
   const [shareEligible, setShareEligible] = useState<{ id: string; name: string; email: string }[]>([]);
-  const [shareGrants, setShareGrants] = useState<{ id: string; userId: string; rootFolderName: string | null; user: { name: string; email: string }; canView: boolean; canDownload: boolean; canUpload: boolean; canEdit: boolean; canDelete: boolean; canTransfer: boolean }[]>([]);
+  const [shareGrants, setShareGrants] = useState<{ id: string; userId: string; rootFolderId?: string | null; rootFolderName: string | null; user: { name: string; email: string }; canView: boolean; canDownload: boolean; canUpload: boolean; canEdit: boolean; canDelete: boolean; canTransfer: boolean }[]>([]);
+  const [shareBusy, setShareBusy] = useState(false);
   const [shareTargetId, setShareTargetId] = useState("");
   const [shareDraft, setShareDraft] = useState({ canView: true, canDownload: true, canUpload: false, canEdit: false, canDelete: false, canTransfer: false, rootFolderId: null as string | null, rootFolderName: null as string | null });
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -238,28 +239,46 @@ export function DriveHub() {
   };
 
   const saveShare = async () => {
-    if (!shareAcc || !shareTargetId) return;
-    const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId: shareTargetId, ...shareDraft }),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) toast.error(d.error ?? "Could not share Drive");
-    else {
-      toast.success("Sharing updated");
-      openShare(shareAcc);
+    if (!shareAcc || !shareTargetId || shareBusy) return;
+    setShareBusy(true);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: shareTargetId, ...shareDraft }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) toast.error(d.error ?? "Could not share Drive");
+      else {
+        toast.success("Sharing updated");
+        await openShare(shareAcc);
+      }
+    } catch {
+      toast.error("Network error updating sharing");
+    } finally {
+      setShareBusy(false);
     }
   };
 
   const removeShare = async (userId: string) => {
-    if (!shareAcc) return;
-    const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId }),
-    });
-    if (res.ok) openShare(shareAcc);
+    if (!shareAcc || shareBusy) return;
+    setShareBusy(true);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${shareAcc.id}/permissions`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId }),
+      });
+      if (res.ok) await openShare(shareAcc);
+      else {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error ?? "Could not remove share");
+      }
+    } catch {
+      toast.error("Network error removing share");
+    } finally {
+      setShareBusy(false);
+    }
   };
 
   const disconnect = async (acc: DriveAccountCard) => {
@@ -270,10 +289,14 @@ export function DriveHub() {
       danger: true,
     });
     if (!ok) return;
-    const res = await fetch(`/api/gdrive/accounts/${acc.id}`, { method: "DELETE" });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) toast.error(d.error ?? "Could not disconnect");
-    else load();
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${acc.id}`, { method: "DELETE" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) toast.error(d.error ?? "Could not disconnect");
+      else await load();
+    } catch {
+      toast.error("Network error disconnecting Drive");
+    }
   };
 
   const reconnect = async (acc: DriveAccountCard) => {
@@ -294,6 +317,16 @@ export function DriveHub() {
     return (
       <div className="flex justify-center py-20">
         <Loader2 size={24} className="animate-spin text-[hsl(var(--muted-foreground))]" />
+      </div>
+    );
+  }
+
+  if (!caps.isOwner && !caps.canAccessGoogleDrive && !caps.canAddGoogleDrive && accounts.length === 0) {
+    return (
+      <div className="max-w-lg mx-auto my-20 p-6 border rounded-2xl bg-[hsl(var(--card))] text-center space-y-2">
+        <Cloud size={32} className="mx-auto text-[hsl(var(--muted-foreground))]" />
+        <p className="font-semibold">Google Drive access is disabled</p>
+        <p className="text-xs text-[hsl(var(--muted-foreground))]">Ask the server Owner if you need access to Google Drive accounts.</p>
       </div>
     );
   }
@@ -566,7 +599,7 @@ export function DriveHub() {
                       canEdit: existing.canEdit,
                       canDelete: existing.canDelete,
                       canTransfer: existing.canTransfer,
-                      rootFolderId: null,
+                      rootFolderId: existing.rootFolderId ?? null,
                       rootFolderName: existing.rootFolderName,
                     });
                   } else {
@@ -601,7 +634,7 @@ export function DriveHub() {
                   <button type="button" onClick={() => setPickingFolder(true)} className="w-full py-1.5 text-xs border rounded-lg hover:bg-[hsl(var(--accent))]">
                     {shareDraft.rootFolderName ? `Restricted to: ${shareDraft.rootFolderName}` : "Scope to specific folder (optional)"}
                   </button>
-                  <button onClick={saveShare} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg">Save Share</button>
+                  <button onClick={() => void saveShare()} disabled={shareBusy} className="w-full py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50">{shareBusy ? "Saving…" : "Save Share"}</button>
                 </>
               )}
             </div>

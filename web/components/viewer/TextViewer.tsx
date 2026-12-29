@@ -64,6 +64,11 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [touchFont, setTouchFont] = useState(false);
+  useEffect(() => {
+    setTouchFont(window.matchMedia("(pointer: coarse)").matches);
+  }, []);
   const [lang, setLang] = useState<Extension | null>(null);
   const [mode, setMode] = useState<"preview" | "source">(isMarkdown(name) ? "preview" : "source");
   const dark = useIsDark();
@@ -112,7 +117,8 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
 
   const save = useCallback(
     async (force = false) => {
-      if (saving) return;
+      if (savingRef.current) return;
+      savingRef.current = true;
       setSaving(true);
       try {
         const r = await api<{ version: string }>(saveUrl ?? "/api/files/content", {
@@ -126,24 +132,26 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
       } catch (e) {
         if (e instanceof ApiError && e.status === 409) {
           const overwrite = await dialogs.confirm({
-            title: "This file changed on disk",
-            message:
-              "Someone (or something) changed this file after you opened it.\n\nOverwrite it with your version? Their version will be kept in Trash, so nothing is lost. Choose Cancel to keep editing and copy your changes elsewhere first.",
+            title: isRemote ? "This file changed on Google Drive" : "This file changed on disk",
+            message: isRemote
+              ? "Someone (or something) changed this file on Google Drive after you opened it.\n\nOverwrite it with your version? Choose Cancel to keep editing and copy your changes elsewhere first."
+              : "Someone (or something) changed this file after you opened it.\n\nOverwrite it with your version? Their version will be kept in Trash, so nothing is lost. Choose Cancel to keep editing and copy your changes elsewhere first.",
             confirmLabel: "Overwrite",
             danger: true,
           });
           if (overwrite) {
-            setSaving(false);
-            return save(true);
+            savingRef.current = false;
+            return await save(true);
           }
         } else {
           toast.error((e as Error).message);
         }
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
-    [saving, relativePath, content, version, saveUrl, isRemote]
+    [relativePath, content, version, saveUrl, isRemote]
   );
   saveRef.current = () => save();
 
@@ -244,7 +252,7 @@ export default function TextViewer({ relativePath, name, startEditing, onDirtyCh
             extensions={extensions}
             basicSetup={{ foldGutter: true, highlightActiveLine: editing, autocompletion: false }}
             height="100%"
-            style={{ height: "100%", fontSize: 13 }}
+            style={{ height: "100%", fontSize: touchFont ? 16 : 13 }}
           />
         )}
       </div>

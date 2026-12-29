@@ -70,6 +70,7 @@ services:
     mem_limit: ${LOOM_SCANNER_MEM_LIMIT:-1200m}
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID"]
     pids_limit: 256
     logging: *default-logging
     env_file:

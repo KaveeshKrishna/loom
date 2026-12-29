@@ -10,11 +10,15 @@ import { useEffect } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { useLiveStatus } from "@/lib/client/live";
 import { useUpload } from "./UploadContext";
+import { useDriveActivity } from "@/components/gdrive/DriveActivityContext";
 
 export function ConnectionBanner() {
   const { lost, updated } = useLiveStatus();
   const { uploads } = useUpload();
-  const busy = uploads.some((u) => u.status === "uploading" || u.status === "pending" || u.status === "finalizing");
+  const { uploads: driveUploads } = useDriveActivity();
+  const busy =
+    uploads.some((u) => u.status === "uploading" || u.status === "pending" || u.status === "finalizing") ||
+    driveUploads.some((u) => u.status === "uploading" || u.status === "queued" || u.status === "waiting_offline");
 
   useEffect(() => {
     if (updated && !busy) window.location.reload();

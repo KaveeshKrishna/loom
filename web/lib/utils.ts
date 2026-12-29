@@ -36,6 +36,20 @@ export function formatRelative(date: Date | string | null): string {
   return formatDate(date);
 }
 
+/** Exact human-readable elapsed duration: "0.8s", "14.2s", "3m 12s", "1h 04m 09s". */
+export function formatDurationMs(ms: number | string | bigint | null | undefined): string {
+  const n = typeof ms === "number" ? ms : Number(ms ?? NaN);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1000) return `${(n / 1000).toFixed(1)}s`;
+  if (n < 60_000) return `${(n / 1000).toFixed(1)}s`;
+  const totalSec = Math.floor(n / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
 export function getFileCategory(
   mimeType: string | null,
   filename?: string

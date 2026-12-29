@@ -17,7 +17,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useUpload, type UploadEntry } from "./UploadContext";
-import { formatBytes } from "@/lib/utils";
+import { formatBytes, formatDurationMs } from "@/lib/utils";
 import { filesHref, parentOf } from "@/lib/client/api";
 import { Upload, X, CheckCircle2, AlertCircle, Loader2, ChevronDown, ChevronUp, Minimize2, RotateCcw, Sparkles, Pause, Play, Wifi } from "lucide-react";
 import { openNativeWindow, useNativeTransfers, type NativeTransfers } from "@/lib/client/native";
@@ -107,7 +107,7 @@ function NativeTransfersPill({ t }: { t: NativeTransfers }) {
   return (
     <button
       onClick={() => openNativeWindow("transfers")}
-      className="fixed bottom-24 md:bottom-6 right-4 md:right-6 z-50 flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))] tabular-nums"
+      className="pointer-events-auto flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))] tabular-nums"
       aria-label="Show transfers"
     >
       {busy ? (
@@ -143,7 +143,7 @@ export function UploadWidget() {
       return (
         <button
           onClick={() => setVisible(true)}
-          className="fixed bottom-24 md:bottom-6 right-4 md:right-6 z-50 flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))]"
+          className="pointer-events-auto flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))]"
           aria-label="Show unfinished uploads"
         >
           <AlertCircle size={15} className="text-amber-500" />
@@ -153,7 +153,7 @@ export function UploadWidget() {
     }
     return (
       <div
-        className="fixed bottom-24 md:bottom-6 right-2 left-2 sm:left-auto sm:right-6 z-50 sm:w-96 rounded-xl shadow-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
+        className="pointer-events-auto w-[min(24rem,calc(100vw-2rem))] rounded-xl shadow-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
         role="region"
         aria-label="Unfinished uploads"
       >
@@ -185,7 +185,7 @@ export function UploadWidget() {
     return (
       <button
         onClick={() => setVisible(true)}
-        className="fixed bottom-24 md:bottom-6 right-4 md:right-6 z-50 flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))]"
+        className="pointer-events-auto flex items-center gap-2 rounded-full px-4 py-2 shadow-xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] text-sm font-medium text-[hsl(var(--foreground))]"
         aria-label="Show uploads"
       >
         {allDone ? (
@@ -202,7 +202,7 @@ export function UploadWidget() {
 
   return (
     <div
-      className="fixed bottom-24 md:bottom-6 right-2 left-2 sm:left-auto sm:right-6 z-50 sm:w-96 rounded-xl shadow-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
+      className="pointer-events-auto w-[min(24rem,calc(100vw-2rem))] rounded-xl shadow-2xl border border-[hsl(var(--border))] bg-[hsl(var(--card))] overflow-hidden"
       role="region"
       aria-label="Uploads"
     >
@@ -472,8 +472,9 @@ function UploadRow({
             </p>
           )}
           {entry.status === "done" && (
-            <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5 flex items-center gap-1">
-              Uploaded · {formatBytes(entry.file.size)}
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5 flex flex-wrap items-center gap-1 tabular-nums">
+              <span>Uploaded · {formatBytes(entry.file.size)}</span>
+              {entry.durationMs !== undefined && <span>· Took {formatDurationMs(entry.durationMs)}</span>}
               {entry.processing && (
                 <span className="inline-flex items-center gap-1">
                   · <Sparkles size={10} /> preview generating in background

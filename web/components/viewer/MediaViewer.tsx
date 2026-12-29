@@ -134,6 +134,7 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
   const kind = node ? kindOf(node) : "other";
   const [slideshow, setSlideshow] = useState(false);
   const dirtyRef = useRef(false);
+  const viewerRef = useRef<HTMLDivElement | null>(null);
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
     setMounted(true);
@@ -161,7 +162,9 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).closest("input, textarea, .cm-editor, [role=dialog]")) return;
+      const target = e.target as HTMLElement;
+      const hitDialog = target.closest("[role=dialog], [role=alertdialog]");
+      if (target.closest("input, textarea, .cm-editor") || (hitDialog && hitDialog !== viewerRef.current)) return;
       if (e.key === "Escape") close();
       else if (e.key === "ArrowRight") go(1);
       else if (e.key === "ArrowLeft") go(-1);
@@ -210,6 +213,7 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
 
   return createPortal(
     <div
+      ref={viewerRef}
       className="fixed inset-0 z-[100] bg-black flex flex-col select-none"
       role="dialog"
       aria-modal="true"
@@ -460,9 +464,10 @@ function VideoStage({
     setCurrentTime(t);
   };
   const enterFullscreen = () => {
-    const v = videoElRef.current;
+    const v = videoElRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
     if (!v) return;
     if (v.requestFullscreen) v.requestFullscreen().catch(() => {});
+    else if (typeof v.webkitEnterFullscreen === "function") v.webkitEnterFullscreen();
   };
 
   const poster = adapter.previewUrl(node) ?? undefined;
@@ -602,6 +607,7 @@ function HlsPlayer({
           return;
         }
         let mediaErrors = 0;
+        let networkErrors = 0;
         const hls = new Hls({
           fragLoadingTimeOut: 60_000,
           manifestLoadingTimeOut: 30_000,
@@ -612,13 +618,15 @@ function HlsPlayer({
         hlsInstance = hls;
         hls.on(Hls.Events.ERROR, (_e: unknown, data: ErrorData) => {
           if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkErrors++ < 5) hls.startLoad();
           else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaErrors++ < 2) hls.recoverMediaError();
           else onFatalRef.current("This video couldn't be converted for playback.");
         });
         hls.loadSource(manifestUrl);
         hls.attachMedia(video);
         video.play().catch(() => {});
+      }).catch(() => {
+        if (!destroyed) onFatalRef.current("Couldn't load the video player module. Please refresh and try again.");
       });
     }
     return () => {
@@ -658,13 +666,18 @@ function PlaybackError({ node, adapter, message, allowDownload }: { node: LNode;
 
 function AudioStage({ node, adapter, onEnded }: { node: LNode; adapter: MediaSourceAdapter; onEnded: () => void }) {
   const cover = adapter.previewUrl(node);
+  const [audioErr, setAudioErr] = useState(false);
   return (
     <div className="flex flex-col items-center gap-6 w-full max-w-md text-white">
       <div className="w-56 h-56 rounded-2xl bg-white/10 flex items-center justify-center overflow-hidden shadow-2xl">
-        {cover ? <img src={cover} alt="" className="w-full h-full object-cover" /> : <Music size={72} strokeWidth={1.2} className="text-white/60" />}
+        {cover ? <img src={cover} alt="" className="w-full h-full object-cover" onError={(e) => { e.currentTarget.style.display = "none"; }} /> : <Music size={72} strokeWidth={1.2} className="text-white/60" />}
       </div>
       <p className="text-base font-medium text-center break-all">{node.name}</p>
-      <audio key={node.id} src={adapter.serveUrl(node)} controls autoPlay className="w-full" onEnded={onEnded} />
+      {audioErr ? (
+        <p className="text-xs text-amber-400 text-center">The browser could not play this audio file. Use Download above to open it locally.</p>
+      ) : (
+        <audio key={node.id} src={adapter.serveUrl(node)} controls autoPlay className="w-full" onEnded={onEnded} onError={() => setAudioErr(true)} />
+      )}
     </div>
   );
 }
@@ -723,7 +736,7 @@ function Filmstrip({ nodes, index, adapter, onPick }: { nodes: LNode[]; index: n
             title={n.name}
             className={cn("shrink-0 w-14 h-14 rounded-md overflow-hidden border-2 transition-all bg-white/10 flex items-center justify-center", active ? "border-white scale-105" : "border-transparent opacity-60 hover:opacity-90")}
           >
-            {t ? <img src={t} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" /> : <FileIcon mimeType={n.mimeType} type="FILE" size={20} name={n.name} className="!text-white/70" />}
+            {t ? <img src={t} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" onError={(e) => { e.currentTarget.style.display = "none"; }} /> : <FileIcon mimeType={n.mimeType} type="FILE" size={20} name={n.name} className="!text-white/70" />}
           </button>
         );
       })}

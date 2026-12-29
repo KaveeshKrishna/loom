@@ -1053,11 +1053,18 @@ function route(method: string, path: string, ctx: Ctx): unknown {
           id: "demo_snap_2", repositoryId: "demo_repo_1", status: "COMPLETE", isLocked: false, fileCount: 84,
           rawBytes: String(180 * 1024 ** 2), dedupedBytes: String(150 * 1024 ** 2), compressedBytes: String(92 * 1024 ** 2),
           uploadedBytes: String(92 * 1024 ** 2), addedCount: 4, modifiedCount: 1, unchangedCount: 79, deletedCount: 0,
+          durationMs: 18_400,
           createdAt: new Date(Date.now() - 7200_000).toISOString(),
           policy: { id: "demo_pol_2", name: "Important Docs" }, repository: { id: "demo_repo_1", name: "Primary Vault" },
         },
       ],
     };
+  }
+  if (p === "/fs/jobs" && M("GET")) {
+    return { jobs: [] };
+  }
+  if (p === "/network/speedtest" && M("GET")) {
+    return { ok: true, downloadMbps: 420, latencyMs: 14 };
   }
   if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && seg[3] === "files" && M("GET")) {
     return {
@@ -1078,13 +1085,17 @@ function route(method: string, path: string, ctx: Ctx): unknown {
   if (p === "/backups/restore" && M("POST")) {
     return { runId: nextId("run"), target: String(ctx.body.target ?? "SSD") };
   }
-  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("DELETE")) return { success: true };
+  if (seg[0] === "backups" && seg[1] === "snapshots" && seg[2] && M("DELETE")) {
+    const gc = ctx.search.get("gc") === "1" || ctx.body.deleteDriveData === true;
+    return { success: true, gcQueued: gc, gcWaitingBehindActive: false, gcRunId: gc ? nextId("run") : null };
+  }
   if (p === "/backups/runs" && M("GET")) {
     return {
       runs: [
         {
           id: "demo_run_1", kind: "BACKUP", status: "COMPLETED", progress: 100, error: null,
-          stats: { fileCount: 412, uploadedBytes: String(2.5 * 1024 ** 3) },
+          durationMs: 43_200, activeMs: 43_200,
+          stats: { fileCount: 412, uploadedBytes: String(2.5 * 1024 ** 3), durationMs: 43_200 },
           createdAt: new Date(Date.now() - 3600_000).toISOString(),
           policy: { id: "demo_pol_1", name: "Nightly Photos" }, repository: { name: "Primary Vault" },
         },

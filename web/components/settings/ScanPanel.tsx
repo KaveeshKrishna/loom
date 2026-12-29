@@ -3,12 +3,14 @@
 import { useEffect, useState } from "react";
 import { Loader2, Play, Pause, CheckCircle2, XCircle, Clock, Trash2, Square, ListX, Cpu, Zap } from "lucide-react";
 import { dialogs } from "@/components/ui/Dialog";
+import { formatDurationMs } from "@/lib/utils";
 
 interface ScanJob {
   id: string; type: string; status: string;
   requestedAt: string; startedAt: string | null; completedAt: string | null; error: string | null;
   processedFiles?: number;
   totalFiles?: number;
+  durationMs?: number | null;
 }
 
 interface HardwareReport {
@@ -335,6 +337,10 @@ export function ScanPanel() {
                     <p className="text-xs text-[hsl(var(--muted-foreground))]">
                       {new Date(job.requestedAt).toLocaleString()}
                       {job.status === "COMPLETED" && job.processedFiles !== undefined ? ` • Processed ${job.processedFiles.toLocaleString()} files` : ''}
+                      {(() => {
+                        const dur = job.durationMs ?? (job.startedAt && job.completedAt ? Math.max(0, new Date(job.completedAt).getTime() - new Date(job.startedAt).getTime()) : null);
+                        return dur !== null ? ` • Took ${formatDurationMs(dur)}` : "";
+                      })()}
                     </p>
                   )}
                   {job.error && <p className="text-xs text-[hsl(var(--destructive))] mt-0.5">{job.error}</p>}

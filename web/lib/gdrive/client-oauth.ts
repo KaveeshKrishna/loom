@@ -37,6 +37,7 @@ export function pollGoogleOAuthRef(
   }
 ): () => void {
   let stopped = false;
+  let inFlight = false;
   const startedAt = Date.now();
   const MAX_WAIT_MS = 5 * 60 * 1000;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -51,12 +52,13 @@ export function pollGoogleOAuthRef(
   };
 
   const checkNow = async () => {
-    if (stopped) return;
+    if (stopped || inFlight) return;
     if (Date.now() - startedAt > MAX_WAIT_MS) {
       cleanup();
       opts.onError?.("Google sign-in timed out. Please try again.");
       return;
     }
+    inFlight = true;
     try {
       const sRes = await fetch(`/api/gdrive/oauth/status?ref=${encodeURIComponent(ref)}`, { cache: "no-store" });
       if (!sRes.ok) return;
@@ -79,6 +81,8 @@ export function pollGoogleOAuthRef(
       }
     } catch {
       /* app may be backgrounded or briefly offline */
+    } finally {
+      inFlight = false;
     }
   };
 

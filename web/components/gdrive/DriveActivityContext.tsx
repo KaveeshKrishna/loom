@@ -7,7 +7,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Pause, Play, RotateCcw, Trash2, X, ChevronDown, ChevronUp, Lock, ArrowRightLeft, AlertTriangle, CheckCircle2, Cloud } from "lucide-react";
-import { cn, formatBytes } from "@/lib/utils";
+import { cn, formatBytes, formatDurationMs } from "@/lib/utils";
 import { onJobEvent, type JobEvent } from "@/lib/client/live";
 import { toast } from "@/components/ui/Toaster";
 import { dialogs } from "@/components/ui/Dialog";
@@ -29,6 +29,9 @@ export interface GlobalDriveUploadItem {
   conflict: "keep" | "replace" | "skip";
   status: "queued" | "uploading" | "paused" | "waiting_offline" | "done" | "error" | "skipped";
   error?: string;
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
 }
 
 export interface GlobalDriveJob {
@@ -39,6 +42,10 @@ export interface GlobalDriveJob {
   bytesDone: number;
   bytesTotal: number;
   filesDone: number;
+  activeMs?: number;
+  durationMs?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
   paused?: boolean;
   error?: string;
 }
@@ -60,6 +67,7 @@ interface CtxValue {
   togglePause: (id: string) => void;
   retry: (id: string) => void;
   cancelBatch: (batchId: string) => Promise<void>;
+  controlJob: (id: string, action: "pause" | "resume" | "cancel") => Promise<void>;
   clearDone: () => void;
 }
 
@@ -74,9 +82,9 @@ export function useDriveActivity(): CtxValue {
 export function DriveActivityProvider({ children }: { children: ReactNode }) {
   const [uploads, setUploads] = useState<GlobalDriveUploadItem[]>([]);
   const [jobs, setJobs] = useState<GlobalDriveJob[]>([]);
-  const [collapsed, setCollapsed] = useState(false);
 
-  const sourcesRef = useRef(new Map<string, { file: File; item: GlobalDriveUploadItem; onBatchDone?: () => void }>());
+  const sourcesRef = useRef(new Map<string, { file: File; item: GlobalDriveUploadItem; onBatchDone?: () => void; retriedMissing?: boolean }>());
+  const batchDoneFiredRef = useRef(new Set<string>());
   const pausedRef = useRef(new Set<string>());
   const cancelledBatchesRef = useRef(new Set<string>());
   const initCtrlsRef = useRef(new Map<string, AbortController>());
@@ -109,6 +117,8 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
             bytesDone: j.bytesDone ?? 0,
             bytesTotal: j.bytesTotal ?? 0,
             filesDone: j.filesDone ?? 0,
+            activeMs: (j as JobEvent & { activeMs?: number }).activeMs,
+            durationMs: (j as JobEvent & { durationMs?: number }).durationMs,
             error: j.error,
             paused: idx >= 0 ? prev[idx].paused : false,
           };
@@ -157,9 +167,14 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     return () => document.removeEventListener("click", onDownloadClick, false);
   }, []);
 
-  // Resume waiting_offline uploads when connectivity returns.
+  // Resume waiting_offline uploads when connectivity returns (sync sourcesRef too!).
   useEffect(() => {
     const onOnline = () => {
+      for (const s of sourcesRef.current.values()) {
+        if (s.item.status === "waiting_offline") {
+          s.item = { ...s.item, status: "queued", error: undefined };
+        }
+      }
       setUploads((prev) => prev.map((u) => (u.status === "waiting_offline" ? { ...u, status: "queued", error: undefined } : u)));
       setTimeout(() => pumpRef.current(), 300);
     };
@@ -170,7 +185,19 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
   const updateItem = useCallback((id: string, patch: Partial<GlobalDriveUploadItem>) => {
     setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, ...patch } : u)));
     const s = sourcesRef.current.get(id);
-    if (s) s.item = { ...s.item, ...patch };
+    if (s) {
+      s.item = { ...s.item, ...patch };
+      if (patch.status === "done" || patch.status === "skipped" || patch.status === "error") {
+        const bid = s.item.batchId;
+        if (s.onBatchDone && !batchDoneFiredRef.current.has(bid)) {
+          const allInBatch = [...sourcesRef.current.values()].filter((x) => x.item.batchId === bid);
+          if (allInBatch.every((x) => x.item.status === "done" || x.item.status === "skipped" || x.item.status === "error")) {
+            batchDoneFiredRef.current.add(bid);
+            s.onBatchDone();
+          }
+        }
+      }
+    }
   }, []);
 
   const runOne = useCallback(
@@ -184,8 +211,9 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const startedAt = item.startedAt ?? Date.now();
       try {
-        updateItem(id, { status: "uploading", error: undefined });
+        updateItem(id, { status: "uploading", error: undefined, startedAt });
         let sessionId = item.sessionId;
         let chunkSize = item.encrypted ? 4 * 1024 * 1024 - 28 : 8 * 1024 * 1024;
         let offset = item.received;
@@ -237,10 +265,13 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
               offset = Number(st.received) || 0;
               if (st.chunkSize) chunkSize = Number(st.chunkSize);
             }
-          } else if (stRes.status === 404 || stRes.status === 410) {
+          } else if ((stRes.status === 404 || stRes.status === 410) && !entry.retriedMissing) {
+            entry.retriedMissing = true;
             updateItem(id, { sessionId: undefined, received: 0, pct: 0 });
             entry.item.sessionId = undefined;
             return runOne(id);
+          } else if (stRes.status === 404 || stRes.status === 410) {
+            throw new Error("Upload session expired on Google Drive. Please retry.");
           }
         }
 
@@ -253,9 +284,9 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
             const d = await r.json().catch(() => ({}));
             throw new Error(d.error || "Failed to upload empty file");
           }
-          updateItem(id, { status: "done", pct: 100, received: 0, speedBps: 0 });
+          const completedAt = Date.now();
+          updateItem(id, { status: "done", pct: 100, received: 0, speedBps: 0, completedAt, durationMs: Math.max(0, completedAt - startedAt) });
           window.dispatchEvent(new Event("loom-refresh"));
-          entry.onBatchDone?.();
           return;
         }
 
@@ -281,11 +312,14 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
               return;
             }
             try {
+              const ctrl = new AbortController();
+              initCtrlsRef.current.set(id, ctrl);
               const r = await fetch(`/api/gdrive/accounts/${item.accountId}/upload/sessions/${sessionId}?offset=${offset}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/octet-stream" },
+                signal: ctrl.signal,
                 body: slice,
-              });
+              }).finally(() => initCtrlsRef.current.delete(id));
               const d = await r.json().catch(() => ({}));
               if (!r.ok) {
                 if (r.status === 429 || r.status >= 500) {
@@ -296,20 +330,25 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
               }
               const elapsedSec = Math.max(0.05, (Date.now() - t0) / 1000);
               offset = d.done ? file.size : Number(d.received) || offset + slice.size;
+              const completedAt = d.done ? Date.now() : undefined;
               updateItem(id, {
                 received: offset,
                 pct: Math.min(100, Math.floor((offset / file.size) * 100)),
                 speedBps: Math.round(slice.size / elapsedSec),
-                ...(d.done ? { status: "done", pct: 100, speedBps: 0 } : {}),
+                ...(d.done ? { status: "done", pct: 100, speedBps: 0, completedAt, durationMs: Math.max(0, completedAt! - startedAt) } : {}),
               });
               ok = true;
               if (d.done) {
                 window.dispatchEvent(new Event("loom-refresh"));
-                entry.onBatchDone?.();
                 return;
               }
               break;
             } catch (err) {
+              if (pausedRef.current.has(id)) {
+                updateItem(id, { status: "paused", speedBps: 0 });
+                return;
+              }
+              if ((err as Error)?.name === "AbortError" || cancelledBatchesRef.current.has(item.batchId)) return;
               if (!navigator.onLine) {
                 updateItem(id, { status: "waiting_offline", speedBps: 0, error: "Waiting for internet connection…" });
                 return;
@@ -408,7 +447,6 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
       }
       if (toastId) toast.dismiss(toastId);
       setUploads((prev) => [...prev, ...placeholderItems]);
-      setCollapsed(false);
       pump();
     },
     [pump]
@@ -418,6 +456,7 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     for (const s of sourcesRef.current.values()) {
       if (s.item.status === "uploading" || s.item.status === "queued" || s.item.status === "waiting_offline") {
         pausedRef.current.add(s.item.id);
+        initCtrlsRef.current.get(s.item.id)?.abort();
         updateItem(s.item.id, { status: "paused", speedBps: 0 });
       }
     }
@@ -443,6 +482,7 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
         pump();
       } else {
         pausedRef.current.add(id);
+        initCtrlsRef.current.get(id)?.abort();
         updateItem(id, { status: "paused", speedBps: 0 });
       }
     },
@@ -516,124 +556,142 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
     setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, paused: action === "pause" } : j)));
   };
 
+  return (
+    <DriveActivityCtx.Provider value={{ uploads, jobs, enqueueDriveUploads, pauseAll, resumeAll, togglePause, retry, cancelBatch, controlJob, clearDone }}>
+      {children}
+    </DriveActivityCtx.Provider>
+  );
+}
+
+/** Floating card rendered inside MainShell's unified bottom-right Activity Stack. */
+export function DriveActivityWidget() {
+  const { uploads, jobs, pauseAll, resumeAll, togglePause, retry, cancelBatch, controlJob, clearDone } = useDriveActivity();
+  const [collapsed, setCollapsed] = useState(false);
+
   const activeUploads = uploads.filter((u) => u.status === "uploading" || u.status === "queued" || u.status === "waiting_offline");
   const pausedUploads = uploads.filter((u) => u.status === "paused");
   const activeJobs = jobs.filter((j) => j.status === "RUNNING");
   const totalSpeed = activeUploads.reduce((s, u) => s + (u.speedBps || 0), 0);
   const activeBatchIds = [...new Set(uploads.filter((u) => u.status !== "done" && u.status !== "skipped").map((u) => u.batchId))];
   const visible = uploads.length > 0 || jobs.length > 0;
+  if (!visible) return null;
 
   return (
-    <DriveActivityCtx.Provider value={{ uploads, jobs, enqueueDriveUploads, pauseAll, resumeAll, togglePause, retry, cancelBatch, clearDone }}>
-      {children}
-      {visible && (
-        <div className="fixed bottom-[max(8.5rem,calc(env(safe-area-inset-bottom)+7.5rem))] md:bottom-6 right-4 md:right-6 z-40 w-80 max-w-[calc(100vw-2rem)] bg-[hsl(var(--card))] border rounded-2xl shadow-2xl overflow-hidden text-xs">
-          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b bg-[hsl(var(--accent)/0.4)]">
-            <button onClick={() => setCollapsed((v) => !v)} className="flex items-center gap-1.5 font-semibold min-w-0 flex-1 text-left">
-              {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              <Cloud size={12} className="text-sky-500 shrink-0" />
-              <span className="truncate">Drive Activity ({activeUploads.length + activeJobs.length})</span>
-              {totalSpeed > 0 && <span className="text-[10px] font-normal text-[hsl(var(--muted-foreground))] tabular-nums shrink-0">{formatBytes(totalSpeed)}/s</span>}
-            </button>
-            <div className="flex items-center gap-1 shrink-0">
-              {activeUploads.length > 0 && (
-                <button onClick={pauseAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause all" aria-label="Pause all"><Pause size={12} /></button>
-              )}
-              {pausedUploads.length > 0 && (
-                <button onClick={resumeAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume all" aria-label="Resume all"><Play size={12} /></button>
-              )}
-              {activeBatchIds.length === 1 && (
-                <button onClick={() => void cancelBatch(activeBatchIds[0])} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel / Wipe batch" aria-label="Cancel and wipe batch"><Trash2 size={12} /></button>
-              )}
-              {activeBatchIds.length > 1 && (
-                <button
-                  onClick={() => void Promise.all(activeBatchIds.map((bid) => cancelBatch(bid)))}
-                  className="p-1 rounded text-rose-500 hover:bg-rose-500/10"
-                  title="Cancel all active batches"
-                  aria-label="Cancel all active batches"
-                >
-                  <Trash2 size={12} />
-                </button>
-              )}
-              <button onClick={clearDone} className="text-[10px] text-[hsl(var(--muted-foreground))] hover:underline px-1">Clear</button>
-            </div>
-          </div>
-
-          {!collapsed && (
-            <div className="max-h-72 overflow-y-auto divide-y">
-              {jobs.map((j) => (
-                <div key={j.id} className="px-3.5 py-2 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5 font-medium truncate">
-                      <ArrowRightLeft size={12} className="text-sky-500 shrink-0" />
-                      {j.kind.replace("GDRIVE_", "").replace(/_/g, " ")}
-                    </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {j.status === "RUNNING" && (
-                        <>
-                          <button onClick={() => void controlJob(j.id, j.paused ? "resume" : "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title={j.paused ? "Resume" : "Pause"}>
-                            {j.paused ? <Play size={11} /> : <Pause size={11} />}
-                          </button>
-                          <button onClick={() => void controlJob(j.id, "cancel")} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel"><X size={11} /></button>
-                        </>
-                      )}
-                      <span className="text-[10px] tabular-nums">{j.status === "RUNNING" ? (j.paused ? "Paused" : `${j.progress}%`) : j.status}</span>
-                    </div>
-                  </div>
-                  <div className="h-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                    <div className={cn("h-full", j.status === "FAILED" ? "bg-rose-500" : j.status === "COMPLETED" ? "bg-emerald-500" : "bg-sky-500")} style={{ width: `${j.progress}%` }} />
-                  </div>
-                  {j.error && <p className="text-[10px] text-rose-500 truncate">{j.error}</p>}
-                </div>
-              ))}
-              {uploads.map((u) => {
-                const etaSec = u.speedBps > 0 && u.size > u.received ? Math.ceil((u.size - u.received) / u.speedBps) : null;
-                return (
-                  <div key={u.id} className="px-3.5 py-2 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="flex items-center gap-1 truncate min-w-0">
-                        {u.encrypted && <Lock size={10} className="text-emerald-500 shrink-0" />}
-                        {u.status === "done" && <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />}
-                        {u.status === "error" && <AlertTriangle size={11} className="text-rose-500 shrink-0" />}
-                        <span className="truncate">{u.name}</span>
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {(u.status === "uploading" || u.status === "queued" || u.status === "waiting_offline") && (
-                          <button onClick={() => togglePause(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={11} /></button>
-                        )}
-                        {u.status === "paused" && (
-                          <button onClick={() => togglePause(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={11} /></button>
-                        )}
-                        {u.status === "error" && (
-                          <button onClick={() => retry(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Retry" aria-label="Retry"><RotateCcw size={11} /></button>
-                        )}
-                        {u.status !== "done" && u.status !== "skipped" && (
-                          <button onClick={() => void cancelBatch(u.batchId)} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel this upload batch" aria-label="Cancel upload batch"><X size={11} /></button>
-                        )}
-                        <span className="text-[10px] tabular-nums text-[hsl(var(--muted-foreground))]">
-                          {u.status === "waiting_offline" ? "Offline" : u.status === "paused" ? "Paused" : u.status === "error" ? "Failed" : u.status === "skipped" ? "Skipped" : `${u.pct}%`}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="h-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                      <div
-                        className={cn(
-                          "h-full transition-all",
-                          u.status === "error" ? "bg-rose-500" : u.status === "done" ? "bg-emerald-500" : u.status === "paused" || u.status === "waiting_offline" ? "bg-amber-500" : "bg-[hsl(var(--primary))]"
-                        )}
-                        style={{ width: `${u.pct}%` }}
-                      />
-                    </div>
-                    <p className="text-[10px] text-[hsl(var(--muted-foreground))] truncate tabular-nums">
-                      {u.error ? u.error : `${u.accountLabel} · ${formatBytes(u.received)} / ${formatBytes(u.size)}${etaSec !== null ? ` · ~${etaSec}s left` : ""}`}
-                    </p>
-                  </div>
-                );
-              })}
-            </div>
+    <div className="pointer-events-auto w-[min(20rem,calc(100vw-2rem))] bg-[hsl(var(--card))] border rounded-2xl shadow-2xl overflow-hidden text-xs">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b bg-[hsl(var(--accent)/0.4)]">
+        <button onClick={() => setCollapsed((v) => !v)} className="flex items-center gap-1.5 font-semibold min-w-0 flex-1 text-left">
+          {collapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          <Cloud size={12} className="text-sky-500 shrink-0" />
+          <span className="truncate">Drive Activity ({activeUploads.length + activeJobs.length})</span>
+          {totalSpeed > 0 && <span className="text-[10px] font-normal text-[hsl(var(--muted-foreground))] tabular-nums shrink-0">{formatBytes(totalSpeed)}/s</span>}
+        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {activeUploads.length > 0 && (
+            <button onClick={pauseAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause all" aria-label="Pause all"><Pause size={12} /></button>
           )}
+          {pausedUploads.length > 0 && (
+            <button onClick={resumeAll} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume all" aria-label="Resume all"><Play size={12} /></button>
+          )}
+          {activeBatchIds.length === 1 && (
+            <button onClick={() => void cancelBatch(activeBatchIds[0])} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel / Wipe batch" aria-label="Cancel and wipe batch"><Trash2 size={12} /></button>
+          )}
+          {activeBatchIds.length > 1 && (
+            <button
+              onClick={async () => {
+                for (const bid of activeBatchIds) await cancelBatch(bid);
+              }}
+              className="p-1 rounded text-rose-500 hover:bg-rose-500/10"
+              title="Cancel all active batches"
+              aria-label="Cancel all active batches"
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
+          <button onClick={clearDone} className="text-[10px] text-[hsl(var(--muted-foreground))] hover:underline px-1">Clear</button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div className="max-h-72 overflow-y-auto divide-y">
+          {jobs.map((j) => {
+            const dur = j.durationMs ?? j.activeMs ?? (j.startedAt && j.completedAt ? Math.max(0, new Date(j.completedAt).getTime() - new Date(j.startedAt).getTime()) : undefined);
+            return (
+              <div key={j.id} className="px-3.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium truncate">
+                    <ArrowRightLeft size={12} className="text-sky-500 shrink-0" />
+                    {j.kind.replace("GDRIVE_", "").replace(/_/g, " ")}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {j.status === "RUNNING" && (
+                      <>
+                        <button onClick={() => void controlJob(j.id, j.paused ? "resume" : "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title={j.paused ? "Resume" : "Pause"}>
+                          {j.paused ? <Play size={11} /> : <Pause size={11} />}
+                        </button>
+                        <button onClick={() => void controlJob(j.id, "cancel")} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel"><X size={11} /></button>
+                      </>
+                    )}
+                    <span className="text-[10px] tabular-nums">{j.status === "RUNNING" ? (j.paused ? "Paused" : `${j.progress}%`) : j.status}</span>
+                  </div>
+                </div>
+                <div className="h-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                  <div className={cn("h-full", j.status === "FAILED" ? "bg-rose-500" : j.status === "COMPLETED" ? "bg-emerald-500" : "bg-sky-500")} style={{ width: `${j.progress}%` }} />
+                </div>
+                {dur !== undefined && j.status !== "RUNNING" && (
+                  <p className="text-[10px] text-[hsl(var(--muted-foreground))] tabular-nums">Took {formatDurationMs(dur)}</p>
+                )}
+                {j.error && <p className="text-[10px] text-rose-500 truncate">{j.error}</p>}
+              </div>
+            );
+          })}
+          {uploads.map((u) => {
+            const etaSec = u.speedBps > 0 && u.size > u.received ? Math.ceil((u.size - u.received) / u.speedBps) : null;
+            return (
+              <div key={u.id} className="px-3.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1 truncate min-w-0">
+                    {u.encrypted && <Lock size={10} className="text-emerald-500 shrink-0" />}
+                    {u.status === "done" && <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />}
+                    {u.status === "error" && <AlertTriangle size={11} className="text-rose-500 shrink-0" />}
+                    <span className="truncate">{u.name}</span>
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {(u.status === "uploading" || u.status === "queued" || u.status === "waiting_offline") && (
+                      <button onClick={() => togglePause(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={11} /></button>
+                    )}
+                    {u.status === "paused" && (
+                      <button onClick={() => togglePause(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={11} /></button>
+                    )}
+                    {u.status === "error" && (
+                      <button onClick={() => retry(u.id)} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Retry" aria-label="Retry"><RotateCcw size={11} /></button>
+                    )}
+                    {u.status !== "done" && u.status !== "skipped" && (
+                      <button onClick={() => void cancelBatch(u.batchId)} className="p-1 rounded text-rose-500 hover:bg-rose-500/10" title="Cancel this upload batch" aria-label="Cancel upload batch"><X size={11} /></button>
+                    )}
+                    <span className="text-[10px] tabular-nums text-[hsl(var(--muted-foreground))]">
+                      {u.status === "waiting_offline" ? "Offline" : u.status === "paused" ? "Paused" : u.status === "error" ? "Failed" : u.status === "skipped" ? "Skipped" : `${u.pct}%`}
+                    </span>
+                  </div>
+                </div>
+                <div className="h-1 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                  <div
+                    className={cn(
+                      "h-full transition-all",
+                      u.status === "error" ? "bg-rose-500" : u.status === "done" ? "bg-emerald-500" : u.status === "paused" || u.status === "waiting_offline" ? "bg-amber-500" : "bg-[hsl(var(--primary))]"
+                    )}
+                    style={{ width: `${u.pct}%` }}
+                  />
+                </div>
+                <p className="text-[10px] text-[hsl(var(--muted-foreground))] truncate tabular-nums">
+                  {u.error
+                    ? u.error
+                    : `${u.accountLabel} · ${formatBytes(u.received)} / ${formatBytes(u.size)}${u.status === "done" && u.durationMs !== undefined ? ` · Took ${formatDurationMs(u.durationMs)}` : etaSec !== null ? ` · ~${etaSec}s left` : ""}`}
+                </p>
+              </div>
+            );
+          })}
         </div>
       )}
-    </DriveActivityCtx.Provider>
+    </div>
   );
 }

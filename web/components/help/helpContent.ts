@@ -95,7 +95,7 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
           { term: "Multi-Select & Right-Click", summary: "Use checkboxes, Ctrl/Shift click, or right-click any row/card to Download, Rename, Star, Move, Copy across Drives or to Local SSD, Trash, or inspect Details." },
           { term: "Encrypt on Drive (.lmenc)", badge: "Optional", summary: "Unchecked by default so uploaded files remain viewable in drive.google.com. Enable it to hide both contents and filename from Google using AES-256-GCM (random-access seeking still works inside Loom!)." },
           { term: "Resumable Uploads", summary: "Browser uploads persist across tab switches in Drive Activity. Paused/unfinished sessions are cleaned up automatically on cancel or after 24 hours so hidden temp buffers don't linger on Google." },
-          { term: "Downloads & Native Transfers", summary: "On web, downloading shows immediate status in Drive Activity while OAuth/decryption begins. Inside Loom for Windows and Android, single-file Drive downloads open directly inside Transfers with pause, resume, speed, and retry." },
+          { term: "Downloads & Native Transfers", summary: "On web, downloading shows a live toast while Google Drive/decryption begins. Inside Loom for Windows and Android, single-file Drive downloads run in Transfers with pause, resume, speed, elapsed duration, and retry." },
           { term: "Google Workspace Exports", summary: "Docs, Sheets, and Slides can be exported (PDF, DOCX, XLSX, etc.) up to Google's 10 MB API export limit." },
         ],
       },

@@ -70,6 +70,14 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 3.4.0
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261230000000_v3_4_resumable_backups_and_durations`) automatically.
+
+- **Resumable streaming backups:** Replaces buffered whole-file chunking with bounded streaming I/O (`loom-scanner` stays under ~190 MiB RSS even on multi-GB files), adds `INCOMPLETE` snapshots and `BackupFileCheckpoint` intra-file resume (with strict whole-file SHA-256 verification on files ≥ 128 MiB), automatic retry cap (`maxAttempts = 3` with exponential backoff), and `stop_grace_period: 60s` + configurable `LOOM_SCANNER_MEM_LIMIT` (`1200m`) / `LOOM_SCANNER_MAX_OLD_SPACE_MB` (`768`).
+- **Snapshot delete Drive cleanup & exact durations:** Deleting any snapshot offers an explicit Drive-cleanup checkbox that always queues GC immediately (even behind an active run). Adds exact elapsed durations (`durationMs` / `activeMs`, `Took ...` and live `Elapsed ...`) across backups, scans, uploads, downloads, and Google Drive transfers.
+- **Security & native hardening:** Fixes `deviceId` cookie/header propagation, FFmpeg `-format_whitelist` and canonical HLS segment checks, `LOOM_TRUSTED_IP_HEADER` + rightmost `X-Forwarded-For` + progressive login backoff, per-link share unlock rate limiting, and pairs with `Desktop 1.8.0` / `Android 1.7.0` (partial HTTP `308` retry fix, `content://` share validation, HTTPS-only Android release config, `?t=` log redaction, and native durations).
+
 ### 3.3.1
 
 No manual steps: `./scripts/update.sh` applies the additive migration (`20261229210000_v3_3_1_oauth_result_status`) automatically.

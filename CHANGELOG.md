@@ -2,6 +2,24 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.4.0
+
+- **Resumable Streaming LoomVault Backups & OOM Elimination:**
+  - Eliminated whole-file RAM buffering (`fileChunksToCommit`) by streaming pack sealing directly in bounded memory (~185 MiB peak RSS vs 1.81 GiB OOM kills on large videos).
+  - Replaced O(N²) `Buffer.concat` chunking in `scanner/src/backup/chunker.ts` with a `Buffer[]` accumulator (~102 MB/s, ~10× faster).
+  - Added `INCOMPLETE` snapshot status, `BackupFileCheckpoint` intra-file checkpoints (for files ≥ 128 MiB with strict whole-file SHA-256 verification on finalize), bounded retries (`maxAttempts = 3` with exponential backoff), graceful `SIGTERM` handling across all run kinds (`stop_grace_period: 60s`), `mem_limit: 1200m` / `NODE_OPTIONS=--max-old-space-size=768`, and `driveFileName` tracking with bare-metal DR manifest v2 (`scripts/loom-backup-restore.mjs`).
+  - Added clear **Snapshot Delete** modal with explicit **"Also delete unshared backup data from Google Drive"** checkbox on every snapshot status (always queues `GC`, never silently skipped behind active jobs, truthful toast wording + **View Runs** link) and separate **Resume** action on `INCOMPLETE`/`FAILED` snapshots.
+  - Added `Pool Health` parity showing healthy + `incomplete`/`failed` snapshot counts.
+- **Exact Elapsed Durations Across the Stack:**
+  - Added `activeMs` / `durationMs` tracking on `BackupRun`, `BackupSnapshot`, `BackgroundJob` (`COPY` and `GDRIVE_*`), and `ScanJob`.
+  - Displayed exact `Took ...` durations (and live ticking `Elapsed ...` on active runs) across Backups Runs/Snapshots, Scanner jobs, UploadWidget, DriveActivityWidget, and both native apps (`Desktop 1.8.0`, `Android 1.7.0`).
+- **Security & Reliability Hardening:**
+  - Fixed session `deviceId` propagation (blocking device-token-to-browser privilege escalation), disabled-user session hook, centralized cookie CSRF/Origin checks, FFmpeg/ffprobe `-format_whitelist` SSRF protection + canonical segment validation + `503 Retry-After`, `clientIp` with `LOOM_TRUSTED_IP_HEADER` / rightmost `X-Forwarded-For` + capped rate-limit maps + per-link share unlock limit + progressive login backoff, `lan/Caddyfile` XFF overwrite, strict boolean checks and serialized last-Owner advisory locks in `/api/users`, streamed chunk body capping on Drive uploads, `rootFolderId` preservation on Drive share edits, safe `LMENC01` header peek in Drive ZIP downloads, script hardening (`umask 077`, `ENVIRON` awk, `--single-transaction`, `SKIP_ROTATE=1`), `compose.yml` `cap_drop: [ALL]` + `no-new-privileges`, `scanner` disk-before-DB trash expiry and transient error classification.
+- **UI, Accessibility & Demo Parity:**
+  - Unified bottom-right Activity Stack combining local uploads and Google Drive activity so widgets never overlap.
+  - Improved WCAG AA contrast across light and dark themes, fixed `TextViewer` overwrite race and touch font size, `MediaViewer` keyboard/HLS error handling, `PairApprove` autofocus, `Toaster` timer tracking, `DriveHub`/`ShareDialog`/`SharingPanel` error handling, `TopBar` search IDs & Escape handling, `BackupMap` mobile/empty states, policy quiet hours / `deferDuringUploads` controls, unified pool Limits modal, and Demo mock parity (`DemoXHR.abort()`, `/api/fs/jobs`, backup routes).
+- **Database migration:** Additive migration (`20261230000000_v3_4_resumable_backups_and_durations`).
+
 ## 3.3.2
 
 - **Encrypted `.lmenc` Google Drive Download Filenames & Decryption Visibility:**

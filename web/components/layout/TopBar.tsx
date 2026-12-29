@@ -183,8 +183,19 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
         setNotificationsOpen(false);
       }
     }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setUserMenuOpen(false);
+        setGridMenuOpen(false);
+        setNotificationsOpen(false);
+      }
+    }
     document.addEventListener("mousedown", handle);
-    return () => document.removeEventListener("mousedown", handle);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", handle);
+      document.removeEventListener("keydown", onKey);
+    };
   }, []);
 
 
@@ -208,13 +219,14 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
   // No manual slicing here, we will let CSS handle the scrolling
   const visibleBreadcrumbs = breadcrumbs;
 
-  const searchInputContent = (
+  const renderSearchInput = (inputId: string) => (
     <>
       {breadcrumbs && (breadcrumbs.length > 1 || (breadcrumbs.length === 1 && breadcrumbs[0].href !== "/files")) && (
         <button
           onClick={() => setSearchGlobal(!searchGlobal)}
           className="p-1.5 rounded-lg text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--foreground))] transition-colors shrink-0"
           title={searchGlobal ? "Search everywhere" : "Search in current folder"}
+          aria-label={searchGlobal ? "Search everywhere" : "Search in current folder"}
         >
           {searchGlobal ? <Globe size={16} /> : <FolderSearch size={16} />}
         </button>
@@ -225,6 +237,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
             onClick={() => { setSearchQuery(""); setSearchGlobal(false); }}
             className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:bg-[hsl(var(--background))] p-0.5 rounded-full transition-colors z-10"
             title="Clear search"
+            aria-label="Clear search"
           >
             <X size={15} />
           </button>
@@ -232,7 +245,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[hsl(var(--muted-foreground))]" />
         )}
         <input
-          id="topbar-search"
+          id={inputId}
           type="text"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
@@ -285,7 +298,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
         {/* Desktop Search — hidden on settings page */}
         {!isSettingsPage && (
           <div className="hidden md:flex items-center gap-2 max-w-[280px] w-full shrink">
-            {searchInputContent}
+            {renderSearchInput("topbar-search")}
           </div>
         )}
 
@@ -386,7 +399,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
               notificationsOpen ? "bg-[hsl(var(--accent))] text-[hsl(var(--foreground))]" : "text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))]"
             )}
             title="Notifications"
-            aria-label="Notifications"
+            aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : "Notifications"}
           >
             <Bell size={18} />
             {unreadCount > 0 && (
@@ -612,7 +625,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
       {/* Mobile Floating Search — hidden on settings page */}
       {!isSettingsPage && (
         <div className="md:hidden fixed bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 w-[calc(100%-3rem)] max-w-[320px] flex items-center gap-2 z-50 shadow-2xl bg-[hsl(var(--background)/0.95)] backdrop-blur-md p-1.5 rounded-2xl border border-[hsl(var(--border))]">
-          {searchInputContent}
+          {renderSearchInput("topbar-search-mobile")}
         </div>
       )}
     </>

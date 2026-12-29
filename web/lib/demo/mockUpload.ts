@@ -35,6 +35,7 @@ export function installUploadShim(): void {
   class DemoXHR extends RealXHR {
     private _isUpload = false;
     private _url = "";
+    private _timer: ReturnType<typeof setInterval> | null = null;
 
     open(method: string, url: string | URL, ...rest: unknown[]) {
       this._url = typeof url === "string" ? url : url.toString();
@@ -43,6 +44,16 @@ export function installUploadShim(): void {
         // @ts-expect-error - forwarding varargs to the native implementation
         return super.open(method, url, ...rest);
       }
+    }
+
+    abort() {
+      if (!this._isUpload) return super.abort();
+      if (this._timer) {
+        clearInterval(this._timer);
+        this._timer = null;
+      }
+      this.dispatchEvent(new Event("abort"));
+      this.dispatchEvent(new Event("loadend"));
     }
 
     setRequestHeader(name: string, value: string) {
@@ -58,7 +69,7 @@ export function installUploadShim(): void {
       const bytes = body instanceof ArrayBuffer ? body.byteLength : body instanceof Blob ? body.size : 0;
       const steps = 12;
       let step = 0;
-      const timer = setInterval(() => {
+      this._timer = setInterval(() => {
         step += 1;
         const loaded = Math.round((bytes * step) / steps);
         const ev = new ProgressEvent("progress", { lengthComputable: true, loaded, total: bytes });
@@ -66,7 +77,8 @@ export function installUploadShim(): void {
         // @ts-expect-error - onprogress may be assigned directly
         this.upload?.onprogress?.(ev);
         if (step >= steps) {
-          clearInterval(timer);
+          if (this._timer) clearInterval(this._timer);
+          this._timer = null;
           session.received += bytes;
           if (u.searchParams.get("final") === "1" && session.received >= session.size) {
             demoUploadSessions.delete(id);

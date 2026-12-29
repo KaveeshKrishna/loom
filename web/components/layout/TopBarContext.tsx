@@ -73,9 +73,9 @@ export interface UserCapabilities {
 const DEFAULT_USER_CAPS: UserCapabilities = {
   isOwner: false,
   scoped: false,
-  canWrite: true,
-  canDelete: true,
-  canShare: true,
+  canWrite: false,
+  canDelete: false,
+  canShare: false,
   canAccessGoogleDrive: false,
   canAddGoogleDrive: false,
   scopeVersion: 1,
@@ -175,16 +175,12 @@ export function TopBarProvider({
     }
   }, [userEmail]);
   const setSort = useCallback((key: SortKey, dir?: SortDir) => {
-    setSortKey((prevKey) => {
-      setSortDir((prevDir) => {
-        const next = dir ?? (prevKey === key ? (prevDir === "asc" ? "desc" : "asc") : key === "name" || key === "type" ? "asc" : "desc");
-        write(k("sort"), { key, dir: next });
-        return next;
-      });
-      return key;
-    });
+    const next = dir ?? (sortKey === key ? (sortDir === "asc" ? "desc" : "asc") : key === "name" || key === "type" ? "asc" : "desc");
+    setSortKey(key);
+    setSortDir(next);
+    write(k("sort"), { key, dir: next });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userEmail]);
+  }, [userEmail, sortKey, sortDir]);
   const setTypeFilter = useCallback((f: TypeFilter) => setTypeFilterState(f), []);
   const setDetailsOpen = useCallback((v: boolean) => {
     setDetailsOpenState(v);
@@ -205,7 +201,10 @@ export function TopBarProvider({
       let changed = false;
       const next: Pin[] = [];
       for (const p of prev) {
-        const path = p.path ?? decodeURIComponent(p.href.replace(/^\/files\/?/, ""));
+        let path = p.path;
+        if (path === undefined) {
+          try { path = decodeURIComponent(p.href.replace(/^\/files\/?/, "")); } catch { path = p.href.replace(/^\/files\/?/, ""); }
+        }
         if (path === oldPath || path.startsWith(oldPath + "/")) {
           changed = true;
           if (newPath === null) continue; // deleted

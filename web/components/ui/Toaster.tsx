@@ -25,19 +25,40 @@ interface ToastItem {
 
 let nextId = 1;
 let items: ToastItem[] = [];
+const timers = new Map<number, ReturnType<typeof setTimeout>>();
 const subs = new Set<(t: ToastItem[]) => void>();
 const emit = () => subs.forEach((s) => s([...items]));
+
+function scheduleDismiss(id: number, duration: number) {
+  const prev = timers.get(id);
+  if (prev) clearTimeout(prev);
+  timers.delete(id);
+  if (duration > 0) {
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        dismiss(id);
+      }, duration)
+    );
+  }
+}
 
 function push(kind: Kind, message: string, opts: { action?: ToastItem["action"]; duration?: number } = {}): number {
   const id = nextId++;
   const duration = opts.duration ?? (kind === "error" ? 7000 : opts.action ? 6000 : kind === "loading" ? 0 : 3500);
   items = [...items.slice(-4), { id, kind, message, action: opts.action, duration }];
   emit();
-  if (duration > 0) setTimeout(() => dismiss(id), duration);
+  scheduleDismiss(id, duration);
   return id;
 }
 
 function dismiss(id: number) {
+  const prev = timers.get(id);
+  if (prev) {
+    clearTimeout(prev);
+    timers.delete(id);
+  }
   items = items.filter((t) => t.id !== id);
   emit();
 }
@@ -47,7 +68,7 @@ function update(id: number, kind: Kind, message: string, opts: { action?: ToastI
   const duration = opts.duration ?? (kind === "error" ? 7000 : opts.action ? 6000 : 3500);
   items = items.map((t) => (t.id === id ? { ...t, kind, message, action: opts.action, duration } : t));
   emit();
-  if (duration > 0) setTimeout(() => dismiss(id), duration);
+  scheduleDismiss(id, duration);
   return id;
 }
 

@@ -65,6 +65,9 @@ export interface UploadEntry {
   /** What to do if the name is taken when it finishes (asked beforehand). */
   conflict?: "replace" | "keep_both";
   replaced?: boolean;
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
 }
 
 /** An upload the server still has partial data for (e.g. after a crash or a closed tab). */
@@ -270,7 +273,8 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       controllers.current.set(id, ctrl);
       const { file } = entry;
       const key = resumeKey(entry);
-      update(id, { status: "uploading", error: undefined });
+      const startedAt = entry.startedAt ?? Date.now();
+      update(id, { status: "uploading", error: undefined, startedAt });
       let activeSid: string | null = null;
       let paused = false;
 
@@ -389,6 +393,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
         }
 
         saveResume(resumeStorageKey, key, null);
+        const completedAt = Date.now();
         update(id, {
           status: "done",
           progress: 100,
@@ -398,6 +403,8 @@ export function UploadProvider({ children }: { children: ReactNode }) {
           replaced: Boolean(result.replaced),
           processing: Boolean(result.processing),
           nodeId: result.nodeId ? String(result.nodeId) : undefined,
+          completedAt,
+          durationMs: Math.max(0, completedAt - startedAt),
           error: undefined,
         });
         announce(parentOf(String(result.path)));

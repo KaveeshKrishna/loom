@@ -12,14 +12,20 @@ import type { ShareLinkRow } from "@/components/files/ShareDialog";
 
 export function SharingPanel() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [links, setLinks] = useState<ShareLinkRow[]>([]);
   const load = useCallback(async () => {
-    const d = await api<{ enabled: boolean; links: ShareLinkRow[] }>("/api/shares?all=1");
-    setEnabled(d.enabled);
-    setLinks(d.links);
+    setLoadError(null);
+    try {
+      const d = await api<{ enabled: boolean; links: ShareLinkRow[] }>("/api/shares?all=1");
+      setEnabled(d.enabled);
+      setLinks(d.links);
+    } catch (e) {
+      setLoadError((e as Error).message || "Could not load sharing settings");
+    }
   }, []);
   useEffect(() => {
-    load().catch((e) => toast.error((e as Error).message));
+    void load();
   }, [load]);
 
   const toggle = async (on: boolean) => {
@@ -41,6 +47,14 @@ export function SharingPanel() {
     }
   };
 
+  if (loadError) {
+    return (
+      <div className="max-w-3xl py-6 space-y-2 text-sm">
+        <p className="text-rose-500">{loadError}</p>
+        <button onClick={() => void load()} className="px-3 py-1.5 rounded-lg border hover:bg-[hsl(var(--accent))]">Retry</button>
+      </div>
+    );
+  }
   if (enabled === null) return <Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" />;
   return (
     <div className="max-w-3xl space-y-6">

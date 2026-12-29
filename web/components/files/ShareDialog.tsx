@@ -74,6 +74,7 @@ export function ShareHost() {
 
 function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [canShare, setCanShare] = useState(true);
   const [links, setLinks] = useState<ShareLinkRow[]>([]);
   const [expiry, setExpiry] = useState("7");
@@ -82,13 +83,18 @@ function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void 
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
-    const d = await api<{ enabled: boolean; canShare?: boolean; links: ShareLinkRow[] }>(`/api/shares?fileNodeId=${encodeURIComponent(node.id)}`);
-    setEnabled(d.enabled);
-    setCanShare(d.canShare !== false);
-    setLinks(d.links);
+    setLoadError(null);
+    try {
+      const d = await api<{ enabled: boolean; canShare?: boolean; links: ShareLinkRow[] }>(`/api/shares?fileNodeId=${encodeURIComponent(node.id)}`);
+      setEnabled(d.enabled);
+      setCanShare(d.canShare !== false);
+      setLinks(d.links);
+    } catch (e) {
+      setLoadError((e as Error).message || "Could not load share links");
+    }
   }, [node.id]);
   useEffect(() => {
-    load().catch((e) => toast.error((e as Error).message));
+    void load();
   }, [load]);
 
   const create = async () => {
@@ -122,7 +128,12 @@ function ShareDialogBody({ node, onClose }: { node: Target; onClose: () => void 
 
   return (
     <Dialog open onClose={onClose} title={<span className="flex items-center gap-2"><Link2 size={17} /> Share “{node.name}”</span>}>
-      {enabled === null ? (
+      {loadError ? (
+        <div className="py-6 text-center space-y-3 text-sm">
+          <p className="text-rose-500">{loadError}</p>
+          <Button variant="secondary" onClick={() => void load()}>Retry</Button>
+        </div>
+      ) : enabled === null ? (
         <div className="flex justify-center py-8"><Loader2 className="animate-spin text-[hsl(var(--muted-foreground))]" /></div>
       ) : !canShare ? (
         <div className="flex gap-3 text-sm">

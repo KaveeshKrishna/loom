@@ -33,7 +33,7 @@ import {
   Download,
   Laptop,
 } from "lucide-react";
-import { cn, formatBytes } from "@/lib/utils";
+import { cn, formatBytes, formatDurationMs } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
 import { toast } from "@/components/ui/Toaster";
 import { dialogs, Dialog } from "@/components/ui/Dialog";
@@ -47,6 +47,10 @@ interface HealthSummary {
   connectedAccounts: number;
   pooledAccounts: number;
   snapshotCount: number;
+  incompleteSnapshotCount?: number;
+  failedSnapshotCount?: number;
+  prunedSnapshotCount?: number;
+  totalSnapshotCount?: number;
   activeRuns: number;
   needsReauthCount: number;
   inactivityRiskCount: number;
@@ -97,6 +101,7 @@ interface Repo {
   encryptionEnabled: boolean;
   encryptionKeyMode: string;
   poolMembers: PoolMember[];
+  healthySnapshotCount?: number;
   _count: { snapshots: number; policies: number; packs: number; stripes: number };
 }
 
@@ -110,7 +115,10 @@ interface Policy {
   scheduleMode: "MANUAL" | "INTERVAL" | "CRON";
   intervalHours: number | null;
   cronExpr: string | null;
+  quietHoursStart?: string | null;
+  quietHoursEnd?: string | null;
   bandwidthLimitMbps: number | null;
+  deferDuringUploads?: boolean;
   retainLast: number | null;
   retainDaily: number | null;
   retainWeekly: number | null;
@@ -139,6 +147,15 @@ interface Snapshot {
   unchangedCount: number;
   deletedCount: number;
   reusableBytes?: string;
+  filesDone?: number;
+  filesTotal?: number;
+  repoHasChunks?: boolean;
+  repoBackupBytes?: string;
+  durationMs?: number | null;
+  canResume?: boolean;
+  lastRunId?: string | null;
+  lastRunStatus?: string | null;
+  lastRunError?: string | null;
   createdAt: string;
   policy?: { id: string; name: string } | null;
   repository: { id: string; name: string };
@@ -151,6 +168,13 @@ interface BackupRunRow {
   progress: number;
   error: string | null;
   stats: Record<string, unknown>;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  activeMs?: number | null;
+  durationMs?: number | null;
+  attemptCount?: number;
+  maxAttempts?: number;
+  nextAttemptAt?: string | null;
   createdAt: string;
   policy?: { id: string; name: string } | null;
   repository: { name: string };
@@ -171,7 +195,7 @@ const DEFAULT_EXCLUDES = [".LoomTrash/**", ".tmp-upload/**", "**/.loom-tmp-*"];
 const statusPillClass = (status: string) => {
   if (status === "COMPLETE" || status === "COMPLETED" || status === "ACTIVE") return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-400";
   if (status === "BUILDING" || status === "RUNNING" || status === "PENDING") return "bg-sky-500/12 text-sky-700 dark:text-sky-400";
-  if (status === "DEGRADED" || status === "PAUSED" || status === "DRAINING") return "bg-amber-500/15 text-amber-700 dark:text-amber-400";
+  if (status === "DEGRADED" || status === "INCOMPLETE" || status === "PAUSED" || status === "DRAINING") return "bg-amber-500/15 text-amber-700 dark:text-amber-400";
   if (status === "FAILED" || status === "OFFLINE" || status === "CANCELLED") return "bg-rose-500/12 text-rose-700 dark:text-rose-400";
   return "bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]";
 };
@@ -201,7 +225,10 @@ const emptyPolicyForm = (repoId = "") => ({
   scheduleMode: "MANUAL" as "MANUAL" | "INTERVAL" | "CRON",
   intervalHours: 168,
   cronExpr: "0 3 * * 0",
+  quietHoursStart: "",
+  quietHoursEnd: "",
   bandwidthLimitMbps: "",
+  deferDuringUploads: true,
   autoPruneAfterBackup: true,
   priority: 0,
   retainLast: 3,
@@ -243,7 +270,15 @@ export function BackupsDashboard() {
     driveAccountIds: [] as string[],
   });
   const [recoveryKeyModal, setRecoveryKeyModal] = useState<string | null>(null);
+  const [recoverySavedAck, setRecoverySavedAck] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  // Snapshot delete modal with explicit Drive-cleanup option
+  const [deleteSnapModal, setDeleteSnapModal] = useState<{ snap: Snapshot; deleteDriveData: boolean; busy: boolean } | null>(null);
+
+  // Unified pool member Limits modal (replaces 3 chained prompts)
+  const [limitsModal, setLimitsModal] = useState<{ repoId: string; member: PoolMember; keepFreeGb: string; maxPct: string; maxGb: string; busy: boolean } | null>(null);
 
   // Delete vault modal
   const [deleteRepoModal, setDeleteRepoModal] = useState<{ repo: Repo; deleteDriveFiles: boolean; busy: boolean } | null>(null);
@@ -275,6 +310,8 @@ export function BackupsDashboard() {
   const [snapRoots, setSnapRoots] = useState<string[]>([]);
   const [snapSearch, setSnapSearch] = useState("");
   const [snapChangeFilter, setSnapChangeFilter] = useState("");
+  const [appliedSnapSearch, setAppliedSnapSearch] = useState("");
+  const [appliedSnapFilter, setAppliedSnapFilter] = useState("");
   const [snapOffset, setSnapOffset] = useState(0);
   const [snapTotal, setSnapTotal] = useState(0);
   const [snapLoading, setSnapLoading] = useState(false);
@@ -299,7 +336,19 @@ export function BackupsDashboard() {
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Backups", href: "/backups" }]);
+    const sp = new URLSearchParams(window.location.search);
+    const t = sp.get("tab");
+    if (t === "overview" || t === "map" || t === "repos" || t === "policies" || t === "snapshots" || t === "runs") {
+      setTab(t);
+    }
   }, [setBreadcrumbs]);
+
+  const selectTab = (next: typeof tab) => {
+    setTab(next);
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", next);
+    window.history.replaceState(null, "", url.toString());
+  };
 
   const load = useCallback(async () => {
     setLoadError(null);
@@ -353,12 +402,16 @@ export function BackupsDashboard() {
     return () => window.removeEventListener("loom-refresh", onRefresh);
   }, [load]);
 
-  // Auto-refresh while runs are active
+  // Auto-refresh & live-tick elapsed duration while runs are active
   useEffect(() => {
     const active = runs.some((r) => r.status === "RUNNING" || r.status === "PENDING");
     if (!active) return;
     const t = setInterval(() => void load(), 4000);
-    return () => clearInterval(t);
+    const tick = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => {
+      clearInterval(t);
+      clearInterval(tick);
+    };
   }, [runs, load]);
 
   const minNeededForCreate = minDrivesRequired(repoForm.redundancyMode, repoForm.parityShards);
@@ -368,7 +421,7 @@ export function BackupsDashboard() {
   const createRepo = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createCountOk) {
-      toast.error(`Select at least ${minNeededForCreate} Google Drive account(s) for ${repoForm.redundancyMode}.`);
+      toast.error(`Select at least ${fullWidthForCreate} connected Google Drive account(s) for ${repoForm.redundancyMode} (${repoForm.dataShards}+${repoForm.parityShards}).`);
       return;
     }
     setCreatingRepo(true);
@@ -389,6 +442,7 @@ export function BackupsDashboard() {
       setShowRepoForm(false);
       if (d.recoveryKey) {
         setCopiedKey(false);
+        setRecoverySavedAck(false);
         setRecoveryKeyModal(d.recoveryKey);
       }
       toast.success("Backup vault created");
@@ -566,42 +620,49 @@ export function BackupsDashboard() {
     }
   };
 
-  const updateMemberReserve = async (repoId: string, m: PoolMember) => {
-    const gb = await dialogs.prompt({
-      title: `Reserve free space for Gmail on "${m.driveAccount.label}" (GB)`,
-      defaultValue: String(Math.round((Number(m.keepFreeBytes) / 1024 ** 3) * 10) / 10),
-      confirmLabel: "Next",
+  const updateMemberReserve = (repoId: string, m: PoolMember) => {
+    setLimitsModal({
+      repoId,
+      member: m,
+      keepFreeGb: String(Math.round((Number(m.keepFreeBytes) / 1024 ** 3) * 10) / 10),
+      maxPct: m.maxBackupPercent !== null ? String(m.maxBackupPercent) : "",
+      maxGb: m.maxBackupBytes ? String(Math.round((Number(m.maxBackupBytes) / 1024 ** 3) * 10) / 10) : "",
+      busy: false,
     });
-    if (gb === null) return;
-    const gbNum = Number(gb.trim());
+  };
+
+  const saveMemberLimits = async () => {
+    if (!limitsModal) return;
+    const gbNum = Number(limitsModal.keepFreeGb.trim());
     if (!Number.isFinite(gbNum) || gbNum < 0) return void toast.error("Reserve GB must be 0 or greater");
-    const pct = await dialogs.prompt({
-      title: `Global max backup % across ALL Vaults on "${m.driveAccount.label}" (1–100, blank = none)`,
-      defaultValue: m.maxBackupPercent !== null ? String(m.maxBackupPercent) : "",
-      confirmLabel: "Next",
-    });
-    if (pct === null) return;
-    const pctNum = pct.trim() === "" ? null : Number(pct.trim());
+    const pctNum = limitsModal.maxPct.trim() === "" ? null : Number(limitsModal.maxPct.trim());
     if (pctNum !== null && (!Number.isFinite(pctNum) || pctNum < 1 || pctNum > 100)) return void toast.error("Max backup % must be 1–100");
-    const capGb = await dialogs.prompt({
-      title: `Global max backup GB across ALL Vaults on "${m.driveAccount.label}" (blank = no fixed GB cap)`,
-      defaultValue: m.maxBackupBytes ? String(Math.round((Number(m.maxBackupBytes) / 1024 ** 3) * 10) / 10) : "",
-      confirmLabel: "Save",
-    });
-    if (capGb === null) return;
-    const capGbNum = capGb.trim() === "" ? null : Number(capGb.trim());
+    const capGbNum = limitsModal.maxGb.trim() === "" ? null : Number(limitsModal.maxGb.trim());
     if (capGbNum !== null && (!Number.isFinite(capGbNum) || capGbNum < 0)) return void toast.error("Max backup GB must be 0 or greater");
-    const res = await fetch(`/api/backups/repos/${encodeURIComponent(repoId)}/pool`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ driveAccountId: m.driveAccountId, keepFreeGb: gbNum, maxBackupPercent: pctNum, maxBackupGb: capGbNum }),
-    });
-    if (res.ok) {
-      toast.success("Reserve limits updated");
-      await load();
-    } else {
-      const d = await res.json().catch(() => ({}));
-      toast.error(d.error ?? "Failed to update reserve");
+    setLimitsModal((l) => (l ? { ...l, busy: true } : null));
+    try {
+      const res = await fetch(`/api/backups/repos/${encodeURIComponent(limitsModal.repoId)}/pool`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          driveAccountId: limitsModal.member.driveAccountId,
+          keepFreeGb: gbNum,
+          maxBackupPercent: pctNum,
+          maxBackupGb: capGbNum,
+        }),
+      });
+      if (res.ok) {
+        toast.success("Reserve limits updated");
+        setLimitsModal(null);
+        await load();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error ?? "Failed to update reserve");
+        setLimitsModal((l) => (l ? { ...l, busy: false } : null));
+      }
+    } catch {
+      toast.error("Network error updating limits");
+      setLimitsModal((l) => (l ? { ...l, busy: false } : null));
     }
   };
 
@@ -673,7 +734,10 @@ export function BackupsDashboard() {
         scheduleMode: policyForm.scheduleMode,
         intervalHours: Number(policyForm.intervalHours),
         cronExpr: policyForm.cronExpr,
+        quietHoursStart: policyForm.quietHoursStart.trim() || null,
+        quietHoursEnd: policyForm.quietHoursEnd.trim() || null,
         bandwidthLimitMbps: policyForm.bandwidthLimitMbps ? Number(policyForm.bandwidthLimitMbps) : null,
+        deferDuringUploads: policyForm.deferDuringUploads,
         autoPruneAfterBackup: policyForm.autoPruneAfterBackup,
         priority: Math.round(prio),
         retainLast: Number(policyForm.retainLast),
@@ -715,7 +779,10 @@ export function BackupsDashboard() {
       scheduleMode: p.scheduleMode,
       intervalHours: p.intervalHours ?? 168,
       cronExpr: p.cronExpr ?? "0 3 * * 0",
+      quietHoursStart: p.quietHoursStart ?? "",
+      quietHoursEnd: p.quietHoursEnd ?? "",
       bandwidthLimitMbps: p.bandwidthLimitMbps ? String(p.bandwidthLimitMbps) : "",
+      deferDuringUploads: p.deferDuringUploads !== false,
       autoPruneAfterBackup: p.autoPruneAfterBackup !== false,
       priority: p.priority ?? 0,
       retainLast: p.retainLast ?? 3,
@@ -761,20 +828,37 @@ export function BackupsDashboard() {
     else toast.error("Could not update policy");
   };
 
-  const runPolicyNow = async (p: Policy) => {
-    const res = await fetch(`/api/backups/policies/${encodeURIComponent(p.id)}/run`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    if (res.ok) {
-      toast.success(`Backup queued for "${p.name}" — if nothing changed, Loom will skip creating a snapshot and notify you.`);
-      setTab("runs");
-      await load();
-    } else {
-      const d = await res.json().catch(() => ({}));
-      toast.error(d.error ?? "Failed to queue backup");
+  const runPolicyNow = async (p: Policy, resumeSnapshotId?: string) => {
+    try {
+      const res = await fetch(`/api/backups/policies/${encodeURIComponent(p.id)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(resumeSnapshotId ? { resumeSnapshotId } : {}),
+      });
+      if (res.ok) {
+        toast.success(
+          resumeSnapshotId
+            ? `Resuming "${p.name}" from checkpoint — track progress in Runs.`
+            : `Backup queued for "${p.name}" — if nothing changed, Loom will skip creating a snapshot and notify you.`
+        );
+        selectTab("runs");
+        await load();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error ?? "Failed to queue backup");
+      }
+    } catch {
+      toast.error("Network error queueing backup");
     }
+  };
+
+  const resumeSnapshot = async (s: Snapshot) => {
+    const pol = s.policy ? policies.find((p) => p.id === s.policy!.id) : undefined;
+    if (!pol) {
+      toast.error("No linked policy found to resume this snapshot.");
+      return;
+    }
+    await runPolicyNow(pol, s.id);
   };
 
   const runMaintenance = async (repositoryId: string, kind: "VERIFY" | "SCRUB" | "REPAIR" | "GC" | "DRAIN", driveAccountId?: string) => {
@@ -834,20 +918,42 @@ export function BackupsDashboard() {
     } else toast.error("Failed to update snapshot lock");
   };
 
-  const deleteSnapshot = async (s: Snapshot) => {
-    const ok = await dialogs.confirm({
-      title: `Delete snapshot from ${new Date(s.createdAt).toLocaleString()}?`,
-      message: "Unreferenced chunks/packs will be reclaimed by garbage collection automatically.",
-      confirmLabel: "Delete Snapshot",
-      danger: true,
-    });
-    if (!ok) return;
-    const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(s.id)}`, { method: "DELETE" });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) toast.error(d.error ?? "Could not delete snapshot");
-    else {
-      toast.success("Snapshot deleted (GC queued to free Drive space)");
+  const openDeleteSnapshotModal = (s: Snapshot) => {
+    const defaultDeleteDrive = s.status === "COMPLETE" || s.status === "DEGRADED";
+    setDeleteSnapModal({ snap: s, deleteDriveData: defaultDeleteDrive, busy: false });
+  };
+
+  const confirmDeleteSnapshot = async () => {
+    if (!deleteSnapModal) return;
+    const { snap, deleteDriveData } = deleteSnapModal;
+    setDeleteSnapModal((m) => (m ? { ...m, busy: true } : null));
+    try {
+      const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(snap.id)}?gc=${deleteDriveData ? "1" : "0"}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deleteDriveData }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not delete snapshot");
+        setDeleteSnapModal((m) => (m ? { ...m, busy: false } : null));
+        return;
+      }
+      setDeleteSnapModal(null);
+      if (d.gcQueued) {
+        toast.success(
+          d.gcWaitingBehindActive
+            ? "Snapshot deleted — Drive cleanup queued (starts after active job finishes)."
+            : "Snapshot deleted — Drive cleanup started in the background.",
+          { action: { label: "View Runs", onClick: () => selectTab("runs") } }
+        );
+      } else {
+        toast.success("Snapshot deleted — Drive data kept for deduplication/resume.");
+      }
       await load();
+    } catch {
+      toast.error("Network error deleting snapshot");
+      setDeleteSnapModal((m) => (m ? { ...m, busy: false } : null));
     }
   };
 
@@ -885,6 +991,8 @@ export function BackupsDashboard() {
       setSnapParent(typeof d.parentPath === "string" ? d.parentPath : parentPath);
       if (Array.isArray(d.rootPaths)) setSnapRoots(d.rootPaths);
       setSnapOffset(offset);
+      setAppliedSnapSearch(q);
+      setAppliedSnapFilter(changeKind);
     } catch (err) {
       if ((err as Error)?.name !== "AbortError") toast.error("Network error loading snapshot entries");
     } finally {
@@ -896,6 +1004,8 @@ export function BackupsDashboard() {
     setOpenSnap(snap);
     setSnapSearch("");
     setSnapChangeFilter("");
+    setAppliedSnapSearch("");
+    setAppliedSnapFilter("");
     setSnapRoots([]);
     void loadSnapshotEntries(snap, "", "", "", 0);
   };
@@ -1105,7 +1215,7 @@ export function BackupsDashboard() {
         ] as const).map(([id, label]) => (
           <button
             key={id}
-            onClick={() => setTab(id)}
+            onClick={() => selectTab(id)}
             className={cn(
               "px-3.5 py-2 text-xs font-medium border-b-2 whitespace-nowrap shrink-0 transition-colors",
               tab === id ? "border-[hsl(var(--primary))] text-[hsl(var(--foreground))]" : "border-transparent text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
@@ -1132,10 +1242,18 @@ export function BackupsDashboard() {
               <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Stored Backups</p>
               <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{formatBytes(Number(health.totalBackupUsedBytes))}</p>
             </div>
-            <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
+            <button type="button" onClick={() => selectTab("snapshots")} className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0 text-left hover:border-[hsl(var(--primary)/0.4)] transition-colors">
               <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Snapshots</p>
               <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{health.snapshotCount}</p>
-            </div>
+              {(Number(health.incompleteSnapshotCount ?? 0) > 0 || Number(health.failedSnapshotCount ?? 0) > 0) && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-0.5 truncate">
+                  {[
+                    health.incompleteSnapshotCount ? `${health.incompleteSnapshotCount} incomplete` : "",
+                    health.failedSnapshotCount ? `${health.failedSnapshotCount} failed` : "",
+                  ].filter(Boolean).join(" · ")}
+                </p>
+              )}
+            </button>
           </div>
 
           {totalLim > 0 && (
@@ -1230,7 +1348,11 @@ export function BackupsDashboard() {
                       )}
                     </h3>
                     <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                      {r.poolMembers.length} pooled drives · {r._count.packs} packs · {r._count.snapshots} snapshots · {r._count.policies} polic{r._count.policies === 1 ? "y" : "ies"}
+                      {r.poolMembers.length} pooled drives · {r._count.packs} packs ·{" "}
+                      {r.healthySnapshotCount !== undefined && r.healthySnapshotCount !== r._count.snapshots
+                        ? `${r.healthySnapshotCount} healthy / ${r._count.snapshots} total snapshots`
+                        : `${r._count.snapshots} snapshots`}{" "}
+                      · {r._count.policies} polic{r._count.policies === 1 ? "y" : "ies"}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -1359,16 +1481,25 @@ export function BackupsDashboard() {
           ) : (
             snapshots.map((s) => {
               const browsable = s.status === "COMPLETE" || s.status === "DEGRADED";
+              const isPartial = s.status === "INCOMPLETE" || s.status === "FAILED";
+              const durText = formatDurationMs(s.durationMs);
+              const reusable = Number(s.reusableBytes ?? 0);
               return (
                 <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="space-y-0.5 min-w-0">
                     <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                      {s.status === "BUILDING" && <Loader2 size={13} className="animate-spin text-sky-500" />}
                       <span>{s.policy?.name ? `${s.policy.name} — ` : ""}{new Date(s.createdAt).toLocaleString()}</span>
                       <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(s.status))}>{s.status}</span>
                       {s.isLocked && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center gap-1"><Lock size={10} /> Locked</span>}
                     </p>
                     <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
-                      Vault: {s.repository.name} · {s.fileCount} files · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
+                      Vault: {s.repository.name} ·{" "}
+                      {isPartial && s.filesTotal
+                        ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files`
+                        : `${s.fileCount.toLocaleString()} files`}{" "}
+                      · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
+                      {durText ? ` · Took ${durText}` : ""}
                     </p>
                     <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
                       <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
@@ -1376,18 +1507,28 @@ export function BackupsDashboard() {
                       <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{s.unchangedCount} unchanged</span>
                       {s.deletedCount > 0 && <span className="px-1.5 py-0.5 rounded bg-rose-500/12 text-rose-700 dark:text-rose-400">{s.deletedCount} deleted</span>}
                     </div>
-                    {s.status === "FAILED" && (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400 pt-0.5">
-                        {Number(s.reusableBytes ?? 0) > 0
-                          ? `${formatBytes(Number(s.reusableBytes))} reusable chunks kept — re-run policy to resume without re-uploading, or Delete + GC to reclaim.`
-                          : "Partial run — re-run the policy to retry, or Delete to clear this entry."}
-                      </p>
+                    {isPartial && (
+                      <div className="space-y-0.5 pt-0.5">
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                          {reusable > 0
+                            ? `${formatBytes(reusable)} reusable chunks kept in this Vault — Resume to continue without re-uploading, or Delete to remove.`
+                            : s.repoHasChunks && Number(s.repoBackupBytes ?? 0) > 0
+                              ? `${formatBytes(Number(s.repoBackupBytes))} of chunks already stored in this Vault — Resume skips uploading them.`
+                              : "Partial run — Resume to retry from checkpoint, or Delete to clear this entry."}
+                        </p>
+                        {s.lastRunError && <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate" title={s.lastRunError}>Last error: {s.lastRunError}</p>}
+                      </div>
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
+                    <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"} aria-label={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
                       {s.isLocked ? <Unlock size={13} /> : <Lock size={13} />}
                     </button>
+                    {isPartial && s.policy && (
+                      <button onClick={() => void resumeSnapshot(s)} className="px-2.5 py-1.5 bg-amber-600 text-white rounded-lg flex items-center gap-1 hover:bg-amber-700">
+                        <Play size={12} /> Resume
+                      </button>
+                    )}
                     {browsable && (
                       <>
                         <button onClick={() => browseSnapshot(s)} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
@@ -1396,7 +1537,13 @@ export function BackupsDashboard() {
                         </button>
                       </>
                     )}
-                    <button onClick={() => void deleteSnapshot(s)} className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10" title="Delete snapshot">
+                    <button
+                      disabled={Boolean(s.isLocked)}
+                      onClick={() => openDeleteSnapshotModal(s)}
+                      className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
+                      title={s.isLocked ? "Unlock snapshot before deleting" : "Delete snapshot"}
+                      aria-label="Delete snapshot"
+                    >
                       <Trash2 size={13} />
                     </button>
                   </div>
@@ -1426,13 +1573,23 @@ export function BackupsDashboard() {
                 const base = commonParent ? `/files/${commonParent.split("/").map(encodeURIComponent).join("/")}` : "/files";
                 return focusNames.length > 0 ? `${base}?focus=${encodeURIComponent(focusNames.slice(0, 10).join(","))}` : base;
               })();
+              const runDurMs = r.durationMs ?? (typeof r.stats?.durationMs === "number" ? r.stats.durationMs : r.activeMs ?? (r.startedAt && r.completedAt ? Math.max(0, new Date(r.completedAt).getTime() - new Date(r.startedAt).getTime()) : null));
+              const liveElapsedMs = r.status === "RUNNING" && r.startedAt ? Math.max(0, (r.activeMs ?? 0) + (nowTick - new Date(r.startedAt).getTime())) : r.status === "PAUSED" ? (r.activeMs ?? null) : null;
+              const durLabel = r.status === "RUNNING" || r.status === "PAUSED"
+                ? (liveElapsedMs !== null ? `Elapsed ${formatDurationMs(liveElapsedMs)}` : "")
+                : (runDurMs !== null ? `Took ${formatDurationMs(runDurMs)}` : "");
               return (
                 <div key={r.id} className="px-4 py-3 space-y-1.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold flex flex-wrap items-center gap-2">
                       {r.status === "COMPLETED" && <CheckCircle2 size={14} className="text-emerald-500" />}
+                      {r.status === "RUNNING" && <Loader2 size={14} className="animate-spin text-sky-500" />}
                       {r.kind}{r.policy?.name ? ` · ${r.policy.name}` : ""} · {r.repository.name}
                       <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(r.status))}>{r.status}</span>
+                      {durLabel && <span className="text-[11px] font-normal text-[hsl(var(--muted-foreground))] tabular-nums">{durLabel}</span>}
+                      {r.attemptCount && r.maxAttempts && r.attemptCount > 1 && (
+                        <span className="text-[10px] font-normal text-[hsl(var(--muted-foreground))]">Attempt {r.attemptCount}/{r.maxAttempts}</span>
+                      )}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {restoredHref && (
@@ -1443,6 +1600,9 @@ export function BackupsDashboard() {
                       {r.status === "RUNNING" && <button onClick={() => void controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
                       {r.status === "PAUSED" && <button onClick={() => void controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
                       {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => void controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
+                      {(r.status === "FAILED" || r.status === "CANCELLED") && (
+                        <button onClick={() => void fetch(`/api/backups/runs/${encodeURIComponent(r.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "retry" }) }).then(() => load())} className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--accent))]">Retry</button>
+                      )}
                     </div>
                   </div>
                   {(r.status === "RUNNING" || r.status === "PAUSED") && (
@@ -1520,7 +1680,7 @@ export function BackupsDashboard() {
             </div>
             <div>
               <label className="font-medium mb-1 block">Max backup % per account</label>
-              <input type="number" min={10} max={100} value={repoForm.maxBackupPercent} onChange={(e) => setRepoForm((f) => ({ ...f, maxBackupPercent: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+              <input type="number" min={1} max={100} value={repoForm.maxBackupPercent} onChange={(e) => setRepoForm((f) => ({ ...f, maxBackupPercent: Number(e.target.value) }))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
             </div>
             <div>
               <label className="font-medium mb-1 block">Placement strategy</label>
@@ -1558,14 +1718,15 @@ export function BackupsDashboard() {
             ) : (
               <div className="max-h-40 overflow-y-auto border rounded-lg divide-y">
                 {driveAccounts.map((a) => (
-                  <label key={a.id} className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-[hsl(var(--accent))]">
+                  <label key={a.id} className={cn("flex items-center gap-2.5 px-3 py-2", a.status === "CONNECTED" ? "cursor-pointer hover:bg-[hsl(var(--accent))]" : "opacity-55 cursor-not-allowed")}>
                     <input
                       type="checkbox"
+                      disabled={a.status !== "CONNECTED"}
                       checked={repoForm.driveAccountIds.includes(a.id)}
                       onChange={(e) => setRepoForm((f) => ({ ...f, driveAccountIds: e.target.checked ? [...f.driveAccountIds, a.id] : f.driveAccountIds.filter((x) => x !== a.id) }))}
                     />
                     <DriveAvatar accountId={a.id} label={a.label} color={a.color} avatarUrl={a.avatarUrl} size="sm" />
-                    <span className="truncate">{a.label} <span className="text-[hsl(var(--muted-foreground))]">({a.email})</span></span>
+                    <span className="truncate">{a.label} <span className="text-[hsl(var(--muted-foreground))]">({a.email}){a.status !== "CONNECTED" ? ` — ${a.status}` : ""}</span></span>
                   </label>
                 ))}
               </div>
@@ -1622,9 +1783,21 @@ export function BackupsDashboard() {
               </div>
             )}
             <div>
-              <label className="font-medium mb-1 block">Bandwidth limit (MB/s, optional)</label>
+              <label className="font-medium mb-1 block">Bandwidth limit (MiB/s, optional)</label>
               <input type="number" min={1} value={policyForm.bandwidthLimitMbps} onChange={(e) => setPolicyForm((f) => ({ ...f, bandwidthLimitMbps: e.target.value }))} placeholder="Unlimited" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
             </div>
+            <div>
+              <label className="font-medium mb-1 block">Quiet hours start (HH:MM UTC, optional)</label>
+              <input type="text" value={policyForm.quietHoursStart} onChange={(e) => setPolicyForm((f) => ({ ...f, quietHoursStart: e.target.value }))} placeholder="e.g. 08:00" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono" />
+            </div>
+            <div>
+              <label className="font-medium mb-1 block">Quiet hours end (HH:MM UTC, optional)</label>
+              <input type="text" value={policyForm.quietHoursEnd} onChange={(e) => setPolicyForm((f) => ({ ...f, quietHoursEnd: e.target.value }))} placeholder="e.g. 22:00" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg font-mono" />
+            </div>
+            <label className="flex items-center gap-2 sm:col-span-2 cursor-pointer pt-1">
+              <input type="checkbox" checked={policyForm.deferDuringUploads} onChange={(e) => setPolicyForm((f) => ({ ...f, deferDuringUploads: e.target.checked }))} />
+              <span>Defer scheduled runs while user uploads are active</span>
+            </label>
             <div>
               <label className="font-medium mb-1 block">Queue priority (optional, -10 to 100)</label>
               <input type="number" min={-10} max={100} value={policyForm.priority} onChange={(e) => setPolicyForm((f) => ({ ...f, priority: Number(e.target.value) }))} placeholder="0 = Normal" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
@@ -1888,18 +2061,80 @@ export function BackupsDashboard() {
       </Dialog>
 
       {/* One-time Recovery Key Modal */}
-      <Dialog open={Boolean(recoveryKeyModal)} onClose={() => setRecoveryKeyModal(null)} title="Save Your Recovery Key" role="alertdialog" noBackdropClose>
+      <Dialog open={Boolean(recoveryKeyModal)} onClose={() => { if (recoverySavedAck) setRecoveryKeyModal(null); }} title="Save Your Recovery Key" role="alertdialog" noBackdropClose>
         <div className="space-y-4 text-xs">
           <p className="flex items-center gap-2 font-medium text-amber-600 dark:text-amber-400"><KeyRound size={16} /> Store this key safely outside your server.</p>
           <p className="text-[hsl(var(--muted-foreground))]">This key unlocks this vault even if your server SSD and database are lost (using <code>scripts/loom-backup-restore.mjs</code>). Each vault has its own independent key.</p>
           <code className="block p-3 rounded-lg bg-[hsl(var(--accent))] border font-mono text-xs break-all select-all">{recoveryKeyModal}</code>
+          <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+            <input type="checkbox" checked={recoverySavedAck} onChange={(e) => setRecoverySavedAck(e.target.checked)} />
+            I have saved this Recovery Key somewhere safe outside this server.
+          </label>
           <div className="flex gap-2">
             <button onClick={() => void copyRecoveryKey()} className="flex-1 py-2 text-xs font-medium border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center justify-center gap-1.5">
               {copiedKey ? <Check size={13} /> : <Copy size={13} />} {copiedKey ? "Copied" : "Copy Key"}
             </button>
-            <button onClick={() => setRecoveryKeyModal(null)} className="flex-1 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg">I have saved this key</button>
+            <button disabled={!recoverySavedAck} onClick={() => setRecoveryKeyModal(null)} className="flex-1 py-2 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-45">Continue</button>
           </div>
         </div>
+      </Dialog>
+
+      {/* Delete Snapshot Modal (explicit Drive cleanup checkbox) */}
+      <Dialog open={Boolean(deleteSnapModal)} onClose={() => { if (!deleteSnapModal?.busy) setDeleteSnapModal(null); }} title={deleteSnapModal ? `Delete snapshot from ${new Date(deleteSnapModal.snap.createdAt).toLocaleString()}?` : "Delete Snapshot"} role="alertdialog">
+        {deleteSnapModal && (
+          <div className="space-y-4 text-xs">
+            <p className="text-[hsl(var(--muted-foreground))]">
+              This removes the snapshot entry ({deleteSnapModal.snap.status}) from LoomVault.
+            </p>
+            <label className="flex items-start gap-2.5 cursor-pointer p-3 rounded-lg bg-rose-500/8 border border-rose-500/20">
+              <input
+                type="checkbox"
+                checked={deleteSnapModal.deleteDriveData}
+                onChange={(e) => setDeleteSnapModal((m) => (m ? { ...m, deleteDriveData: e.target.checked } : null))}
+                className="mt-0.5"
+              />
+              <span>
+                <span className="font-semibold text-rose-600 dark:text-rose-400">Also delete unshared backup data from Google Drive</span>
+                <span className="block text-[11px] text-[hsl(var(--muted-foreground))] mt-1 leading-relaxed">
+                  Shared chunks still needed by other snapshots are <strong>never</strong> deleted. Only data exclusive to this snapshot is removed from your Google Drives. Cleanup starts <strong>immediately</strong> in the background (or right after any active job finishes) — track live progress and reclaimed space in <strong>Runs</strong>.
+                </span>
+              </span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setDeleteSnapModal(null)} disabled={deleteSnapModal.busy} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={() => void confirmDeleteSnapshot()} disabled={deleteSnapModal.busy} className="px-4 py-1.5 bg-rose-600 text-white rounded-lg font-medium flex items-center gap-1.5 disabled:opacity-50">
+                {deleteSnapModal.busy && <Loader2 size={12} className="animate-spin" />} Delete Snapshot
+              </button>
+            </div>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Pool Member Limits Modal */}
+      <Dialog open={Boolean(limitsModal)} onClose={() => { if (!limitsModal?.busy) setLimitsModal(null); }} title={limitsModal ? `Limits — ${limitsModal.member.driveAccount.label}` : "Limits"}>
+        {limitsModal && (
+          <div className="space-y-3 text-xs">
+            <p className="text-[hsl(var(--muted-foreground))]">Reserve free space for Gmail/Photos and optional global backup caps across <strong>all</strong> Vaults sharing this Google account.</p>
+            <div>
+              <label className="font-medium block mb-1">Keep free for Gmail (GB)</label>
+              <input type="number" min={0} step={0.5} value={limitsModal.keepFreeGb} onChange={(e) => setLimitsModal((l) => (l ? { ...l, keepFreeGb: e.target.value } : null))} className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium block mb-1">Global max backup % (1–100, blank = none)</label>
+              <input type="number" min={1} max={100} value={limitsModal.maxPct} onChange={(e) => setLimitsModal((l) => (l ? { ...l, maxPct: e.target.value } : null))} placeholder="No % cap" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div>
+              <label className="font-medium block mb-1">Global max backup GB (blank = none)</label>
+              <input type="number" min={0} step={0.5} value={limitsModal.maxGb} onChange={(e) => setLimitsModal((l) => (l ? { ...l, maxGb: e.target.value } : null))} placeholder="No fixed GB cap" className="w-full px-3 py-1.5 bg-[hsl(var(--accent))] border rounded-lg" />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button onClick={() => setLimitsModal(null)} disabled={limitsModal.busy} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+              <button onClick={() => void saveMemberLimits()} disabled={limitsModal.busy} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium flex items-center gap-1.5">
+                {limitsModal.busy && <Loader2 size={12} className="animate-spin" />} Save Limits
+              </button>
+            </div>
+          </div>
+        )}
       </Dialog>
 
       {/* Snapshot Browser Modal */}
@@ -1957,8 +2192,9 @@ export function BackupsDashboard() {
                   <div key={e.id} className="px-3 py-2 flex items-center justify-between gap-2">
                     <button onClick={() => e.type === "DIRECTORY" && void loadSnapshotEntries(openSnap, e.relativePath, "", "", 0)} className="truncate text-left flex-1 hover:underline flex items-center gap-1.5">
                       {e.type === "DIRECTORY" ? <FolderOpen size={13} className="text-sky-500 shrink-0" /> : <HardDrive size={12} className="text-[hsl(var(--muted-foreground))] shrink-0" />}
-                      <span className="truncate">{snapSearch || snapChangeFilter ? e.relativePath : e.name}</span>
+                      <span className="truncate">{appliedSnapSearch || appliedSnapFilter ? e.relativePath : e.name}</span>
                     </button>
+                    {e.type === "FILE" && <span className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums shrink-0">{formatBytes(Number(e.size || 0))}</span>}
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] shrink-0">{e.changeKind}</span>
                     <button onClick={() => openRestoreModal(openSnap, e.relativePath, e.type === "FILE" ? Number(e.size || 0) : null)} className="px-2 py-1 rounded border hover:bg-[hsl(var(--accent))] shrink-0">Restore…</button>
                   </div>
@@ -1969,8 +2205,8 @@ export function BackupsDashboard() {
               <div className="flex items-center justify-between pt-1">
                 <span className="text-[hsl(var(--muted-foreground))]">Showing {snapOffset + 1}–{Math.min(snapTotal, snapOffset + snapEntries.length)} of {snapTotal}</span>
                 <div className="flex gap-1.5">
-                  <button disabled={snapLoading || snapOffset === 0} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, Math.max(0, snapOffset - 150))} className="px-2.5 py-1 border rounded disabled:opacity-40">Prev</button>
-                  <button disabled={snapLoading || snapOffset + 150 >= snapTotal} onClick={() => void loadSnapshotEntries(openSnap, snapParent, snapSearch, snapChangeFilter, snapOffset + 150)} className="px-2.5 py-1 border rounded disabled:opacity-40">Next</button>
+                  <button disabled={snapLoading || snapOffset === 0} onClick={() => void loadSnapshotEntries(openSnap, snapParent, appliedSnapSearch, appliedSnapFilter, Math.max(0, snapOffset - 150))} className="px-2.5 py-1 border rounded disabled:opacity-40">Prev</button>
+                  <button disabled={snapLoading || snapOffset + 150 >= snapTotal} onClick={() => void loadSnapshotEntries(openSnap, snapParent, appliedSnapSearch, appliedSnapFilter, snapOffset + 150)} className="px-2.5 py-1 border rounded disabled:opacity-40">Next</button>
                 </div>
               </div>
             )}

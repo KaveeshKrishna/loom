@@ -226,7 +226,7 @@ export function BackupMap({
     }
   }, []);
 
-  const [isDesktop, setIsDesktop] = useState(true);
+  const [isDesktop, setIsDesktop] = useState(false);
 
   useEffect(() => {
     const mq = window.matchMedia("(min-width: 768px)");
@@ -400,7 +400,7 @@ export function BackupMap({
           dimmed: Boolean(activeFocusId && !focusSet.has(id)),
         },
       });
-      curRepoY += r.degradedStripes > 0 ? 148 : 126;
+      curRepoY += r.degradedStripes > 0 ? 156 : 132;
     });
 
     let curDriveY = 20;
@@ -485,6 +485,16 @@ export function BackupMap({
       <div className="border rounded-xl p-6 text-center text-xs text-rose-500 space-y-2">
         <p>{error ?? "Could not render Backup Map."}</p>
         <button type="button" onClick={() => void load()} className="px-3 py-1 rounded border text-[hsl(var(--foreground))] hover:bg-[hsl(var(--accent))]">Retry</button>
+      </div>
+    );
+  }
+
+  if (data.folders.length === 0 && data.policies.length === 0 && data.repos.length === 0 && data.drives.length === 0) {
+    return (
+      <div className="border rounded-2xl py-16 px-4 text-center text-xs text-[hsl(var(--muted-foreground))] space-y-2 bg-[hsl(var(--card))]">
+        <Layers size={28} className="mx-auto opacity-50" />
+        <p className="font-semibold text-sm text-[hsl(var(--foreground))]">No backup topology yet</p>
+        <p>Connect Google Drives and create a Vault + Policy to visualize data flow here.</p>
       </div>
     );
   }

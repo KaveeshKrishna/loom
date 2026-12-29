@@ -206,6 +206,15 @@ export function DriveBrowser() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const renameDoneRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    };
+  }, []);
 
   const canCreateHere = Boolean(
     account?.permissions.canUpload && (section === "my-drive" || (section === "shared-drives" && Boolean(folderId)))
@@ -228,6 +237,9 @@ export function DriveBrowser() {
   const loadFiles = useCallback(
     async (appendToken?: string) => {
       if (!accountId) return;
+      loadAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      loadAbortRef.current = ctrl;
       if (!appendToken) {
         setLoading(true);
         setLoadError(null);
@@ -236,8 +248,9 @@ export function DriveBrowser() {
         const q = new URLSearchParams({ section, type: typeFilter });
         if (folderId) q.set("folderId", folderId);
         if (appendToken) q.set("pageToken", appendToken);
-        const res = await fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files?${q.toString()}`, { cache: "no-store" });
+        const res = await fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files?${q.toString()}`, { cache: "no-store", signal: ctrl.signal });
         const d = await res.json().catch(() => ({}));
+        if (ctrl.signal.aborted) return;
         if (!res.ok) {
           const msg = d.error ?? `Failed to load Drive folder (${res.status})`;
           if (!appendToken) setLoadError(msg);
@@ -248,12 +261,13 @@ export function DriveBrowser() {
         setCrumbs(d.breadcrumbs ?? []);
         setCurrentFolderId(d.currentFolderId || "root");
         setNextPageToken(d.nextPageToken ?? null);
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError" || ctrl.signal.aborted) return;
         const msg = "Network error loading Google Drive folder.";
         if (!appendToken) setLoadError(msg);
         toast.error(msg);
       } finally {
-        setLoading(false);
+        if (loadAbortRef.current === ctrl) setLoading(false);
       }
     },
     [accountId, section, folderId, typeFilter]
@@ -456,6 +470,8 @@ export function DriveBrowser() {
   };
 
   const commitInlineRename = async (item: DriveItem, rawName: string) => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
     const name = rawName.trim();
     setInlineRename(null);
     if (!name || name === item.name) return;
@@ -1172,9 +1188,10 @@ export function DriveBrowser() {
                         value={inlineRename.value}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => setInlineRename({ id: item.id, value: e.target.value })}
+                        onFocus={() => { renameDoneRef.current = false; }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") void commitInlineRename(item, inlineRename.value);
-                          else if (e.key === "Escape") setInlineRename(null);
+                          if (e.key === "Enter") { e.preventDefault(); void commitInlineRename(item, inlineRename.value); }
+                          else if (e.key === "Escape") { renameDoneRef.current = true; setInlineRename(null); }
                         }}
                         onBlur={() => void commitInlineRename(item, inlineRename.value)}
                         className="w-full text-xs px-1 py-0.5 rounded bg-[hsl(var(--accent))] border border-[hsl(var(--primary))]"
@@ -1244,9 +1261,10 @@ export function DriveBrowser() {
                         value={inlineRename.value}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => setInlineRename({ id: item.id, value: e.target.value })}
+                        onFocus={() => { renameDoneRef.current = false; }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") void commitInlineRename(item, inlineRename.value);
-                          else if (e.key === "Escape") setInlineRename(null);
+                          if (e.key === "Enter") { e.preventDefault(); void commitInlineRename(item, inlineRename.value); }
+                          else if (e.key === "Escape") { renameDoneRef.current = true; setInlineRename(null); }
                         }}
                         onBlur={() => void commitInlineRename(item, inlineRename.value)}
                         className="w-full max-w-xs text-sm px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] border border-[hsl(var(--primary))]"

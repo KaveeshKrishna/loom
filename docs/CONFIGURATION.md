@@ -17,6 +17,7 @@ Both folders must be accessible to uid 1000. See [Installation → File permissi
 |---|---|---|---|
 | `LOOM_BIND` | `127.0.0.1` | No | Host address the web app's port is published on. Keep `127.0.0.1` and reach Loom through a reverse proxy or tunnel (see [REVERSE-PROXY.md](REVERSE-PROXY.md)). Use `0.0.0.0` only if you understand the exposure. |
 | `LOOM_PORT` | `8085` | No | Host port for the web app (the container listens on 3000). |
+| `LOOM_TRUSTED_IP_HEADER` | unset | No | Optional proxy header holding the real visitor IP (e.g. `cf-connecting-ip` behind Cloudflare). Falls back to the rightmost `X-Forwarded-For` hop, then `X-Real-IP`. |
 
 ## Database
 
@@ -60,6 +61,8 @@ All optional, with sensible defaults. Leave them unset unless you have a reason.
 | `LOOM_MAX_TRANSCODES` | `auto` (1–4) | 1 to 8 | Concurrent video transcodes for HLS streaming (`auto` adapts to CPU count and available RAM). |
 | `LOOM_SCAN_UPLOAD_SETTLE_MS` | `auto` (`8000` eco / `5000` balanced / `3000` fast) | 0 to 120000 | Milliseconds after the last upload activity before background processing resumes. Deferring thumbnails & previews gives uploads full CPU/disk bandwidth. |
 | `LOOM_AUDIT_RETENTION_DAYS` | `180` | at least 1 | How long audit log entries are kept. |
+| `LOOM_SCANNER_MEM_LIMIT` | `1200m` | Docker limit | Memory limit for `loom-scanner` in `compose.yml`. |
+| `LOOM_SCANNER_MAX_OLD_SPACE_MB` | `768` | MB | V8 heap cap passed via `NODE_OPTIONS=--max-old-space-size=...` to `loom-scanner`. |
 
 ## LAN access for the apps
 

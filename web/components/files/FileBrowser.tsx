@@ -168,7 +168,7 @@ export function FileBrowser({
     const firstIdx = display.findIndex((n) => n.id === matches[0].id);
     if (firstIdx >= 0) setFocusIdx(firstIdx);
     setTimeout(() => {
-      const el = document.querySelector<HTMLElement>(`[data-node-id="${matches[0].id}"]`);
+      const el = document.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(matches[0].id)}"]`);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 120);
   }, [focusNames, loading, display]);
@@ -386,7 +386,10 @@ export function FileBrowser({
         setDropActive(false);
         const raw = e.dataTransfer.getData(LOOM_DRAG_TYPE);
         if (raw) {
-          const paths: string[] = JSON.parse(raw).filter((p: string) => p !== folder.relativePath);
+          let parsed: unknown;
+          try { parsed = JSON.parse(raw); } catch { return; }
+          if (!Array.isArray(parsed)) return;
+          const paths: string[] = parsed.filter((x): x is string => typeof x === "string" && x !== folder.relativePath);
           if (paths.length === 0) return;
           if (e.altKey || e.ctrlKey) await copyItems(paths, folder.relativePath);
           else await moveItems(paths, folder.relativePath);
@@ -439,13 +442,13 @@ export function FileBrowser({
           move(n - 1);
           break;
         case "Enter":
-          if (!cur) return;
+          if (!cur || t.closest("button, a")) return;
           e.preventDefault();
           if (e.altKey) showDetailsFor(cur);
           else open(cur);
           break;
         case " ":
-          if (!cur) return;
+          if (!cur || t.closest("button, a")) return;
           e.preventDefault();
           handlers.onToggleSelect(cur, { shiftKey: false, ctrlOrMeta: true });
           break;
@@ -495,7 +498,7 @@ export function FileBrowser({
   useEffect(() => {
     const node = display[focusIdx];
     if (!node) return;
-    const el = document.querySelector<HTMLElement>(`[data-node-id="${node.id}"]`);
+    const el = document.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(node.id)}"]`);
     if (el && document.activeElement && (document.activeElement as HTMLElement).dataset?.nodeId) el.focus({ preventScroll: false });
   }, [focusIdx, display]);
 

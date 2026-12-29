@@ -7,7 +7,7 @@ import { TopBar } from "./TopBar";
 import { TopBarProvider, useSearch, useNav, type UserCapabilities } from "./TopBarContext";
 import { ClipboardProvider } from "./ClipboardContext";
 import { UploadProvider } from "./UploadContext";
-import { DriveActivityProvider } from "@/components/gdrive/DriveActivityContext";
+import { DriveActivityProvider, DriveActivityWidget } from "@/components/gdrive/DriveActivityContext";
 import { LiveProvider } from "@/lib/client/live";
 import { UploadWidget } from "./UploadWidget";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -156,7 +156,11 @@ function MainShellInner({ children, userName, userEmail, isOwner }: MainShellPro
         </main>
       </div>
 
-      <UploadWidget />
+      {/* Unified bottom-right Activity Stack: local uploads + Google Drive transfers never overlap */}
+      <div className="fixed bottom-24 md:bottom-6 right-4 md:right-6 z-40 flex flex-col items-end gap-3 pointer-events-none max-w-[calc(100vw-2rem)]">
+        <DriveActivityWidget />
+        <UploadWidget />
+      </div>
       <Toaster />
       <DialogHost />
       <CollisionHost />
