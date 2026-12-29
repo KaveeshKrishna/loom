@@ -4,6 +4,10 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.7.2
+
+- **Encrypted `.lmenc` downloads save with original filename & extension:** Parses RFC 5987 `Content-Disposition` headers (`filename*=UTF-8''...` / `filename="..."`, path-traversal & reserved-name sanitized) on Google Drive downloads while keeping `.loomdownload` partial resume files stable, updates Transfers batch/item titles to the decrypted filename immediately, trusts decrypted `Content-Range`/`Content-Length` sizes, and clearly shows **Decrypting & downloading** / **Decrypting** / **Decrypted** states.
+
 ## 1.7.1
 
 - **Google Drive download resume & progress fixes:** Enabled `ETag`/`If-Range`-verified resume for Google Drive downloads (matching Loom `3.3.1`), added `Store::set_size` so downloaded size updates immediately from `Content-Range`/`Content-Length` instead of staying at `0 B / 0 B`, strictly validated `gdrive://` account/file IDs and re-encoded `exportMime`, and restricted external link launches to `http`/`https` schemes.

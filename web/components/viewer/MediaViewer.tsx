@@ -244,7 +244,7 @@ export function MediaViewer({ nodes, index, onIndexChange, onClose, onShowDetail
           </button>
         )}
         {allowDownload && (
-          <a href={src.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="p-2 rounded-full hover:bg-white/10" aria-label="Download" title="Download">
+          <a href={src.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="p-2 rounded-full hover:bg-white/10" aria-label={node.name.toLowerCase().endsWith(".lmenc") ? "Decrypt & download" : "Download"} title={node.name.toLowerCase().endsWith(".lmenc") ? "Decrypt & download" : "Download"}>
             <Download size={18} />
           </a>
         )}
@@ -672,6 +672,7 @@ function AudioStage({ node, adapter, onEnded }: { node: LNode; adapter: MediaSou
 // ─── Other ───────────────────────────────────────────────────────────────────
 
 function OtherStage({ node, adapter, allowDownload, extUrl }: { node: LNode; adapter: MediaSourceAdapter; allowDownload: boolean; extUrl: string | null }) {
+  const isEnc = node.name.toLowerCase().endsWith(".lmenc");
   return (
     <div className="bg-[hsl(var(--card))] text-[hsl(var(--foreground))] rounded-2xl p-8 flex flex-col items-center gap-3 max-w-sm text-center shadow-2xl">
       <div className="w-20 h-20 rounded-2xl bg-[hsl(var(--accent))] flex items-center justify-center">
@@ -679,12 +680,12 @@ function OtherStage({ node, adapter, allowDownload, extUrl }: { node: LNode; ada
       </div>
       <p className="font-medium break-all">{node.name}</p>
       <p className="text-sm text-[hsl(var(--muted-foreground))] flex items-center gap-1.5">
-        <FileQuestion size={14} /> No preview for this type of file
+        <FileQuestion size={14} className="shrink-0" /> {isEnc ? "Encrypted on Drive (.lmenc) — decrypted automatically on download" : "No preview for this type of file"}
       </p>
       <div className="mt-2 flex flex-wrap justify-center gap-2">
         {allowDownload && (
-          <a href={adapter.serveUrl(node, true)} download={node.name.toLowerCase().endsWith(".lmenc") ? undefined : node.name} data-loom-name={node.name} className="px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
-            <Download size={15} /> Download{node.size != null ? ` (${formatBytes(Number(node.size))})` : ""}
+          <a href={adapter.serveUrl(node, true)} download={isEnc ? undefined : node.name} data-loom-name={node.name} className="px-4 py-2 rounded-lg bg-[hsl(var(--primary))] text-white text-sm font-medium flex items-center gap-2">
+            <Download size={15} /> {isEnc ? "Decrypt & Download" : "Download"}{node.size != null ? ` (${formatBytes(Number(node.size))})` : ""}
           </a>
         )}
         {extUrl && (

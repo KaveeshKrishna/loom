@@ -133,4 +133,38 @@ class UnitTest {
         assertTrue(safeLong.toByteArray(Charsets.UTF_8).size <= 240)
         assertTrue(safeLong.endsWith(".mp4"))
     }
+
+    @Test
+    fun parsesContentDispositionAndPersistsDownloadMeta() {
+        assertEquals(
+            "café + 1.jpg",
+            parseContentDispositionFilename("""attachment; filename="caf_.jpg"; filename*=UTF-8''caf%C3%A9%20%2B%201.jpg"""),
+        )
+        assertEquals(
+            "report (final).pdf",
+            parseContentDispositionFilename("""attachment; filename="report (final).pdf""""),
+        )
+        assertEquals(
+            "evil_name_.exe",
+            parseContentDispositionFilename("""attachment; filename="ignored.txt"; filename*=UTF-8''../../evil:name?.exe"""),
+        )
+        assertEquals(
+            "_CON.txt",
+            parseContentDispositionFilename("""attachment; filename="CON.txt""""),
+        )
+        assertEquals(null, parseContentDispositionFilename("""attachment; filename="..""""))
+        assertEquals("Download/Loom/photo.jpg", replaceFileName("Download/Loom/loom-abc123.lmenc", "photo.jpg"))
+
+        val db = File(tmp.root, "dm.db")
+        val s = Store.open(db)
+        val b = s.createBatch(Direction.Download, "loom-abc123.lmenc", "gdrive://acc_1", "Download/Loom", OnConflict.KeepBoth)
+        s.insertItems(b, OnConflict.KeepBoth, listOf(NewItem("file", "Download/Loom/loom-abc123.lmenc", "gdrive://acc_1/file_9", 0, 0, OnConflict.KeepBoth)))
+        val item = s.items(b, 0, 10).single()
+        s.setDownloadMeta(item.id, b, "vacation.jpg", encrypted = true)
+        assertEquals("vacation.jpg", s.batchInfo(b)!!.title)
+        val updated = s.items(b, 0, 10).single()
+        assertEquals("vacation.jpg", updated.displayName)
+        assertTrue(updated.encrypted)
+        s.close()
+    }
 }

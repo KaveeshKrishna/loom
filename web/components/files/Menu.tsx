@@ -16,6 +16,7 @@ export interface MenuItem {
   onClick?: () => void;
   href?: string;
   download?: string;
+  dataLoomName?: string;
   danger?: boolean;
   disabled?: boolean;
   checked?: boolean;
@@ -122,7 +123,7 @@ export function Menu({
           <div key={i}>
             {item.separatorBefore && <div className="my-1 border-t" />}
             {item.href && !item.disabled ? (
-              <a role="menuitem" href={item.href} download={item.download} className={cls} onClick={onClose}>
+              <a role="menuitem" href={item.href} download={item.download} data-loom-name={item.dataLoomName} className={cls} onClick={onClose}>
                 {inner}
               </a>
             ) : (

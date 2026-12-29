@@ -2,6 +2,13 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.3.2
+
+- **Encrypted `.lmenc` Google Drive Download Filenames & Decryption Visibility:**
+  - Fixed context-menu downloads missing `data-loom-name` (`MenuItem.dataLoomName` in `Menu.tsx`), which caused native apps to save `.lmenc` downloads as `drive-download` with no extension.
+  - Added clear decryption feedback across Web (`DriveActivityContext`, `DriveBrowser`, `MediaViewer`), Windows (`1.7.2`), and Android (`1.6.2`) — labels, tooltips, toasts, and Transfers states now clearly show **Decrypt & Download** / **Decrypting** / **Decrypted** as part of downloading `.lmenc` files.
+  - Native Windows and Android downloaders now parse RFC 5987 `Content-Disposition` filenames (`filename*=UTF-8''...`, falling back to `filename="..."` with strict path-traversal and reserved-name sanitization), persist `display_name`/`encrypted` in SQLite (keeping partial resume files keyed to the original path), update single-file batch titles immediately, trust decrypted `Content-Range`/`Content-Length` over any stale size, and set Android `MediaStore` `MIME_TYPE` from the decrypted file extension.
+
 ## 3.3.1
 
 - **No-Change Backup Skip:** When a manual (**Back up now**) or scheduled backup policy detects zero added, modified, or deleted files since the previous snapshot, Loom skips creating a snapshot or run entry and posts a `BACKUP_NO_CHANGES` notification for enabled Owners (with an `auditLog` entry `BACKUP_SKIPPED_NO_CHANGES`).

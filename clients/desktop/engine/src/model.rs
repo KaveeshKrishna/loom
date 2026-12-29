@@ -195,6 +195,8 @@ pub struct ItemView {
     pub attempts: i64,
     pub result_path: Option<String>,
     pub next_try_at: i64,
+    pub display_name: Option<String>,
+    pub encrypted: bool,
 }
 
 /// A file whose name is taken in Loom, waiting for a decision.

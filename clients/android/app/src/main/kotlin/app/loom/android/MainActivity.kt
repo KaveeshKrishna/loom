@@ -427,7 +427,15 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
                 val e = app.engine.value ?: return@withStorage
                 e.download(DownloadRequest(r.items.map { RemoteEntry(it.first, it.second, it.third) }, app.files.downloadRoot, zip = r.zip))
                 KeepAlive.ensure(this)
-                web?.bridge?.toast(if (r.zip) "Making a ZIP in Download/Loom" else "Downloading to Download/Loom", action = "transfers")
+                val isEnc = !r.zip && r.items.size == 1 && r.items[0].second.lowercase().endsWith(".lmenc")
+                web?.bridge?.toast(
+                    when {
+                        r.zip -> "Making a ZIP in Download/Loom"
+                        isEnc -> "Decrypting & downloading to Download/Loom"
+                        else -> "Downloading to Download/Loom"
+                    },
+                    action = "transfers",
+                )
             }
             PageRequest.OpenTransfers -> screen = Screen.Transfers
             PageRequest.OpenSettings -> screen = Screen.Settings
@@ -504,7 +512,10 @@ class MainActivity : ComponentActivity(), LoomWeb.Events {
     override fun onDownload(path: String, name: String) = withStorage {
         app.engine.value?.download(DownloadRequest(listOf(RemoteEntry(path, name, false)), app.files.downloadRoot))
         KeepAlive.ensure(this)
-        web?.bridge?.toast("Downloading to Download/Loom", action = "transfers")
+        web?.bridge?.toast(
+            if (name.lowercase().endsWith(".lmenc")) "Decrypting & downloading to Download/Loom" else "Downloading to Download/Loom",
+            action = "transfers",
+        )
     }
 
     override fun onFileChooser(callback: ValueCallback<Array<Uri>>, multiple: Boolean): Boolean {

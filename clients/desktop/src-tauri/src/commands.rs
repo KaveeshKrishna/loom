@@ -533,8 +533,18 @@ pub async fn download_entries(a: &AppRef, entries: Vec<RemoteEntry>) {
         [one] => one.name.clone(),
         many => format!("{} items", many.len()),
     };
+    let is_enc = entries.len() == 1 && entries[0].name.to_ascii_lowercase().ends_with(".lmenc");
     match engine.download(loom_engine::DownloadRequest { entries, local_dir: dir.clone(), title: None }).await {
-        Ok(_) => crate::page_toast(a, "info", &format!("Downloading {what} to {}", dir.display()), true),
+        Ok(_) => crate::page_toast(
+            a,
+            "info",
+            &if is_enc {
+                format!("Decrypting & downloading {what} to {}", dir.display())
+            } else {
+                format!("Downloading {what} to {}", dir.display())
+            },
+            true,
+        ),
         Err(e) => {
             tracing::warn!("download failed to start: {e}");
             crate::page_toast(a, "error", &format!("Couldn't start the download: {e}"), false);

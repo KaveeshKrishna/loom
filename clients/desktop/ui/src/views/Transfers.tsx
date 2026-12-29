@@ -448,7 +448,7 @@ function batchStatus(b: Batch): { text: string; tone: "muted" | "primary" | "suc
   if (b.paused) return { text: "Paused", tone: "muted" };
   if (b.scanning) return { text: "Finding files…", tone: "primary" };
   if (b.filesFailed) return { text: `${count(b.filesFailed, "file")} failed`, tone: "danger" };
-  if (b.bytesPerSecond > 0) return { text: speed(b.bytesPerSecond), tone: "primary" };
+  if (b.bytesPerSecond > 0) return { text: b.title.toLowerCase().endsWith(".lmenc") ? `Decrypting · ${speed(b.bytesPerSecond)}` : speed(b.bytesPerSecond), tone: "primary" };
   return { text: "Waiting", tone: "muted" };
 }
 
@@ -579,9 +579,11 @@ function BatchRow({
 function itemStatus(it: Item): { text: string; tone: string } {
   switch (it.state) {
     case "done":
-      return { text: "Done", tone: "text-[hsl(var(--success))]" };
-    case "running":
-      return { text: it.size ? `${Math.floor((it.bytesDone / it.size) * 100)}%` : "…", tone: "text-[hsl(var(--primary))]" };
+      return { text: it.encrypted ? "Decrypted" : "Done", tone: "text-[hsl(var(--success))]" };
+    case "running": {
+      const pct = it.size ? `${Math.floor((it.bytesDone / it.size) * 100)}%` : "…";
+      return { text: it.encrypted ? `Decrypting · ${pct}` : pct, tone: "text-[hsl(var(--primary))]" };
+    }
     case "waiting":
       return { text: "Retrying soon", tone: "text-[hsl(var(--warning))]" };
     case "conflict":
@@ -620,8 +622,8 @@ function Files({ batch, onChanged }: { batch: Batch; onChanged: () => void }) {
           return (
             <li key={it.id} className="group flex items-center gap-3 px-4 py-1.5 pl-[3.25rem] text-[13px] hover:bg-[hsl(var(--accent))]">
               {it.state === "failed" ? <FileWarning size={14} className="shrink-0 text-[hsl(var(--danger))]" /> : <span className="w-[14px] shrink-0" />}
-              <span className="min-w-0 flex-1 truncate" title={it.remotePath}>
-                {fileName(it.remotePath)}
+              <span className="min-w-0 flex-1 truncate" title={it.displayName ?? it.remotePath}>
+                {it.displayName ?? (it.resultPath ? fileName(it.resultPath) : it.remotePath.startsWith("gdrive://") ? fileName(it.localPath) : fileName(it.remotePath))}
                 {it.error && it.state !== "done" && <span className="ml-2 text-xs text-[hsl(var(--muted-foreground))]">{it.error}</span>}
               </span>
               {it.state === "running" && <Progress value={it.size ? it.bytesDone / it.size : 0} className="w-24 shrink-0" />}

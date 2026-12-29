@@ -62,6 +62,8 @@ export interface Item {
   attempts: number;
   resultPath: string | null;
   nextTryAt: number;
+  displayName?: string | null;
+  encrypted?: boolean;
 }
 
 export interface Conflict {

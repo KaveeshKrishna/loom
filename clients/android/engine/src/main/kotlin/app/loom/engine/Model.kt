@@ -137,6 +137,8 @@ data class ItemView(
     val attempts: Long,
     val resultPath: String?,
     val nextTryAt: Long,
+    val displayName: String? = null,
+    val encrypted: Boolean = false,
 )
 
 /** A file whose name is taken in Loom, waiting for a decision. */

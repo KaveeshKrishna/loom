@@ -51,6 +51,8 @@ private val SCHEMA = listOf(
       client_ref TEXT NOT NULL,
       etag TEXT,
       result_path TEXT,
+      display_name TEXT,
+      encrypted INTEGER NOT NULL DEFAULT 0,
       next_try_at INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL
     )""",
@@ -81,6 +83,8 @@ data class Item(
     val sessionId: String?,
     val clientRef: String,
     val etag: String?,
+    val displayName: String? = null,
+    val encrypted: Boolean = false,
 )
 
 data class BatchInfo(val direction: Direction, val title: String, val remoteDir: String, val localDir: String?, val policy: OnConflict, val state: String)
@@ -127,6 +131,13 @@ class Store private constructor(private val conn: SQLiteConnection) {
         for (s in SCHEMA) conn.prepare(s).use { st -> while (st.step()) Unit }
         if (rows("PRAGMA table_info(batches)") { it.getText(1) }.none { it == "remote_batch_id" }) {
             exec("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT")
+        }
+        val itemColumns = rows("PRAGMA table_info(items)") { it.getText(1) }
+        if (itemColumns.none { it == "display_name" }) {
+            exec("ALTER TABLE items ADD COLUMN display_name TEXT")
+        }
+        if (itemColumns.none { it == "encrypted" }) {
+            exec("ALTER TABLE items ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -359,7 +370,8 @@ class Store private constructor(private val conn: SQLiteConnection) {
 
     private val itemCols =
         """i.id, i.batch_id, b.direction, i.kind, i.local_path, i.remote_path, b.remote_dir, i.size, i.mtime_ms,
-           i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag"""
+           i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag,
+           i.display_name, i.encrypted"""
 
     private fun itemFrom(r: SQLiteStatement) = Item(
         id = r.getLong(0),
@@ -379,6 +391,8 @@ class Store private constructor(private val conn: SQLiteConnection) {
         sessionId = r.text(14),
         clientRef = r.getText(15),
         etag = r.text(16),
+        displayName = r.text(17),
+        encrypted = r.lng(18) != 0L,
     )
 
     /** Next items to start: queued (or waiting whose time has come), oldest batch first. */
@@ -434,6 +448,22 @@ class Store private constructor(private val conn: SQLiteConnection) {
     fun setEtag(id: ItemId, etag: String?) = locked {
         exec("UPDATE items SET etag = ? WHERE id = ?", etag, id)
         Unit
+    }
+
+    /** Record server-supplied decrypted filename / encryption flag for a download. */
+    fun setDownloadMeta(id: ItemId, batchId: BatchId, displayName: String?, encrypted: Boolean) = locked {
+        tx {
+            exec(
+                "UPDATE items SET display_name = COALESCE(?, display_name), encrypted = CASE WHEN ? THEN 1 ELSE encrypted END, updated_at = ? WHERE id = ?",
+                displayName, if (encrypted) 1 else 0, nowMs(), id,
+            )
+            if (!displayName.isNullOrBlank()) {
+                val fileCount = rows("SELECT COUNT(*) FROM items WHERE batch_id = ? AND kind != 'dir'", batchId) { it.getLong(0) }.firstOrNull() ?: 0L
+                if (fileCount == 1L) {
+                    exec("UPDATE batches SET title = ? WHERE id = ?", displayName, batchId)
+                }
+            }
+        }
     }
 
     fun finish(id: ItemId, resultPath: String?) = locked {
@@ -528,13 +558,27 @@ class Store private constructor(private val conn: SQLiteConnection) {
 
     fun items(batch: BatchId, offset: Long, limit: Long): List<ItemView> = locked {
         rows(
-            """SELECT id, batch_id, local_path, remote_path, size, bytes_done, state, error, attempts, result_path, next_try_at
+            """SELECT id, batch_id, local_path, remote_path, size, bytes_done, state, error, attempts, result_path, next_try_at, display_name, encrypted
                FROM items WHERE batch_id = ? AND kind != 'dir'
                ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'conflict' THEN 1 WHEN 'failed' THEN 2 WHEN 'waiting' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, id
                LIMIT ? OFFSET ?""",
             batch, limit, offset,
         ) {
-            ItemView(it.getLong(0), it.getLong(1), it.getText(2), it.getText(3), it.getLong(4), it.getLong(5), ItemState.parse(it.getText(6)), it.text(7), it.getLong(8), it.text(9), it.getLong(10))
+            ItemView(
+                it.getLong(0),
+                it.getLong(1),
+                it.getText(2),
+                it.getText(3),
+                it.getLong(4),
+                it.getLong(5),
+                ItemState.parse(it.getText(6)),
+                it.text(7),
+                it.getLong(8),
+                it.text(9),
+                it.getLong(10),
+                it.text(11),
+                it.lng(12) != 0L,
+            )
         }
     }
 

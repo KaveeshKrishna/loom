@@ -66,6 +66,123 @@ fun safeLocalName(name: String): String {
     return s
 }
 
+private fun pctDecodeUtf8(input: String): String? {
+    val out = java.io.ByteArrayOutputStream(input.length)
+    var i = 0
+    val bytes = input.toByteArray(Charsets.ISO_8859_1)
+    while (i < bytes.size) {
+        if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) {
+            val hi = Character.digit(bytes[i + 1].toInt().toChar(), 16)
+            val lo = Character.digit(bytes[i + 2].toInt().toChar(), 16)
+            if (hi >= 0 && lo >= 0) {
+                out.write((hi shl 4) or lo)
+                i += 3
+                continue
+            }
+        }
+        out.write(bytes[i].toInt())
+        i++
+    }
+    return try {
+        val dec = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        dec.decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString()
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * Extract and sanitize the filename from an HTTP `Content-Disposition` header
+ * (prefers RFC 5987 `filename*=UTF-8''...` over `filename="..."`, strips paths
+ * and applies FAT/exFAT/Windows-safe sanitization).
+ */
+fun parseContentDispositionFilename(header: String?): String? {
+    if (header.isNullOrBlank()) return null
+    val parts = ArrayList<String>()
+    val cur = StringBuilder()
+    var inQuotes = false
+    var escaped = false
+    for (ch in header) {
+        if (escaped) {
+            cur.append(ch)
+            escaped = false
+            continue
+        }
+        if (ch == '\\' && inQuotes) {
+            cur.append(ch)
+            escaped = true
+            continue
+        }
+        if (ch == '"') {
+            inQuotes = !inQuotes
+            cur.append(ch)
+            continue
+        }
+        if (ch == ';' && !inQuotes) {
+            parts.add(cur.toString())
+            cur.setLength(0)
+            continue
+        }
+        cur.append(ch)
+    }
+    if (cur.isNotEmpty()) parts.add(cur.toString())
+
+    var star: String? = null
+    var plain: String? = null
+    for (part in parts) {
+        val eq = part.indexOf('=')
+        if (eq <= 0) continue
+        val key = part.substring(0, eq).trim().lowercase()
+        val value = part.substring(eq + 1).trim()
+        if (key == "filename*") {
+            val firstQuote = value.indexOf('\'')
+            val encoded = if (firstQuote >= 0) {
+                val secondQuote = value.indexOf('\'', firstQuote + 1)
+                if (secondQuote >= 0) value.substring(secondQuote + 1) else value.substring(firstQuote + 1)
+            } else {
+                value.trim('"')
+            }
+            val decoded = pctDecodeUtf8(encoded)
+            if (!decoded.isNullOrBlank()) star = decoded
+        } else if (key == "filename") {
+            val unquoted = if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+                val inner = value.substring(1, value.length - 1)
+                val sb = StringBuilder(inner.length)
+                var esc = false
+                for (c in inner) {
+                    if (esc) {
+                        sb.append(c)
+                        esc = false
+                    } else if (c == '\\') {
+                        esc = true
+                    } else {
+                        sb.append(c)
+                    }
+                }
+                sb.toString()
+            } else {
+                value
+            }
+            if (unquoted.isNotBlank()) plain = unquoted
+        }
+    }
+
+    val raw = star ?: plain ?: return null
+    val leaf = raw.split('/', '\\').lastOrNull { it.trim().isNotEmpty() }?.trim() ?: return null
+    if (leaf.isEmpty() || leaf == "." || leaf == "..") return null
+    val safe = safeLocalName(leaf)
+    return if (safe.isEmpty() || safe == "." || safe == "..") null else safe
+}
+
+/** Replace only the final filename segment of [localPath] with a sanitized [newName]. */
+fun replaceFileName(localPath: String, newName: String): String {
+    val safe = safeLocalName(newName)
+    val sep = localPath.lastIndexOfAny(charArrayOf('/', '\\'))
+    return if (sep < 0) safe else localPath.substring(0, sep + 1) + safe
+}
+
 const val PART_SUFFIX = ".loomdownload"
 
 /** `name.ext`, or `name (1).ext`, … — the first that doesn't exist. */

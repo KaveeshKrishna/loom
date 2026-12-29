@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS items (
   client_ref TEXT NOT NULL,
   etag TEXT,
   result_path TEXT,
+  display_name TEXT,
+  encrypted INTEGER NOT NULL DEFAULT 0,
   next_try_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
@@ -79,6 +81,8 @@ pub struct Item {
     pub session_id: Option<String>,
     pub client_ref: String,
     pub etag: Option<String>,
+    pub display_name: Option<String>,
+    pub encrypted: bool,
 }
 
 /// (direction, title, remote_dir, local_dir, policy, state)
@@ -125,6 +129,8 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN display_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0", []);
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Store { conn: Arc::new(Mutex::new(conn)) };
         store.recover()?;
@@ -135,6 +141,8 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         let _ = conn.execute("ALTER TABLE batches ADD COLUMN remote_batch_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN display_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0", []);
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -392,7 +400,8 @@ impl Store {
         self.with(|c| {
             let mut st = c.prepare(
                 "SELECT i.id, i.batch_id, b.direction, i.kind, i.local_path, i.remote_path, b.remote_dir, i.size, i.mtime_ms,
-                        i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag
+                        i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag,
+                        i.display_name, i.encrypted
                  FROM items i JOIN batches b ON b.id = i.batch_id
                  WHERE i.state IN ('queued', 'waiting') AND i.next_try_at <= ? AND b.paused = 0 AND b.state IN ('active', 'scanning', 'rescan')
                  ORDER BY b.id, i.id LIMIT ?",
@@ -406,7 +415,8 @@ impl Store {
         self.with(|c| {
             c.query_row(
                 "SELECT i.id, i.batch_id, b.direction, i.kind, i.local_path, i.remote_path, b.remote_dir, i.size, i.mtime_ms,
-                        i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag
+                        i.conflict, b.on_conflict, i.state, i.attempts, i.bytes_done, i.session_id, i.client_ref, i.etag,
+                        i.display_name, i.encrypted
                  FROM items i JOIN batches b ON b.id = i.batch_id WHERE i.id = ?",
                 [id],
                 item_from_row,
@@ -464,6 +474,26 @@ impl Store {
 
     pub fn set_etag(&self, id: ItemId, etag: Option<&str>) -> Result<()> {
         self.with(|c| c.execute("UPDATE items SET etag = ? WHERE id = ?", params![etag, id]).map(|_| ()))
+    }
+
+    /// Record the server-supplied decrypted filename / encryption flag for a download.
+    /// For single-file batches, also update the batch title so Transfers shows the real name immediately.
+    pub fn set_download_meta(&self, id: ItemId, batch_id: BatchId, display_name: Option<&str>, encrypted: bool) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "UPDATE items SET display_name = COALESCE(?, display_name), encrypted = CASE WHEN ? THEN 1 ELSE encrypted END, updated_at = ? WHERE id = ?",
+                params![display_name, encrypted as i64, now_ms(), id],
+            )?;
+            if let Some(name) = display_name {
+                let file_count: i64 = tx.query_row("SELECT COUNT(*) FROM items WHERE batch_id = ? AND kind = 'file'", [batch_id], |r| r.get(0))?;
+                if file_count == 1 {
+                    tx.execute("UPDATE batches SET title = ? WHERE id = ?", params![name, batch_id])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn finish(&self, id: ItemId, result_path: Option<&str>) -> Result<()> {
@@ -585,7 +615,7 @@ impl Store {
     pub fn items(&self, batch: BatchId, offset: i64, limit: i64) -> Result<Vec<ItemView>> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT id, batch_id, local_path, remote_path, size, bytes_done, state, error, attempts, result_path, next_try_at
+                "SELECT id, batch_id, local_path, remote_path, size, bytes_done, state, error, attempts, result_path, next_try_at, display_name, encrypted
                  FROM items WHERE batch_id = ? AND kind = 'file'
                  ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'conflict' THEN 1 WHEN 'failed' THEN 2 WHEN 'waiting' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, id
                  LIMIT ? OFFSET ?",
@@ -604,6 +634,8 @@ impl Store {
                         attempts: r.get(8)?,
                         result_path: r.get(9)?,
                         next_try_at: r.get(10)?,
+                        display_name: r.get(11)?,
+                        encrypted: r.get::<_, i64>(12)? != 0,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -651,5 +683,7 @@ fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
         session_id: r.get(14)?,
         client_ref: r.get(15)?,
         etag: r.get(16)?,
+        display_name: r.get(17)?,
+        encrypted: r.get::<_, i64>(18)? != 0,
     })
 }

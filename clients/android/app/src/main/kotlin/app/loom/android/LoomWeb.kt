@@ -99,7 +99,7 @@ class LoomWeb(
         view.setDownloadListener { url, _, disposition, _, _ ->
             val u = Uri.parse(url)
             val gdMatch = Regex("^/api/gdrive/accounts/([A-Za-z0-9_-]+)/files/([A-Za-z0-9_-]+)/serve$").matchEntire(u.path.orEmpty())
-            val dispName = Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)").find(disposition ?: "")?.groupValues?.get(1)?.let { Uri.decode(it) }
+            val dispName = app.loom.engine.parseContentDispositionFilename(disposition)
             if (isSameOrigin(url) && u.path == "/api/files/serve") {
                 val path = u.getQueryParameter("path") ?: return@setDownloadListener
                 events.onDownload(path, dispName ?: path.substringAfterLast('/'))

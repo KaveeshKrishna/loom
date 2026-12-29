@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import app.loom.engine.JvmFiles
 import app.loom.engine.LocalStat
 import app.loom.engine.LoomException
@@ -160,9 +161,12 @@ class AndroidFiles(private val context: Context) : JvmFiles() {
         val folder = localPath.substringBeforeLast('/', "")
         try {
             if (Build.VERSION.SDK_INT >= 29) {
+                val ext = name.substringAfterLast('.', "").lowercase()
+                val mime = if (ext.isNotEmpty()) MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) else null
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                     put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$folder")
+                    if (!mime.isNullOrBlank()) put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                     if (mtimeMs > 0) put(MediaStore.MediaColumns.DATE_MODIFIED, mtimeMs / 1000)
                 }

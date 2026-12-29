@@ -815,7 +815,7 @@ export function DriveBrowser() {
         if (item.isGoogleWorkspace && item.exportOptions.length > 0) {
           out.push({ label: "Export / Download…", icon: <Download size={14} />, onClick: () => setExportItem(item), separatorBefore: true });
         } else {
-          out.push({ label: "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, download: item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name, separatorBefore: true });
+          out.push({ label: item.name.toLowerCase().endsWith(".lmenc") ? "Decrypt & Download" : "Download", icon: <Download size={14} />, href: `/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`, download: item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name, dataLoomName: item.name, separatorBefore: true });
         }
       } else {
         out.push({ label: `Download ZIP (${targets.length})`, icon: <Download size={14} />, onClick: () => downloadZip(targets.map((t) => t.id)), separatorBefore: true });
@@ -1165,7 +1165,7 @@ export function DriveBrowser() {
                     )}
                   </div>
                   <div className="p-2 flex items-center gap-1 min-h-[34px]">
-                    {item.name.toLowerCase().endsWith(".lmenc") && <Lock size={11} className="text-emerald-500 shrink-0" aria-label="Encrypted" />}
+                    {item.name.toLowerCase().endsWith(".lmenc") && <span title="Encrypted on Drive (.lmenc) — decrypted automatically when downloaded or opened in Loom" className="inline-flex shrink-0"><Lock size={11} className="text-emerald-500" aria-label="Encrypted" /></span>}
                     {isRenaming ? (
                       <input
                         autoFocus
@@ -1253,7 +1253,7 @@ export function DriveBrowser() {
                       />
                     ) : (
                       <p className="text-sm font-medium truncate flex items-center gap-1.5">
-                        {item.name.toLowerCase().endsWith(".lmenc") && <Lock size={11} className="text-emerald-500 shrink-0" />}
+                        {item.name.toLowerCase().endsWith(".lmenc") && <span title="Encrypted on Drive (.lmenc) — decrypted automatically when downloaded or opened in Loom" className="inline-flex shrink-0"><Lock size={11} className="text-emerald-500" aria-label="Encrypted" /></span>}
                         <span className="truncate">{item.name}</span>
                         {item.starred && <Star size={11} className="text-amber-500 fill-amber-500 shrink-0" />}
                       </p>
@@ -1273,7 +1273,7 @@ export function DriveBrowser() {
                       item.isGoogleWorkspace && item.exportOptions.length > 0 ? (
                         <button onClick={() => setExportItem(item)} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Export / Download"><Download size={14} /></button>
                       ) : (
-                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} download={item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name} data-loom-name={item.name} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title="Download"><Download size={14} /></a>
+                        <a href={`/api/gdrive/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(item.id)}/serve?download=1`} download={item.name.toLowerCase().endsWith(".lmenc") ? undefined : item.name} data-loom-name={item.name} className="hidden sm:inline-flex p-1.5 rounded hover:bg-[hsl(var(--accent))]" title={item.name.toLowerCase().endsWith(".lmenc") ? "Decrypt & download" : "Download"}><Download size={14} /></a>
                       )
                     )}
                     <button

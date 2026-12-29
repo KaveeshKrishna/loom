@@ -141,10 +141,13 @@ export function DriveActivityProvider({ children }: { children: ReactNode }) {
         if (!/^\/api\/gdrive\/accounts\/[^/]+\/files\/[^/]+\/serve$/.test(u.pathname)) return;
         if (u.searchParams.get("download") !== "1") return;
         const isExport = u.searchParams.has("exportMime");
+        const isEnc = (a.dataset.loomName || a.getAttribute("download") || "").toLowerCase().endsWith(".lmenc");
         toast.info(
           isExport
             ? "Preparing Google Workspace export download…"
-            : "Starting Google Drive download… (first byte waits for Google Drive)"
+            : isEnc
+              ? "Decrypting & downloading from Google Drive… (first byte waits for Google Drive)"
+              : "Starting Google Drive download… (first byte waits for Google Drive)"
         );
       } catch {
         /* ignore malformed href */

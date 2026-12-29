@@ -48,17 +48,138 @@ pub fn free_name(target: &Path) -> PathBuf {
         .expect("some name is free")
 }
 
+/// Percent-decode raw UTF-8 bytes without turning `+` into space (RFC 5987).
+fn pct_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Extract and sanitize the filename from an HTTP `Content-Disposition` header
+/// (prefers RFC 5987 `filename*=UTF-8''...` over `filename="..."`, strips paths
+/// and reserves Windows-safe names).
+pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in header.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            parts.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+
+    let mut star: Option<String> = None;
+    let mut plain: Option<String> = None;
+    for part in parts {
+        let Some((k, v)) = part.trim().split_once('=') else { continue };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "filename*" {
+            // ext-value = charset "'" [ language ] "'" value-chars
+            let encoded = if let Some((_, rest)) = val.split_once('\'') {
+                rest.split_once('\'').map(|(_, enc)| enc).unwrap_or(rest)
+            } else {
+                val.trim_matches('"')
+            };
+            if let Some(decoded) = pct_decode_utf8(encoded) {
+                if !decoded.trim().is_empty() {
+                    star = Some(decoded);
+                }
+            }
+        } else if key == "filename" {
+            let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                let inner = &val[1..val.len() - 1];
+                let mut s = String::with_capacity(inner.len());
+                let mut esc = false;
+                for c in inner.chars() {
+                    if esc {
+                        s.push(c);
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else {
+                        s.push(c);
+                    }
+                }
+                s
+            } else {
+                val.to_string()
+            };
+            if !unquoted.trim().is_empty() {
+                plain = Some(unquoted);
+            }
+        }
+    }
+
+    let raw = star.or(plain)?;
+    let leaf = raw.rsplit(['/', '\\']).find(|seg| !seg.trim().is_empty())?.trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return None;
+    }
+    let safe = crate::scan::safe_local_name(leaf);
+    if safe == "." || safe == ".." || safe.is_empty() {
+        return None;
+    }
+    Some(safe)
+}
+
 impl DownloadCtx {
     pub async fn run(&self, item: &Item, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
         let target = PathBuf::from(&item.local_path);
         if let Some(dir) = target.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
+        // Keep the `.loomdownload` part file keyed to `item.local_path` so paused/retried
+        // encrypted downloads always resume the same partial file after headers rename the target.
         let part = part_path(&target);
         let mut etag = item.etag.clone();
         let is_gdrive = item.remote_path.starts_with("gdrive://");
         let is_export = is_gdrive && item.remote_path.contains("exportMime=");
         let mut expected_size = item.size;
+        let mut display_name = item.display_name.clone();
+        let mut is_encrypted = item.encrypted;
         loop {
             let mut offset = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
             if is_export || (offset > 0 && etag.is_none()) {
@@ -67,6 +188,25 @@ impl DownloadCtx {
             progress.store(offset as i64, Ordering::Relaxed);
             let res = self.api.download(&item.remote_path, offset, etag.as_deref()).await?;
             let status = res.status();
+            let header_enc = res.headers().get("x-loom-encrypted").is_some();
+            let header_name = if is_gdrive {
+                res.headers()
+                    .get("content-disposition")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_disposition_filename)
+            } else {
+                None
+            };
+            if header_enc {
+                is_encrypted = true;
+            }
+            let name_changed = header_name.is_some() && header_name != display_name;
+            if header_name.is_some() {
+                display_name = header_name;
+            }
+            if (header_enc && !item.encrypted) || name_changed {
+                let _ = self.store.set_download_meta(item.id, item.batch_id, display_name.as_deref(), is_encrypted);
+            }
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
                 // Already have everything (or the file shrank): check below.
                 if expected_size > 0 && offset as i64 == expected_size {
@@ -77,15 +217,24 @@ impl DownloadCtx {
                 continue;
             }
             let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(String::from);
-            if expected_size == 0 {
-                let parsed = if let Some(cr) = res.headers().get("content-range").and_then(|v| v.to_str().ok()) {
-                    cr.rsplit('/').next().and_then(|t| t.parse::<i64>().ok())
+            if expected_size == 0 || is_encrypted {
+                let parsed = if status == StatusCode::PARTIAL_CONTENT {
+                    res.headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|cr| cr.rsplit('/').next())
+                        .and_then(|t| t.parse::<i64>().ok())
                 } else {
-                    res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|t| t.parse::<i64>().ok())
+                    res.headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|t| t.parse::<i64>().ok())
                 };
-                if let Some(total) = parsed.filter(|t| *t > 0) {
-                    expected_size = total;
-                    let _ = self.store.set_size(item.id, total);
+                if let Some(total) = parsed.filter(|t| *t >= 0) {
+                    if total > 0 || (is_encrypted && status == StatusCode::OK) {
+                        expected_size = total;
+                        let _ = self.store.set_size(item.id, total);
+                    }
                 }
             }
             let mut file = if status == StatusCode::PARTIAL_CONTENT && offset > 0 {
@@ -129,8 +278,19 @@ impl DownloadCtx {
             }
             break;
         }
-        // Into place, never over something that's already there.
-        let final_path = free_name(&target);
+        // Into place using the server-provided decrypted filename when present, never over an existing file.
+        let final_target = if is_gdrive {
+            match display_name.as_deref() {
+                Some(name) => {
+                    let safe = crate::scan::safe_local_name(name);
+                    target.parent().map(|d| d.join(&safe)).unwrap_or_else(|| PathBuf::from(&safe))
+                }
+                None => target.clone(),
+            }
+        } else {
+            target.clone()
+        };
+        let final_path = free_name(&final_target);
         tokio::fs::rename(&part, &final_path).await?;
         if item.mtime_ms > 0 {
             let t = filetime::FileTime::from_unix_time(item.mtime_ms / 1000, ((item.mtime_ms % 1000) * 1_000_000) as u32);
@@ -143,4 +303,31 @@ impl DownloadCtx {
 /// Throw away a cancelled download's partial file.
 pub fn discard_part(local_path: &str) {
     let _ = std::fs::remove_file(part_path(Path::new(local_path)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_disposition_rfc5987_and_sanitizes() {
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="caf_.jpg"; filename*=UTF-8''caf%C3%A9%20%2B%201.jpg"#).as_deref(),
+            Some("café + 1.jpg")
+        );
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="report (final).pdf""#).as_deref(),
+            Some("report (final).pdf")
+        );
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="ignored.txt"; filename*=UTF-8''../../evil:name?.exe"#).as_deref(),
+            Some("evil_name_.exe")
+        );
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="CON.txt""#).as_deref(),
+            Some("_CON.txt")
+        );
+        assert_eq!(parse_content_disposition_filename(r#"attachment; filename="..""#), None);
+        assert_eq!(parse_content_disposition_filename(r#"inline"#), None);
+    }
 }

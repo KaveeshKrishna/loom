@@ -1,5 +1,9 @@
 # Loom for Android: changes
 
+## 1.6.2
+
+- **Encrypted `.lmenc` downloads save with original filename, extension & MIME type:** Parses RFC 5987 `Content-Disposition` headers (`filename*=UTF-8''...` / `filename="..."`, path-traversal & FAT/exFAT-reserved-name sanitized) on Google Drive downloads and WebView download events while keeping `.part` resume files stable, sets `MediaStore` `MIME_TYPE` from the decrypted extension, updates Transfers batch/item titles to the decrypted filename immediately, trusts decrypted `Content-Range`/`Content-Length` sizes, and clearly shows **Decrypting & downloading** / **Decrypting** / **Decrypted** states.
+
 ## 1.6.1
 
 - **Google Drive download routing, ETag resume & security hardening:** Routed single-file WebView Google Drive downloads into native **Transfers**, enabled `ETag`/`If-Range`-verified resume for Drive downloads (matching Loom `3.3.1`), strictly validated `gdrive://` IDs and re-encoded `exportMime`, replaced prefix URL checks with strict origin equality, restricted external intents to `http`/`https`, and guarded FAT/exFAT reserved filenames in `LocalFiles.kt`.

@@ -379,6 +379,7 @@ private fun stateLine(b: BatchView): String {
         b.filesConflict > 0 -> "${b.filesConflict} already in Loom · waiting for your decision"
         b.paused -> "Paused · ${Format.bytes(b.bytesDone)} of ${Format.bytes(b.bytesTotal)}"
         else -> buildString {
+            if (b.direction == Direction.Download && b.title.lowercase().endsWith(".lmenc")) append("Decrypting · ")
             append("${b.filesDone} of $files")
             if (b.bytesTotal > 0) append(" · ${Format.bytes(b.bytesDone)} of ${Format.bytes(b.bytesTotal)}")
             if (b.bytesPerSecond > 0) append(" · ${Format.bytes(b.bytesPerSecond.toLong())}/s")
@@ -478,7 +479,13 @@ private fun ItemList(engine: Engine, batch: BatchId, modifier: Modifier) {
         items(items, key = { it.id }) { it ->
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(it.remotePath.substringAfterLast('/'), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(
+                        it.displayName ?: (if (it.remotePath.startsWith("gdrive://")) it.localPath.substringAfterLast('/') else it.remotePath.substringAfterLast('/')),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text(itemState(it), style = Tabular.merge(MaterialTheme.typography.labelSmall), color = if (it.state == ItemState.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -495,8 +502,11 @@ private fun ItemList(engine: Engine, batch: BatchId, modifier: Modifier) {
 }
 
 private fun itemState(i: ItemView) = when (i.state) {
-    ItemState.Running -> if (i.size > 0) "${i.bytesDone * 100 / i.size}%" else "Sending"
-    ItemState.Done -> Format.bytes(i.size)
+    ItemState.Running -> {
+        val pct = if (i.size > 0) "${i.bytesDone * 100 / i.size}%" else if (i.encrypted) "Decrypting" else "Sending"
+        if (i.encrypted && i.size > 0) "Decrypting · $pct" else pct
+    }
+    ItemState.Done -> if (i.encrypted) "Decrypted · ${Format.bytes(i.size)}" else Format.bytes(i.size)
     ItemState.Queued, ItemState.Checking -> "Waiting"
     ItemState.Waiting -> "Retrying soon"
     ItemState.Conflict -> "Already in Loom"

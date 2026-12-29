@@ -256,6 +256,8 @@ internal class Uploader(
  */
 internal class Downloader(private val c: Ctx) {
     suspend fun run(item: Item, progress: AtomicLong): String {
+        // Keep the part file keyed to `item.localPath` so paused/retried encrypted downloads
+        // resume the same partial file even after headers rename the final target.
         val part = c.files.partFile(item.localPath)
         part.parentFile?.mkdirs()
         if (item.kind == "zip") return zip(item, part, progress)
@@ -263,25 +265,37 @@ internal class Downloader(private val c: Ctx) {
         val isExport = isGDrive && item.remotePath.contains("exportMime=")
         var expectedSize = item.size
         var etag = item.etag
+        var displayName = item.displayName
+        var isEncrypted = item.encrypted
         while (true) {
             var offset = if (part.exists()) part.length() else 0L
             if (isExport || (offset > 0 && etag == null)) offset = 0
             progress.set(offset)
             val res = c.api.download(item.remotePath, offset, etag)
             res.use {
+                val headerEnc = res.header("X-Loom-Encrypted") != null
+                val headerName = if (isGDrive) parseContentDispositionFilename(res.header("Content-Disposition")) else null
+                if (headerEnc) isEncrypted = true
+                val nameChanged = headerName != null && headerName != displayName
+                if (headerName != null) displayName = headerName
+                if ((headerEnc && !item.encrypted) || nameChanged) {
+                    c.store.setDownloadMeta(item.id, item.batchId, displayName, isEncrypted)
+                }
                 if (res.code == 416) {
                     // Already have everything (or the file shrank).
-                    if (expectedSize > 0 && offset == expectedSize) return finish(item, part)
+                    if (expectedSize > 0 && offset == expectedSize) return finish(item, part, displayName)
                     part.delete()
                     etag = null
                     return@use
                 }
                 val newEtag = res.header("ETag")
-                if (expectedSize == 0L) {
-                    val cr = res.header("Content-Range")
-                    val cl = res.header("Content-Length")
-                    val total = cr?.substringAfterLast('/')?.toLongOrNull() ?: cl?.toLongOrNull() ?: 0L
-                    if (total > 0L) {
+                if (expectedSize == 0L || isEncrypted) {
+                    val total = if (res.code == 206) {
+                        res.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                    } else {
+                        res.header("Content-Length")?.toLongOrNull()
+                    }
+                    if (total != null && (total > 0L || (isEncrypted && res.code == 200))) {
                         expectedSize = total
                         c.store.setSize(item.id, total)
                     }
@@ -295,7 +309,7 @@ internal class Downloader(private val c: Ctx) {
                 copyBody(res.body!!.byteStream(), part, append, item.batchId, progress)
                 if (expectedSize > 0 && part.length() < expectedSize) throw LoomException.Transient("The download was cut short")
                 if (expectedSize == 0L) c.store.setSize(item.id, part.length())
-                return finish(item, part)
+                return finish(item, part, displayName)
             }
         }
     }
@@ -342,7 +356,14 @@ internal class Downloader(private val c: Ctx) {
         }
     }
 
-    private fun finish(item: Item, part: File): String = c.files.place(part, item.localPath, item.mtimeMs)
+    private fun finish(item: Item, part: File, displayName: String? = null): String {
+        val targetPath = if (item.remotePath.startsWith("gdrive://") && !displayName.isNullOrBlank()) {
+            replaceFileName(item.localPath, displayName)
+        } else {
+            item.localPath
+        }
+        return c.files.place(part, targetPath, item.mtimeMs)
+    }
 }
 
 fun joinRemote(a: String, b: String) = when {
