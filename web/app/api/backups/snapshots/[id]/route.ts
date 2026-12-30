@@ -85,22 +85,52 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
       },
     });
     if (wantsGc) {
-      const otherActive = await tx.backupRun.count({
-        where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
+      // Coalesce into an already-queued PENDING GC run for this vault so deleting
+      // multiple snapshots runs one clean sweep instead of N duplicate runs.
+      const existingPendingGc = await tx.backupRun.findFirst({
+        where: { repositoryId: existing.repositoryId, kind: "GC", status: "PENDING" },
+        orderBy: { createdAt: "asc" },
       });
-      // Always queue a GC run when requested — if another job is active, it waits in PENDING and runs right after!
-      const gcRun = await tx.backupRun.create({
-        data: {
-          repositoryId: existing.repositoryId,
-          kind: "GC",
-          status: "PENDING",
-          requestedBy: owner.id,
-          payload: { trigger: "snapshot-delete", deletedSnapshotId: id },
-        },
-      });
-      gcQueued = true;
-      gcWaitingBehindActive = otherActive > 0;
-      gcRunId = gcRun.id;
+      if (existingPendingGc) {
+        const prev = (existingPendingGc.payload ?? {}) as Record<string, unknown>;
+        const prevIds = Array.isArray(prev.deletedSnapshotIds)
+          ? prev.deletedSnapshotIds.filter((x): x is string => typeof x === "string")
+          : typeof prev.deletedSnapshotId === "string"
+            ? [prev.deletedSnapshotId]
+            : [];
+        const deletedSnapshotIds = [...new Set([...prevIds, id])].slice(-200);
+        await tx.backupRun.update({
+          where: { id: existingPendingGc.id },
+          data: { payload: { ...prev, trigger: "snapshot-delete", deletedSnapshotIds } as object },
+        });
+        const otherNonGc = await tx.backupRun.count({
+          where: {
+            repositoryId: existing.repositoryId,
+            id: { not: existingPendingGc.id },
+            status: { in: ["PENDING", "RUNNING", "PAUSED"] },
+          },
+        });
+        gcQueued = true;
+        gcWaitingBehindActive = otherNonGc > 0;
+        gcRunId = existingPendingGc.id;
+      } else {
+        const otherActive = await tx.backupRun.count({
+          where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
+        });
+        // Always queue a GC run when requested — if another job is active, it waits in PENDING and runs right after!
+        const gcRun = await tx.backupRun.create({
+          data: {
+            repositoryId: existing.repositoryId,
+            kind: "GC",
+            status: "PENDING",
+            requestedBy: owner.id,
+            payload: { trigger: "snapshot-delete", deletedSnapshotIds: [id] },
+          },
+        });
+        gcQueued = true;
+        gcWaitingBehindActive = otherActive > 0;
+        gcRunId = gcRun.id;
+      }
     }
   });
 

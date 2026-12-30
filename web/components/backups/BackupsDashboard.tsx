@@ -899,7 +899,7 @@ export function BackupsDashboard() {
     }
   };
 
-  const controlRun = async (id: string, action: "pause" | "resume" | "cancel") => {
+  const controlRun = async (id: string, action: "pause" | "resume" | "cancel" | "retry") => {
     const res = await fetch(`/api/backups/runs/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -908,6 +908,10 @@ export function BackupsDashboard() {
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
       toast.error(d.error ?? `Could not ${action} run`);
+    } else if (action === "retry") {
+      toast.success("Run queued to retry");
+    } else if (action === "cancel") {
+      toast.info("Cancel requested — stopping at the next safe checkpoint");
     }
     await load();
   };
@@ -1607,7 +1611,7 @@ export function BackupsDashboard() {
                       {r.status === "PAUSED" && <button onClick={() => void controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
                       {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => void controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
                       {(r.status === "FAILED" || r.status === "CANCELLED") && (
-                        <button onClick={() => void fetch(`/api/backups/runs/${encodeURIComponent(r.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "retry" }) }).then(() => load())} className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--accent))]">Retry</button>
+                        <button onClick={() => void controlRun(r.id, "retry")} className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--accent))]">Retry</button>
                       )}
                     </div>
                   </div>

@@ -2,6 +2,14 @@
 
 What changed in each version of Loom, newest first. Update with `./scripts/update.sh`, see [docs/UPGRADING.md](docs/UPGRADING.md).
 
+## 3.5.0
+
+- **App access & security controls for lost/stolen devices:**
+  - Interactive paired-app sessions (Windows Desktop & Android WebView) can now access Owner pages such as **LoomVault Backups** (`/backups`), **Settings** (`/settings`), and **Devices** (`/devices`) directly inside the app while keeping raw transfer-engine `Bearer` tokens restricted from admin routes.
+  - Added **Block / Unblock device** controls on `/devices` (additive migration `20261230120000_v3_5_device_blocking` adding `blockedAt` and `blockedReason` to `devices`). Blocking a device immediately cuts off its transfer token, embedded browser session, and SSE stream without deleting the entry, and can be undone later without re-pairing.
+  - Added a self-service **Change your password** card on `/devices` (`POST /api/account/password`), verifying the current password and signing out all other browsers and revoking paired devices by default so a stolen device is locked out immediately.
+  - Pairs with **Desktop `1.8.1`** (`on_new_window` fix so `target="_blank"` links open in your default browser) and **Android `1.7.1`** (`setSupportMultipleWindows(true)` + `onCreateWindow` fix).
+
 ## 3.4.0
 
 - **Resumable Streaming LoomVault Backups & OOM Elimination:**

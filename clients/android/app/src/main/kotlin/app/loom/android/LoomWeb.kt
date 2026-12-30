@@ -89,7 +89,7 @@ class LoomWeb(
             allowFileAccess = false
             allowContentAccess = false
             builtInZoomControls = false
-            setSupportMultipleWindows(false)
+            setSupportMultipleWindows(true)
             userAgentString = "$userAgentString LoomAndroid/${BuildConfig.VERSION_NAME}"
         }
         view.isVerticalScrollBarEnabled = false
@@ -237,6 +237,35 @@ class LoomWeb(
     private inner class Chrome : WebChromeClient() {
         override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
             android.util.Log.i("LoomPage", "${message.messageLevel()}: ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
+            return true
+        }
+
+        override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+            if (!isUserGesture || resultMsg == null) return false
+            val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+            val tmp = WebView(view.context)
+            var cleaned = false
+            val cleanup = {
+                if (!cleaned) {
+                    cleaned = true
+                    runCatching { tmp.destroy() }
+                }
+            }
+            tmp.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(w: WebView, request: WebResourceRequest): Boolean {
+                    openOutside(request.url.toString())
+                    cleanup()
+                    return true
+                }
+
+                override fun onPageStarted(w: WebView, url: String, favicon: Bitmap?) {
+                    openOutside(url)
+                    cleanup()
+                }
+            }
+            view.postDelayed({ cleanup() }, 5_000)
+            transport.webView = tmp
+            resultMsg.sendToTarget()
             return true
         }
 

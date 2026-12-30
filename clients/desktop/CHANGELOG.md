@@ -4,6 +4,10 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.8.1
+
+- **External links & `target="_blank"` fix:** Added `.on_new_window(...)` on the main WebView2 window so every `target="_blank"` and `window.open()` link (**Open in Google Drive**, **Release notes**, **Help Guide**, **Details** links, etc.) opens cleanly in your default system browser instead of being dropped or trapped inside the app.
+
 ## 1.8.0
 
 - **Transfer durations & reliability:** Tracks wall-clock `active_ms` (excluding paused/waiting time) in SQLite and shows `Took ...` on completed Transfers rows and completion notifications.

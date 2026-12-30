@@ -175,6 +175,7 @@ pub fn build_main_window(
     let origin = url::Url::parse(server).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| server.to_string());
     let nav_origin = origin.clone();
     let nav_handle = handle.clone();
+    let nw_handle = handle.clone();
     let dl_handle = handle.clone();
     let w = WebviewWindowBuilder::new(handle, "main", url)
         .title("Loom")
@@ -195,6 +196,15 @@ pub fn build_main_window(
                 let _ = nav_handle.opener().open_url(u.as_str(), None::<&str>);
             }
             false
+        })
+        // target="_blank" and window.open() links (including "Open in browser" notices,
+        // Google Drive links, Release Notes, and Help Guide) open in the default browser.
+        .on_new_window(move |u, _features| {
+            if matches!(u.scheme(), "http" | "https") {
+                use tauri_plugin_opener::OpenerExt;
+                let _ = nw_handle.opener().open_url(u.as_str(), None::<&str>);
+            }
+            tauri::webview::NewWindowResponse::Deny
         })
         // The browser-style downloads that are left (Download as ZIP).
         .on_download(move |_, event| browser_download(&dl_handle, event))

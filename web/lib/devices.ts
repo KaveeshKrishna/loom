@@ -165,9 +165,10 @@ export async function deviceForToken(token: string, ip: string): Promise<Device 
     cache.set(hash, entry);
   }
   const device = entry.device;
+  if (!device || device.blockedAt) return null;
   // "Last active" is shown on the Devices page; keep its writes rare and off
   // the request's critical path.
-  if (device && (!device.lastSeenAt || now - device.lastSeenAt.getTime() > LAST_SEEN_EVERY_MS)) {
+  if (!device.lastSeenAt || now - device.lastSeenAt.getTime() > LAST_SEEN_EVERY_MS) {
     device.lastSeenAt = new Date(now);
     device.lastIp = ip;
     prisma.device
@@ -226,6 +227,9 @@ export function deviceJson(d: Device, currentDeviceId?: string | null) {
     createdAt: d.createdAt,
     lastSeenAt: d.lastSeenAt,
     lastIp: d.lastIp,
+    blocked: Boolean(d.blockedAt),
+    blockedAt: d.blockedAt,
+    blockedReason: d.blockedReason,
     current: currentDeviceId === d.id,
   };
 }
@@ -354,7 +358,8 @@ export async function pollPairing(input: Record<string, unknown>, ip: string) {
     // With a token commitment, asking again is harmless: same device.
     if (p.tokenHash && p.deviceId) {
       const device = await prisma.device.findUnique({ where: { id: p.deviceId } });
-      if (device) return pairedJson(device, null);
+      if (device && !device.blockedAt) return pairedJson(device, null);
+      if (device?.blockedAt) throw forbidden("This device has been blocked.");
     }
     throw new HttpError(410, "This request was already used.", { status: "used" });
   }
@@ -428,7 +433,8 @@ export async function redeemPairingCode(input: Record<string, unknown>, ip: stri
     // A retry by the same app (same token commitment) gets the same device.
     if (tokenHash && p.tokenHash === tokenHash && p.deviceId) {
       const device = await prisma.device.findUnique({ where: { id: p.deviceId } });
-      if (device) return pairedJson(device, null);
+      if (device && !device.blockedAt) return pairedJson(device, null);
+      if (device?.blockedAt) throw forbidden("This device has been blocked.");
     }
     throw notFound("That code was already used");
   }
@@ -446,6 +452,36 @@ export async function redeemPairingCode(input: Record<string, unknown>, ip: stri
 }
 
 // ─── management ──────────────────────────────────────────────────────────────
+
+export async function setDeviceBlocked(
+  actor: SessionUser,
+  id: string,
+  blocked: boolean,
+  reason?: string | null
+): Promise<Device> {
+  const d = await prisma.device.findUnique({ where: { id } });
+  if (!d || (d.userId !== actor.id && actor.role !== "OWNER")) throw notFound("Device not found");
+  const cleanReason = blocked && typeof reason === "string" ? reason.trim().slice(0, 160) || null : null;
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.device.update({
+      where: { id },
+      data: blocked ? { blockedAt: new Date(), blockedReason: cleanReason } : { blockedAt: null, blockedReason: null },
+    });
+    if (blocked) {
+      await tx.session.deleteMany({ where: { deviceId: id } });
+    }
+    return u;
+  });
+  forgetDeviceCache();
+  await audit(actor.id, blocked ? "DEVICE_BLOCKED" : "DEVICE_UNBLOCKED", {
+    deviceId: d.id,
+    name: d.name,
+    ownerId: d.userId,
+    ...(cleanReason ? { reason: cleanReason } : {}),
+  });
+  void publish({ type: "changed", dirs: ["__devices__"], userId: d.userId, reason: "devices" });
+  return updated;
+}
 
 export async function removeDevice(actor: SessionUser, id: string) {
   const d = await prisma.device.findUnique({ where: { id } });
@@ -623,7 +659,7 @@ export async function consumeWebLogin(t: string, userAgent: string | null, ip: s
   webLogins.delete(key);
   if (!entry || entry.exp < Date.now()) return false;
   const device = await prisma.device.findUnique({ where: { id: entry.deviceId } });
-  if (!device) return false;
+  if (!device || device.blockedAt) return false;
   const owner = await prisma.user.findUnique({ where: { id: device.userId }, select: { disabled: true } });
   if (!owner || owner.disabled) return false;
 

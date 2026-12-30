@@ -95,10 +95,11 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   if (sessionId) {
     const dbSession = await prisma.session.findUnique({
       where: { id: sessionId },
-      select: { deviceId: true },
+      select: { deviceId: true, device: { select: { blockedAt: true } } },
     });
-    if (dbSession?.deviceId) {
-      return { ...user, deviceId: dbSession.deviceId };
+    // A blocked device's embedded browser session is cut off immediately.
+    if (dbSession?.deviceId && (!dbSession.device || dbSession.device.blockedAt)) {
+      return null;
     }
   }
   return user;

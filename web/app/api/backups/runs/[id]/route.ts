@@ -54,7 +54,13 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
       const active = await tx.backupRun.count({
         where: { repositoryId: existing.repositoryId, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
       });
-      if (active > 0) throw conflict("Another backup or maintenance run is already active or paused for this vault.");
+      if (active > 0) {
+        throw conflict(
+          existing.kind === "GC"
+            ? "Another Drive cleanup or backup run is already queued, running, or paused for this vault."
+            : "Another backup or maintenance run is already active or paused for this vault."
+        );
+      }
       return tx.backupRun.update({
         where: { id },
         data: {

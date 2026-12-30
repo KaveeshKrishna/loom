@@ -985,7 +985,21 @@ function gfsKeepSet(
   return keep;
 }
 
-async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; packsDeleted: number; reclaimedBytes: bigint; deleteFailures: number }> {
+interface GcControl {
+  check: () => Promise<"continue" | "cancelled" | "stopping">;
+  onProgress: (progress: number, stats: Record<string, unknown>) => Promise<void>;
+}
+
+async function runGcSweep(
+  repoId: string,
+  control?: GcControl
+): Promise<{
+  chunksDeleted: number;
+  packsDeleted: number;
+  reclaimedBytes: bigint;
+  deleteFailures: number;
+  stopped?: "cancelled" | "stopping";
+}> {
   // Preserve chunks referenced by COMPLETE, DEGRADED, BUILDING, AND resumable INCOMPLETE snapshots!
   const liveSnaps = await prisma.backupSnapshot.findMany({
     where: { repositoryId: repoId, status: { in: ["COMPLETE", "DEGRADED", "BUILDING", "INCOMPLETE"] } },
@@ -995,6 +1009,10 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
   for (const s of liveSnaps) {
     let cursor: string | undefined;
     while (true) {
+      if (control) {
+        const sig = await control.check();
+        if (sig !== "continue") return { chunksDeleted: 0, packsDeleted: 0, reclaimedBytes: BigInt(0), deleteFailures: 0, stopped: sig };
+      }
       const entries = await prisma.backupSnapshotEntry.findMany({
         where: { snapshotId: s.id, type: "FILE" },
         select: { id: true, chunkHashes: true },
@@ -1035,6 +1053,10 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
     chunkCursor = batch[batch.length - 1].id;
   }
   for (let i = 0; i < deadChunkIds.length; i += 500) {
+    if (control) {
+      const sig = await control.check();
+      if (sig !== "continue") return { chunksDeleted, packsDeleted: 0, reclaimedBytes: BigInt(0), deleteFailures: 0, stopped: sig };
+    }
     const slice = deadChunkIds.slice(i, i + 500);
     const res = await prisma.backupChunk.deleteMany({ where: { id: { in: slice } } });
     chunksDeleted += res.count;
@@ -1047,44 +1069,77 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
   const standaloneEmpty: BackupPack[] = await prisma.backupPack.findMany({
     where: { repositoryId: repoId, stripeId: null, chunks: { none: {} } },
   });
+  const stripes = await prisma.backupStripe.findMany({
+    where: { repositoryId: repoId },
+    include: { packs: { include: { _count: { select: { chunks: true } } } } },
+  });
+  const prunedSnaps = await prisma.backupSnapshot.findMany({
+    where: { repositoryId: repoId, status: "PRUNED" },
+    select: { id: true, manifestFileIds: true },
+  });
+
+  const emptyStripes = stripes.filter((st) => st.packs.filter((p) => p.role === "DATA").every((p) => p._count.chunks === 0));
+  const totalSteps = Math.max(1, standaloneEmpty.length + emptyStripes.reduce((sum, st) => sum + st.packs.length, 0) + prunedSnaps.length);
+  let stepsDone = 0;
+  const report = async (phase: string) => {
+    if (!control) return;
+    const pct = Math.min(99, Math.round((stepsDone / totalSteps) * 100));
+    await control.onProgress(pct, {
+      chunksDeleted,
+      packsDeleted,
+      reclaimedBytes: reclaimedBytes.toString(),
+      deleteFailures,
+      currentFile: phase,
+    });
+  };
+  await report(emptyStripes.length > 0 || standaloneEmpty.length > 0 ? "Starting Google Drive cleanup…" : "Checking snapshots & manifests…");
+
   for (const ep of standaloneEmpty) {
+    if (control) {
+      const sig = await control.check();
+      if (sig !== "continue") return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped: sig };
+    }
     const deleted = await deleteDrivePack(ep.driveAccountId, ep.driveFileId).then(() => true, (err) => {
       log("WARN", `GC failed to delete standalone pack ${ep.driveFileId}`, { error: String(err) });
       return false;
     });
+    stepsDone++;
     if (!deleted) {
       deleteFailures++;
+      await report(`Removing standalone packs (${packsDeleted} deleted)`);
       continue;
     }
     await decUsedBackupBytes(repoId, ep.driveAccountId, ep.storedSize);
     await prisma.backupPack.delete({ where: { id: ep.id } });
     reclaimedBytes += ep.storedSize;
     packsDeleted++;
+    await report(`Removing standalone packs (${packsDeleted} deleted)`);
   }
 
-  const stripes = await prisma.backupStripe.findMany({
-    where: { repositoryId: repoId },
-    include: { packs: { include: { _count: { select: { chunks: true } } } } },
-  });
-  for (const st of stripes) {
-    const dataPacks = st.packs.filter((p) => p.role === "DATA");
-    const allDataEmpty = dataPacks.every((p) => p._count.chunks === 0);
-    if (!allDataEmpty) continue;
+  for (let si = 0; si < emptyStripes.length; si++) {
+    const st = emptyStripes[si];
     let stripeAllDeleted = true;
     for (const p of st.packs) {
+      if (control) {
+        const sig = await control.check();
+        if (sig !== "continue") return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped: sig };
+      }
       const deleted = await deleteDrivePack(p.driveAccountId, p.driveFileId).then(() => true, (err) => {
         log("WARN", `GC failed to delete stripe pack ${p.driveFileId}`, { error: String(err) });
         return false;
       });
+      stepsDone++;
       if (!deleted) {
         deleteFailures++;
         stripeAllDeleted = false;
+        await report(`Cleaning stripe ${si + 1}/${emptyStripes.length} (${packsDeleted} packs deleted)`);
         continue;
       }
       await decUsedBackupBytes(repoId, p.driveAccountId, p.storedSize);
       await prisma.backupPack.delete({ where: { id: p.id } });
       reclaimedBytes += p.storedSize;
       packsDeleted++;
+      await report(`Cleaning stripe ${si + 1}/${emptyStripes.length} (${packsDeleted} packs deleted)`);
     }
     if (stripeAllDeleted) {
       await prisma.backupStripe.delete({ where: { id: st.id } }).catch(() => {});
@@ -1092,17 +1147,24 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
   }
 
   // Delete tracked manifest files & leftover entry rows for PRUNED snapshots; keep only failed manifest refs for retry!
-  const prunedSnaps = await prisma.backupSnapshot.findMany({
-    where: { repositoryId: repoId, status: "PRUNED" },
-    select: { id: true, manifestFileIds: true },
-  });
   for (const ps of prunedSnaps) {
+    if (control) {
+      const sig = await control.check();
+      if (sig !== "continue") return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped: sig };
+    }
     await prisma.backupSnapshotEntry.deleteMany({ where: { snapshotId: ps.id } }).catch(() => {});
     await prisma.backupFileCheckpoint.deleteMany({ where: { snapshotId: ps.id } }).catch(() => {});
     const files = Array.isArray(ps.manifestFileIds) ? (ps.manifestFileIds as { accountId: string; fileId: string; size?: number }[]) : [];
-    if (files.length === 0) continue;
+    if (files.length === 0) {
+      stepsDone++;
+      continue;
+    }
     const remaining: { accountId: string; fileId: string; size?: number }[] = [];
     for (const mf of files) {
+      if (control) {
+        const sig = await control.check();
+        if (sig !== "continue") return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped: sig };
+      }
       if (!mf?.accountId || !mf?.fileId) continue;
       let sz = typeof mf.size === "number" && mf.size > 0 ? BigInt(mf.size) : BigInt(0);
       if (sz === BigInt(0)) {
@@ -1121,6 +1183,8 @@ async function runGcSweep(repoId: string): Promise<{ chunksDeleted: number; pack
       }
     }
     await prisma.backupSnapshot.update({ where: { id: ps.id }, data: { manifestFileIds: remaining } }).catch(() => {});
+    stepsDone++;
+    await report(`Cleaning old manifests (${packsDeleted} packs deleted)`);
   }
 
   return { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures };
@@ -2645,9 +2709,50 @@ export async function runBackupJob(
   }
 
   if (run.kind === "GC") {
-    const { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures } = await runGcSweep(repo.id);
+    const prevStats = (run.stats ?? {}) as Record<string, unknown>;
+    const prevChunks = typeof prevStats.chunksDeleted === "number" ? prevStats.chunksDeleted : 0;
+    const prevPacks = typeof prevStats.packsDeleted === "number" ? prevStats.packsDeleted : 0;
+    const prevReclaimed = typeof prevStats.reclaimedBytes === "string" ? BigInt(prevStats.reclaimedBytes) : BigInt(0);
+    const { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped } = await runGcSweep(repo.id, {
+      check: () => waitIfPausedOrCancelled(run.id, opts?.isStopping),
+      onProgress: (pct, st) =>
+        beat(pct, {
+          ...st,
+          chunksDeleted: prevChunks + (Number(st.chunksDeleted) || 0),
+          packsDeleted: prevPacks + (Number(st.packsDeleted) || 0),
+          reclaimedBytes: (prevReclaimed + BigInt(String(st.reclaimedBytes ?? "0"))).toString(),
+        }),
+    });
     const activeMs = elapsedActiveMs();
-    await prisma.backupRun.update({ where: { id: run.id }, data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: { chunksDeleted, packsDeleted, reclaimedBytes: reclaimedBytes.toString(), deleteFailures, durationMs: activeMs } } });
+    const mergedStats = {
+      chunksDeleted: prevChunks + chunksDeleted,
+      packsDeleted: prevPacks + packsDeleted,
+      reclaimedBytes: (prevReclaimed + reclaimedBytes).toString(),
+      deleteFailures,
+      durationMs: activeMs,
+    };
+    if (stopped === "stopping") {
+      await prisma.backupRun
+        .updateMany({
+          where: { id: run.id, status: { in: ["RUNNING", "PAUSED"] } },
+          data: { status: "PENDING", workerId: null, activeMs, attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1), stats: mergedStats },
+        })
+        .catch(() => {});
+      return;
+    }
+    if (stopped === "cancelled") {
+      await prisma.backupRun
+        .updateMany({
+          where: { id: run.id, status: "CANCELLED" },
+          data: { activeMs, stats: mergedStats },
+        })
+        .catch(() => {});
+      return;
+    }
+    await prisma.backupRun.updateMany({
+      where: { id: run.id, status: { not: "CANCELLED" } },
+      data: { status: "COMPLETED", progress: 100, workerId: null, activeMs, completedAt: new Date(), stats: mergedStats },
+    });
     return;
   }
 

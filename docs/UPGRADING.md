@@ -70,6 +70,15 @@ docker compose ps        # wait until loom-web shows (healthy)
 
 ## Version notes
 
+### 3.5.0
+
+No manual steps: `./scripts/update.sh` applies the additive migration (`20261230120000_v3_5_device_blocking`) automatically.
+
+- **Device blocking & password change controls:** Adds **Block / Unblock device** on `/devices` (`devices.blockedAt`, `devices.blockedReason`), cutting off a blocked device's transfer token, embedded browser session, and SSE stream immediately without deleting the entry. Adds a self-service **Change your password** card on `/devices` (`POST /api/account/password`) that verifies the current password and signs out all other browsers and paired devices by default.
+- **Full interactive app access:** Paired Desktop and Android WebView sessions can access `/backups`, `/settings`, and `/devices` directly (raw `Bearer` transfer tokens stay restricted from admin routes).
+- **GC pause/cancel/progress & Retry fixes:** `runGcSweep()` now checks pause/cancel/stop at every chunk, pack, stripe, and manifest step, reports live progress (`packsDeleted`, `reclaimedBytes`, `currentFile`), never overwrites `CANCELLED` with `COMPLETED`, coalesces multiple snapshot deletes into a single `PENDING` `GC` run, and wires Run **Retry** through proper error/toast handling.
+- Pairs with **Desktop `1.8.1`** (`on_new_window` external-link fix) and **Android `1.7.1`** (`onCreateWindow` external-link fix).
+
 ### 3.4.0
 
 No manual steps: `./scripts/update.sh` applies the additive migration (`20261230000000_v3_4_resumable_backups_and_durations`) automatically.

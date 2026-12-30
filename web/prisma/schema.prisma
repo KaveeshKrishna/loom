@@ -634,9 +634,11 @@ model Device {
   platform   String
   appVersion String?
   tokenHash  String    @unique
-  createdAt  DateTime  @default(now())
-  lastSeenAt DateTime?
-  lastIp     String?
+  createdAt     DateTime  @default(now())
+  lastSeenAt    DateTime?
+  lastIp        String?
+  blockedAt     DateTime?
+  blockedReason String?
 
   user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   sessions   Session[]

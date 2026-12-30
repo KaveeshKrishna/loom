@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { Monitor, Smartphone, Laptop, MonitorSmartphone, Globe, Loader2, QrCode as QrIcon, Pencil, Trash2, ArrowUpRight, RefreshCw, Download, LogOut } from "lucide-react";
+import { Monitor, Smartphone, Laptop, MonitorSmartphone, Globe, Loader2, QrCode as QrIcon, Pencil, Trash2, ArrowUpRight, RefreshCw, Download, LogOut, Ban, ShieldCheck, KeyRound } from "lucide-react";
 import { useNav } from "@/components/layout/TopBarContext";
 import { api } from "@/lib/client/api";
 import { useChangeReason } from "@/lib/client/live";
@@ -35,6 +35,9 @@ export interface DeviceRow {
   createdAt: string;
   lastSeenAt: string | null;
   lastIp: string | null;
+  blocked?: boolean;
+  blockedAt?: string | null;
+  blockedReason?: string | null;
   current: boolean;
   mine: boolean;
   user: { id: string; name: string; email: string };
@@ -107,6 +110,32 @@ export function DevicesPage() {
     if (!name || name === d.name) return;
     await api(`/api/devices/${d.id}`, { method: "PATCH", json: { name } }).catch((e) => toast.error((e as Error).message));
     load();
+  };
+  const toggleBlock = async (d: DeviceRow) => {
+    if (d.blocked) {
+      try {
+        await api(`/api/devices/${d.id}`, { method: "PATCH", json: { blocked: false } });
+        toast.success(`Unblocked “${d.name}”`);
+        load();
+      } catch (e) {
+        toast.error((e as Error).message);
+      }
+      return;
+    }
+    const ok = await dialogs.confirm({
+      title: `Block “${d.name}”?`,
+      message: "This immediately cuts off both the app's background transfer token and its embedded browser session until you unblock it. You can unblock it later without re-pairing.",
+      confirmLabel: "Block device",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/devices/${d.id}`, { method: "PATCH", json: { blocked: true } });
+      toast.success(`Blocked “${d.name}”`);
+      load();
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
   };
   const remove = async (d: DeviceRow) => {
     const ok = await dialogs.confirm({
@@ -194,9 +223,11 @@ export function DevicesPage() {
             <p className="text-sm text-[hsl(var(--muted-foreground))]">No apps are linked yet. Sign in with your email and password or pairing code inside the Loom Windows or Android app.</p>
           </div>
         ) : (
-          <DeviceList devices={mineDevices} onRename={rename} onRemove={remove} />
+          <DeviceList devices={mineDevices} onRename={rename} onToggleBlock={toggleBlock} onRemove={remove} />
         )}
       </section>
+
+      <ChangePasswordCard onChanged={load} />
 
       {sessions && (
         <section aria-labelledby="your-browsers" className="space-y-2">
@@ -218,7 +249,7 @@ export function DevicesPage() {
           <h2 id="other-devices" className="text-sm font-semibold">
             Other users&apos; devices &amp; sessions
           </h2>
-          {otherDevices.length > 0 && <DeviceList devices={otherDevices} onRemove={remove} showUser />}
+          {otherDevices.length > 0 && <DeviceList devices={otherDevices} onToggleBlock={toggleBlock} onRemove={remove} showUser />}
           {otherSessions.length > 0 && <SessionList sessions={otherSessions} onRemove={removeSession} showUser />}
         </section>
       )}
@@ -324,14 +355,125 @@ function PairingCard() {
   );
 }
 
+function ChangePasswordCard({ onChanged }: { onChanged: () => void }) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [revokeOthers, setRevokeOthers] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 8) {
+      toast.error("New password must be at least 8 characters");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.error("New passwords do not match");
+      return;
+    }
+    setBusy(true);
+    try {
+      await api("/api/account/password", {
+        method: "POST",
+        json: { currentPassword, newPassword, revokeOthers },
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      toast.success(
+        revokeOthers
+          ? "Password updated — all other browsers and paired devices were signed out."
+          : "Password updated."
+      );
+      onChanged();
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section aria-labelledby="account-password" className="border rounded-xl p-4 sm:p-5 space-y-3">
+      <div>
+        <h2 id="account-password" className="text-sm font-semibold flex items-center gap-2">
+          <KeyRound size={15} /> Change your password
+        </h2>
+        <p className="text-xs text-[hsl(var(--muted-foreground))] mt-0.5">
+          If a device is lost or stolen, change your password here to immediately sign out every other browser and paired app.
+        </p>
+      </div>
+      <form onSubmit={submit} className="grid gap-3 sm:grid-cols-3">
+        <label className="block space-y-1">
+          <span className="text-xs font-medium">Current password</span>
+          <input
+            type="password"
+            required
+            autoComplete="current-password"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            className="w-full h-9 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-sm"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-xs font-medium">New password</span>
+          <input
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            className="w-full h-9 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-sm"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-xs font-medium">Confirm new password</span>
+          <input
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            className="w-full h-9 rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--background))] px-3 text-sm"
+          />
+        </label>
+        <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label className="inline-flex items-center gap-2 text-xs text-[hsl(var(--muted-foreground))] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={revokeOthers}
+              onChange={(e) => setRevokeOthers(e.target.checked)}
+              className="rounded border-[hsl(var(--border))]"
+            />
+            Sign out all other browsers and revoke all paired devices
+          </label>
+          <button
+            type="submit"
+            disabled={busy || !currentPassword || !newPassword || !confirmPassword}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[hsl(var(--primary))] text-[hsl(var(--primary-foreground))] text-sm font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            {busy && <Loader2 size={14} className="animate-spin" />}
+            Update password
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
 function DeviceList({
   devices,
   onRename,
+  onToggleBlock,
   onRemove,
   showUser,
 }: {
   devices: DeviceRow[];
   onRename?: (d: DeviceRow) => void;
+  onToggleBlock: (d: DeviceRow) => void;
   onRemove: (d: DeviceRow) => void;
   showUser?: boolean;
 }) {
@@ -339,20 +481,46 @@ function DeviceList({
     <ul className="divide-y border rounded-xl overflow-hidden">
       {devices.map((d) => (
         <li key={d.id} className="flex items-center gap-3 px-4 py-3">
-          <span className="w-9 h-9 rounded-lg bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))] flex items-center justify-center shrink-0">
+          <span
+            className={cn(
+              "w-9 h-9 rounded-lg flex items-center justify-center shrink-0",
+              d.blocked ? "bg-red-500/10 text-red-600 dark:text-red-400" : "bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]"
+            )}
+          >
             <PlatformIcon platform={d.platform} />
           </span>
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium truncate">
-              {d.name}
-              {showUser && <span className="font-normal text-[hsl(var(--muted-foreground))]"> · {d.user.name}</span>}
+            <p className="text-sm font-medium truncate flex items-center gap-2">
+              <span className="truncate">
+                {d.name}
+                {showUser && <span className="font-normal text-[hsl(var(--muted-foreground))]"> · {d.user.name}</span>}
+              </span>
+              {d.blocked && (
+                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-500/15 text-red-600 dark:text-red-400 shrink-0">
+                  Blocked
+                </span>
+              )}
             </p>
             <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">
               {PLATFORM_LABEL[d.platform] ?? d.platform}
               {d.appVersion && ` ${d.appVersion}`} · active {formatRelative(d.lastSeenAt)}
               <span className="hidden sm:inline"> · added {formatDate(d.createdAt)}</span>
+              {d.blocked && d.blockedAt && <span className="text-red-600 dark:text-red-400"> · blocked {formatRelative(d.blockedAt)}</span>}
             </p>
           </div>
+          <button
+            onClick={() => onToggleBlock(d)}
+            className={cn(
+              "p-2 rounded-md shrink-0",
+              d.blocked
+                ? "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
+                : "text-amber-600 dark:text-amber-400 hover:bg-amber-500/10"
+            )}
+            aria-label={d.blocked ? `Unblock ${d.name}` : `Block ${d.name}`}
+            title={d.blocked ? "Unblock device" : "Block temporarily"}
+          >
+            {d.blocked ? <ShieldCheck size={15} /> : <Ban size={15} />}
+          </button>
           {onRename && (
             <button
               onClick={() => onRename(d)}

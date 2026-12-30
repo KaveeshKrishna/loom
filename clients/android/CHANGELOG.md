@@ -1,5 +1,9 @@
 # Loom for Android: changes
 
+## 1.7.1
+
+- **External links & `target="_blank"` fix:** Enabled `setSupportMultipleWindows(true)` and added `onCreateWindow(...)` so `target="_blank"` links open cleanly in Android's default browser instead of reloading inside the WebView.
+
 ## 1.7.0
 
 - **Transfer durations & memory-safe streaming:** Tracks wall-clock `activeMs` (excluding paused/waiting time) in SQLite and shows `Took ...` on completed Transfers cards and completion notifications. Streams upload chunks over 4 MiB in 256 KiB slices instead of buffering up to 95 MB in heap.

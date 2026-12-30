@@ -10,7 +10,7 @@
  * see docs/REVERSE-PROXY.md).
  */
 import { prisma } from "@/lib/prisma";
-import { route, requireUser, SESSION_USER_SELECT } from "@/lib/http";
+import { route, requireUser, getSessionId, SESSION_USER_SELECT } from "@/lib/http";
 import { getUserScope } from "@/lib/scope";
 import { subscribe, filterEventForScope, type LoomEvent } from "@/lib/events";
 
@@ -18,6 +18,14 @@ export const dynamic = "force-dynamic";
 
 export const GET = route(async (req) => {
   const user = await requireUser();
+  let linkedDeviceId = user.deviceId ?? null;
+  if (!linkedDeviceId) {
+    const sid = await getSessionId();
+    if (sid) {
+      const s = await prisma.session.findUnique({ where: { id: sid }, select: { deviceId: true } });
+      linkedDeviceId = s?.deviceId ?? null;
+    }
+  }
   let currentScope = await getUserScope(user);
   const encoder = new TextEncoder();
   let cleanup = () => {};
@@ -48,11 +56,11 @@ export const GET = route(async (req) => {
           }
           return;
         }
-        if (user.deviceId && ev.dirs?.includes("__devices__") && (!ev.userId || ev.userId === currentScope.userId)) {
+        if (linkedDeviceId && ev.dirs?.includes("__devices__") && (!ev.userId || ev.userId === currentScope.userId)) {
           void prisma.device
-            .findUnique({ where: { id: user.deviceId }, select: { id: true } })
+            .findUnique({ where: { id: linkedDeviceId }, select: { id: true, blockedAt: true } })
             .then((d) => {
-              if (!d) cleanup();
+              if (!d || d.blockedAt) cleanup();
             })
             .catch(() => {});
         }
