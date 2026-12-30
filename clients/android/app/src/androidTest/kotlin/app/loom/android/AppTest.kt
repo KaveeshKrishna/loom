@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -15,6 +18,7 @@ import app.loom.engine.OnConflict
 import app.loom.engine.UploadRequest
 import app.loom.engine.UploadSource
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -29,6 +33,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 /*
@@ -119,6 +126,48 @@ class AppTest {
         throw AssertionError("\"$text\" didn't appear")
     }
 
+    private fun findWebView(root: View): WebView? {
+        if (root is WebView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findWebView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Chrome 124 WebView on the API 35 Pixel Tablet emulator occasionally drops its
+     * inner DOM subtree from UI Automator's accessibility dump even after rendering
+     * the page. Fall back to checking document.body.innerText directly on the WebView.
+     */
+    private fun webViewShowsText(text: String, ms: Long): Boolean {
+        val literal = JsonPrimitive(text).toString()
+        val js = "(document.body && document.body.innerText || '').includes($literal)"
+        val until = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < until) {
+            dismissSystemAnr()
+            if (device.hasObject(By.textContains(text))) return true
+            val latch = CountDownLatch(1)
+            val found = AtomicBoolean(false)
+            scenario.onActivity { activity ->
+                val webView = findWebView(activity.window.decorView)
+                if (webView == null) {
+                    latch.countDown()
+                } else {
+                    webView.evaluateJavascript(js) { res ->
+                        found.set(res == "true")
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await(5, TimeUnit.SECONDS)
+            if (found.get()) return true
+            Thread.sleep(500)
+        }
+        return false
+    }
+
     private fun type(text: String) {
         val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 10_000) ?: throw AssertionError("no text field")
         field.click()
@@ -162,7 +211,9 @@ class AppTest {
         val oldWebView = WebViewCheck.tooOld(instr.targetContext)
         if (oldWebView != null) find("Update Android System WebView")
         // Loom's own page, signed in through the device token, showing the test folder.
-        val shown = oldWebView != null || device.wait(Until.hasObject(By.textContains(folder)), 60_000)
+        val shown = oldWebView != null ||
+            device.wait(Until.hasObject(By.textContains(folder)), 30_000) ||
+            webViewShowsText(folder, 30_000)
         shot("4-loom")
         device.dumpWindowHierarchy(File(instr.targetContext.getExternalFilesDir(null), "loom-page.xml"))
         device.executeShellCommand("cp ${instr.targetContext.getExternalFilesDir(null)}/loom-page.xml /data/local/tmp/loom-screens/api${Build.VERSION.SDK_INT}-$kind-page.xml")
