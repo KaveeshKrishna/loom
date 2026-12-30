@@ -39,12 +39,6 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
   if (existing.isLocked && !force) {
     throw conflict("This snapshot is locked. Unlock it before deleting.");
   }
-  const activeRun = await prisma.backupRun.count({
-    where: { snapshotId: id, status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
-  });
-  if (activeRun > 0) {
-    throw conflict("Cannot delete a snapshot while a backup or restore job is actively using or paused on it.");
-  }
 
   // Determine explicit Drive cleanup choice (query `?gc=1|0` or JSON body `{ deleteDriveData }`).
   const gcParam = req.nextUrl.searchParams.get("gc");
@@ -64,6 +58,16 @@ export const DELETE = route<Ctx>(async (req, { params }) => {
 
   await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "backup_repositories" WHERE id = ${existing.repositoryId} FOR UPDATE`;
+    const activeRun = await tx.backupRun.count({
+      where: {
+        repositoryId: existing.repositoryId,
+        status: { in: ["PENDING", "RUNNING", "PAUSED"] },
+        OR: [{ snapshotId: id }, { payload: { path: ["resumeSnapshotId"], equals: id } }],
+      },
+    });
+    if (activeRun > 0) {
+      throw conflict("Cannot delete a snapshot while a backup or restore job is actively using or paused on it.");
+    }
     if (hasManifests) {
       await tx.backupSnapshotEntry.deleteMany({ where: { snapshotId: id } });
       await tx.backupFileCheckpoint.deleteMany({ where: { snapshotId: id } });

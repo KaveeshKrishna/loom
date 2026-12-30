@@ -799,8 +799,30 @@ export function BackupsDashboard() {
         setShowPolicyForm(false);
         setPreview(null);
         setPgEstimate(null);
-        toast.success(isEdit ? "Backup policy updated" : "Backup policy created");
         await load();
+        if (isEdit) {
+          toast.success("Backup policy updated");
+        } else if (d?.policy?.id) {
+          const schedNote =
+            payload.scheduleMode === "INTERVAL"
+              ? ` (scheduled every ${payload.intervalHours} hour${payload.intervalHours === 1 ? "" : "s"})`
+              : payload.scheduleMode === "CRON"
+                ? ` (scheduled via cron: ${payload.cronExpr})`
+                : " (manual schedule)";
+          const startNow = await dialogs.confirm({
+            title: `Start first backup for "${d.policy.name}"?`,
+            message: `Policy "${d.policy.name}" was created${schedNote}. Would you like to initialize the first backup right now, or run it later manually from the Policies tab?`,
+            confirmLabel: "Start backup now",
+            cancelLabel: "Later",
+          });
+          if (startNow) {
+            await runPolicyNow({ id: d.policy.id, name: d.policy.name } as Policy);
+          } else {
+            toast.success("Backup policy created — run it anytime from Policies.");
+          }
+        } else {
+          toast.success("Backup policy created");
+        }
       }
     } finally {
       setSavingPolicy(false);
@@ -1664,9 +1686,9 @@ export function BackupsDashboard() {
                   <div className="space-y-0.5 pt-0.5">
                     <p className="text-[11px] text-amber-700 dark:text-amber-400">
                       {reusable > 0
-                        ? `${formatBytes(reusable)} reusable chunks kept in this Vault — Resume to continue without re-uploading, or Delete to remove.`
+                        ? `${formatBytes(reusable)} uploaded for this snapshot — Resume continues from checkpoint without re-uploading, or Delete to remove.`
                         : s.repoHasChunks && Number(s.repoBackupBytes ?? 0) > 0
-                          ? `${formatBytes(Number(s.repoBackupBytes))} of chunks already stored in this Vault — Resume skips uploading them.`
+                          ? `0 B uploaded for this snapshot (${formatBytes(Number(s.repoBackupBytes))} pooled in this Vault from other snapshots) — Resume reuses matching chunks, or Delete to clear this empty entry.`
                           : "Partial run — Resume to retry from checkpoint, or Delete to clear this entry."}
                     </p>
                     {s.lastRunError && <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate" title={s.lastRunError}>Last error: {s.lastRunError}</p>}
@@ -1691,10 +1713,10 @@ export function BackupsDashboard() {
                   </>
                 )}
                 <button
-                  disabled={Boolean(s.isLocked)}
+                  disabled={Boolean(s.isLocked) || s.status === "BUILDING"}
                   onClick={() => openDeleteSnapshotModal(s)}
                   className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
-                  title={s.isLocked ? "Unlock snapshot before deleting" : "Delete snapshot"}
+                  title={s.status === "BUILDING" ? "Cannot delete while this snapshot is building" : s.isLocked ? "Unlock snapshot before deleting" : "Delete snapshot"}
                   aria-label="Delete snapshot"
                 >
                   <Trash2 size={13} />
@@ -2353,6 +2375,13 @@ export function BackupsDashboard() {
           <div className="space-y-4 text-xs">
             <p className="text-[hsl(var(--muted-foreground))]">
               This removes the snapshot entry ({deleteSnapModal.snap.status}) from LoomVault.
+              {deleteSnapModal.snap.status !== "COMPLETE" &&
+                deleteSnapModal.snap.status !== "DEGRADED" &&
+                Number(deleteSnapModal.snap.uploadedBytes ?? 0) === 0 && (
+                  <span className="block mt-1 text-emerald-700 dark:text-emerald-400">
+                    This entry has 0 B uploaded of its own — deleting it will not affect any other snapshots in this vault.
+                  </span>
+                )}
             </p>
             <label className="flex items-start gap-2.5 cursor-pointer p-3 rounded-lg bg-rose-500/8 border border-rose-500/20">
               <input

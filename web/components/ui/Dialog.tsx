@@ -192,7 +192,7 @@ export function Button({
 // ─── promise-based confirm / prompt ─────────────────────────────────────────
 
 type Pending =
-  | { kind: "confirm"; title: string; message?: string; confirmLabel?: string; danger?: boolean; resolve: (v: boolean) => void }
+  | { kind: "confirm"; title: string; message?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean; resolve: (v: boolean) => void }
   | {
       kind: "prompt";
       title: string;
@@ -210,7 +210,7 @@ const listeners = new Set<(q: Pending[]) => void>();
 const emit = () => listeners.forEach((l) => l([...queue]));
 
 export const dialogs = {
-  confirm(opts: { title: string; message?: string; confirmLabel?: string; danger?: boolean }): Promise<boolean> {
+  confirm(opts: { title: string; message?: string; confirmLabel?: string; cancelLabel?: string; danger?: boolean }): Promise<boolean> {
     return new Promise((resolve) => {
       queue.push({ kind: "confirm", ...opts, resolve });
       emit();
@@ -256,7 +256,7 @@ export function DialogHost() {
         title={current.title}
         footer={
           <>
-            <Button onClick={() => close(false)}>Cancel</Button>
+            <Button onClick={() => close(false)}>{current.cancelLabel ?? "Cancel"}</Button>
             <Button variant={current.danger ? "danger" : "primary"} onClick={() => close(true)} autoFocus>
               {current.confirmLabel ?? "OK"}
             </Button>
