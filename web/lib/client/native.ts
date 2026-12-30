@@ -32,6 +32,7 @@ export type NativeCapability =
   | "uploads.picker" // pickUpload(): the app's own file/folder picker
   | "downloads" // download(): the app's download manager
   | "downloads.zip" // download({ zip: true }): the app makes the ZIP download too (a WebView can't do the page's form-post one)
+  | "downloads.zip.gdrive" // download({ zip: true }) also supports gdrive:// entries
   | "transfers" // openTransfers() + "loomapp:transfers" events
   | "settings" // openSettings(): the app's own settings
   | "gdrive.transfers"; // v3: optional Drive transfer hints & Drive download awareness
@@ -192,9 +193,10 @@ export function pickForUpload(destDir: string, mode: "files" | "folder", fallbac
  * false when the browser should do it; `fallback` runs if the app was asked
  * but didn't answer.
  */
-export function nativeDownload(items: NativeDownloadItem[], fallback?: () => void, opts: { zip?: boolean } = {}): boolean {
+export function nativeDownload(items: NativeDownloadItem[], fallback?: () => void, opts: { zip?: boolean; gdriveZip?: boolean } = {}): boolean {
   const app = nativeApp();
-  if (!app?.download || !hasNative(opts.zip ? "downloads.zip" : "downloads") || items.length === 0) return false;
+  const cap: NativeCapability = opts.gdriveZip ? "downloads.zip.gdrive" : opts.zip ? "downloads.zip" : "downloads";
+  if (!app?.download || !hasNative(cap) || items.length === 0) return false;
   const r = call(() => app.download!(opts.zip ? { items, zip: true } : { items }));
   if (r === false) return false;
   void answered("download", r).then((ok) => {

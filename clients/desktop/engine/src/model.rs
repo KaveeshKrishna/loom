@@ -154,6 +154,9 @@ pub struct DownloadRequest {
     pub local_dir: std::path::PathBuf,
     #[serde(default)]
     pub title: Option<String>,
+    /// Pack the requested entries into a single streamed `.zip` file.
+    #[serde(default)]
+    pub zip: bool,
 }
 
 /// One row in the Transfers list.

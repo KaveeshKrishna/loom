@@ -882,6 +882,65 @@ impl Api {
         }
         Err(classify(s, &body))
     }
+
+    /// Resolve a serialized ZIP download spec (`{"entries":[...],"name":"..."}`) into
+    /// `(endpoint, json_body)` for either `/api/download/zip` or `/api/gdrive/accounts/:id/download/zip`.
+    pub fn download_zip_request(spec: &str) -> Result<(String, serde_json::Value)> {
+        #[derive(serde::Deserialize)]
+        struct ZipSpec {
+            entries: Vec<crate::model::RemoteEntry>,
+            name: String,
+        }
+        let parsed: ZipSpec = serde_json::from_str(spec).map_err(|_| Error::Permanent("Invalid ZIP download request".into()))?;
+        if parsed.entries.is_empty() {
+            return Err(Error::Permanent("No items selected for ZIP download".into()));
+        }
+        let valid_id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let any_gdrive = parsed.entries.iter().any(|e| e.path.starts_with("gdrive://"));
+        if any_gdrive {
+            let mut account_id: Option<String> = None;
+            let mut file_ids = Vec::with_capacity(parsed.entries.len());
+            for e in &parsed.entries {
+                let rest = e.path.strip_prefix("gdrive://").ok_or_else(|| {
+                    Error::Permanent("Cannot mix Google Drive and local files in one ZIP".into())
+                })?;
+                let base = rest.split_once('?').map(|(b, _)| b).unwrap_or(rest);
+                let (acc, fid) = base
+                    .split_once('/')
+                    .ok_or_else(|| Error::Permanent("Invalid Google Drive ZIP entry".into()))?;
+                if !valid_id(acc) || !valid_id(fid) {
+                    return Err(Error::Permanent("Invalid Google Drive ZIP entry".into()));
+                }
+                match &account_id {
+                    Some(prev) if prev != acc => {
+                        return Err(Error::Permanent("All items in a Google Drive ZIP must be from the same account".into()));
+                    }
+                    None => account_id = Some(acc.to_string()),
+                    _ => {}
+                }
+                file_ids.push(fid.to_string());
+            }
+            let acc = account_id.ok_or_else(|| Error::Permanent("Missing Google Drive account ID".into()))?;
+            let ep = format!("/api/gdrive/accounts/{acc}/download/zip");
+            return Ok((ep, serde_json::json!({ "fileIds": file_ids, "name": parsed.name })));
+        }
+        let paths: Vec<String> = parsed.entries.into_iter().map(|e| e.path).collect();
+        Ok(("/api/download/zip".to_string(), serde_json::json!({ "paths": paths })))
+    }
+
+    /// POST a streaming ZIP request (local or Google Drive).
+    pub async fn download_zip(&self, spec: &str) -> Result<Response> {
+        let (ep, payload) = Self::download_zip_request(spec)?;
+        let res = self
+            .send(|c, url| c.post(url).timeout(Duration::from_secs(24 * 3600)).json(&payload), &ep)
+            .await?;
+        let s = res.status();
+        if s.is_success() {
+            return Ok(res);
+        }
+        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        Err(classify(s, &body))
+    }
 }
 
 /// Turn a non-success answer into an error the engine knows how to handle.
@@ -967,6 +1026,26 @@ mod tests {
         assert!(Api::download_endpoint("gdrive://badonly").is_err());
         assert!(Api::download_endpoint("gdrive://../admin/files").is_err());
         assert!(Api::download_endpoint("gdrive://acc_1/a/b").is_err());
+    }
+
+    #[test]
+    fn download_zip_request_routes_local_and_gdrive() {
+        let gdrive = r#"{"entries":[{"path":"gdrive://acc_1/fld_1","name":"Videos","is_dir":true},{"path":"gdrive://acc_1/file_2","name":"clip.mp4","is_dir":false}],"name":"Videos.zip"}"#;
+        let (ep, body) = Api::download_zip_request(gdrive).unwrap();
+        assert_eq!(ep, "/api/gdrive/accounts/acc_1/download/zip");
+        assert_eq!(body["fileIds"], serde_json::json!(["fld_1", "file_2"]));
+        assert_eq!(body["name"], serde_json::json!("Videos.zip"));
+
+        let local = r#"{"entries":[{"path":"Photos/Trip","name":"Trip","is_dir":true}],"name":"Trip.zip"}"#;
+        let (ep, body) = Api::download_zip_request(local).unwrap();
+        assert_eq!(ep, "/api/download/zip");
+        assert_eq!(body["paths"], serde_json::json!(["Photos/Trip"]));
+
+        let mixed = r#"{"entries":[{"path":"gdrive://acc_1/f1","name":"a","is_dir":false},{"path":"Photos/b.jpg","name":"b","is_dir":false}],"name":"x.zip"}"#;
+        assert!(Api::download_zip_request(mixed).is_err());
+
+        let diff_acc = r#"{"entries":[{"path":"gdrive://acc_1/f1","name":"a","is_dir":false},{"path":"gdrive://acc_2/f2","name":"b","is_dir":false}],"name":"x.zip"}"#;
+        assert!(Api::download_zip_request(diff_acc).is_err());
     }
 
     #[test]

@@ -62,11 +62,11 @@ pub fn init_script(origin: &str, version: &str) -> String {
       apiVersion: 4,
       platform: "windows",
       appVersion: {version:?},
-      capabilities: ["uploads.files", "uploads.dropped", "uploads.picker", "downloads", "transfers", "settings"],
+      capabilities: ["uploads.files", "uploads.dropped", "uploads.picker", "downloads", "downloads.zip", "downloads.zip.gdrive", "transfers", "settings"],
       uploadFiles: (destDir, items, files) => request({{ type: "uploadFiles", destDir, items }}, Array.from(files || [])),
       uploadDropped: (destDir, items, files) => request({{ type: "uploadDropped", destDir, items }}, Array.from(files || [])),
       pickUpload: (destDir, mode) => request({{ type: "pickUpload", destDir, mode }}),
-      download: (req) => request({{ type: "download", items: req.items }}),
+      download: (req) => request({{ type: "download", items: req.items, zip: !!req.zip }}),
       openTransfers: () => request({{ type: "openTransfers" }}),
       openSettings: () => request({{ type: "openSettings" }}),
       setLocation: (loc) => send({{ type: "setLocation", path: loc.path, canWrite: !!loc.canWrite, driveAccountId: loc.driveAccountId || null, folderId: loc.folderId || null }}),
@@ -110,7 +110,11 @@ pub enum Message {
     UploadDropped { dest_dir: String, items: Vec<DroppedItem> },
     #[serde(rename_all = "camelCase")]
     PickUpload { dest_dir: String, mode: String },
-    Download { items: Vec<DownloadItem> },
+    Download {
+        items: Vec<DownloadItem>,
+        #[serde(default)]
+        zip: bool,
+    },
     OpenTransfers,
     OpenSettings,
     #[serde(rename_all = "camelCase")]
@@ -387,7 +391,9 @@ mod tests {
         assert_eq!(id, Some(1));
         assert!(matches!(m, Message::PickUpload { ref dest_dir, ref mode } if dest_dir.is_empty() && mode == "folder"));
         let (_, m) = parse(&wire(r#"{"type":"download","items":[{"path":"A/b.txt","name":"b.txt","type":"FILE"}],"id":2}"#)).unwrap();
-        assert!(matches!(m, Message::Download { ref items } if items[0].path == "A/b.txt" && items[0].kind == "FILE"));
+        assert!(matches!(m, Message::Download { ref items, zip: false } if items[0].path == "A/b.txt" && items[0].kind == "FILE"));
+        let (_, mz) = parse(&wire(r#"{"type":"download","items":[{"path":"gdrive://acc_1/fld_1","name":"Videos","type":"DIRECTORY"}],"zip":true,"id":8}"#)).unwrap();
+        assert!(matches!(mz, Message::Download { ref items, zip: true } if items[0].path == "gdrive://acc_1/fld_1"));
         let (_, m) = parse(&wire(r#"{"type":"uploadDropped","destDir":"A","items":[{"name":"Trip","kind":"folder"},{"name":"a.jpg","kind":"file"}],"id":9}"#)).unwrap();
         assert!(matches!(m, Message::UploadDropped { ref dest_dir, ref items } if dest_dir == "A" && items.len() == 2 && items[0].kind == "folder"));
         assert!(matches!(parse(&wire(r#"{"type":"openTransfers","id":3}"#)).unwrap(), (Some(3), Message::OpenTransfers)));

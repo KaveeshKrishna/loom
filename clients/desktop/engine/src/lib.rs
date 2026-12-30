@@ -304,12 +304,42 @@ impl Engine {
 
     /// Queue files and folders from Loom for download into `local_dir`.
     pub async fn download(&self, req: DownloadRequest) -> Result<BatchId> {
+        let local_dir = req.local_dir.to_string_lossy().into_owned();
+        if req.zip {
+            if req.entries.is_empty() {
+                return Err(Error::Permanent("Nothing selected to download".into()));
+            }
+            let raw_name = req.title.clone().unwrap_or_else(|| match req.entries.as_slice() {
+                [one] => one.name.clone(),
+                many => format!("Loom {} items", many.len()),
+            });
+            let safe = scan::safe_local_name(&raw_name);
+            let zip_name = if safe.to_ascii_lowercase().ends_with(".zip") { safe } else { format!("{safe}.zip") };
+            let remote_dir = req.entries.first().map(|e| e.path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()).unwrap_or_default();
+            let id = self.s.store.create_batch(Direction::Download, &zip_name, &remote_dir, Some(&local_dir), OnConflict::KeepBoth)?;
+            let spec = serde_json::json!({ "entries": req.entries, "name": zip_name }).to_string();
+            let local_path = req.local_dir.join(&zip_name).to_string_lossy().into_owned();
+            self.s.store.insert_items(
+                id,
+                OnConflict::KeepBoth,
+                vec![store::NewItem {
+                    kind: "zip",
+                    local_path,
+                    remote_path: spec,
+                    size: 0,
+                    mtime_ms: 0,
+                    conflict: Some(OnConflict::KeepBoth),
+                }],
+            )?;
+            let _ = self.s.store.set_batch_state(id, "active");
+            self.s.wake.notify_one();
+            return Ok(id);
+        }
         let title = req.title.clone().unwrap_or_else(|| match req.entries.as_slice() {
             [one] => one.name.clone(),
             many => format!("{} items", many.len()),
         });
         let remote_dir = req.entries.first().map(|e| e.path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()).unwrap_or_default();
-        let local_dir = req.local_dir.to_string_lossy().into_owned();
         let id = self.s.store.create_batch(Direction::Download, &title, &remote_dir, Some(&local_dir), OnConflict::KeepBoth)?;
         self.s.store.set_meta(&format!("entries:{id}"), &serde_json::to_string(&req.entries).unwrap_or_default())?;
         let e = self.clone();

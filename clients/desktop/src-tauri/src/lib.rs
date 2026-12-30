@@ -755,7 +755,7 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                 }
                 Ok(serde_json::Value::Null)
             }
-            Message::Download { items } => {
+            Message::Download { items, zip } => {
                 let entries: Vec<loom_engine::RemoteEntry> =
                     items.into_iter().map(|i| loom_engine::RemoteEntry { is_dir: i.kind == "DIRECTORY", path: i.path, name: i.name }).collect();
                 // Answer first: "ask where to save" shows a folder picker.
@@ -763,7 +763,7 @@ async fn handle_bridge(a: AppRef, mut rx: tokio::sync::mpsc::UnboundedReceiver<I
                     page_eval(&a, bridge::ack_js(id, Ok(serde_json::Value::Null)));
                 }
                 let a2 = a.clone();
-                tauri::async_runtime::spawn(async move { commands::download_entries(&a2, entries).await });
+                tauri::async_runtime::spawn(async move { commands::download_entries(&a2, entries, zip).await });
                 continue;
             }
             Message::OpenTransfers => {

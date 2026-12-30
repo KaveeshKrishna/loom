@@ -4,6 +4,11 @@ Each section becomes the release notes the app shows in Settings › Updates.
 Loom for Windows needs Loom 2.2 or later on the server; the newest features
 need the version noted.
 
+## 1.8.2
+
+- **Native ZIP downloads in Transfers & Windows file-lock fix:** Local and Google Drive **Download ZIP** actions now run directly inside the native **Transfers** window (live progress, speed, duration, cancel) instead of an invisible WebView2 browser download. Archives stream to `.loomdownload`, sync to disk, close their handle, verify readability against temporary Windows/Defender locks, and only then rename to `.zip` — preventing premature extraction errors.
+- **Browser-style download readiness check:** Remaining WebView2 downloads (such as backup snapshot downloads) wait for the file to become readable before showing the **Saved** toast.
+
 ## 1.8.1
 
 - **External links & `target="_blank"` fix:** Added `.on_new_window(...)` on the main WebView2 window so every `target="_blank"` and `window.open()` link (**Open in Google Drive**, **Release notes**, **Help Guide**, **Details** links, etc.) opens cleanly in your default system browser instead of being dropped or trapped inside the app.

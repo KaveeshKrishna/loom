@@ -542,7 +542,7 @@ fn recent_destinations(a: State<AppRef>) -> Vec<String> {
 
 // ─── downloads ───────────────────────────────────────────────────────────────
 
-pub async fn download_entries(a: &AppRef, entries: Vec<RemoteEntry>) {
+pub async fn download_entries(a: &AppRef, entries: Vec<RemoteEntry>, zip: bool) {
     let Some(engine) = a.engine() else {
         crate::page_toast(a, "error", "This PC isn't signed in to Loom. Open Transfers to sign in.", true);
         return;
@@ -564,12 +564,14 @@ pub async fn download_entries(a: &AppRef, entries: Vec<RemoteEntry>) {
         [one] => one.name.clone(),
         many => format!("{} items", many.len()),
     };
-    let is_enc = entries.len() == 1 && entries[0].name.to_ascii_lowercase().ends_with(".lmenc");
-    match engine.download(loom_engine::DownloadRequest { entries, local_dir: dir.clone(), title: None }).await {
+    let is_enc = !zip && entries.len() == 1 && entries[0].name.to_ascii_lowercase().ends_with(".lmenc");
+    match engine.download(loom_engine::DownloadRequest { entries, local_dir: dir.clone(), title: None, zip }).await {
         Ok(_) => crate::page_toast(
             a,
             "info",
-            &if is_enc {
+            &if zip {
+                format!("Downloading ZIP for {what} to {}", dir.display())
+            } else if is_enc {
                 format!("Decrypting & downloading {what} to {}", dir.display())
             } else {
                 format!("Downloading {what} to {}", dir.display())

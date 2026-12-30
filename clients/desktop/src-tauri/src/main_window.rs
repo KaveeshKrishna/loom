@@ -264,12 +264,32 @@ fn browser_download(handle: &AppHandle, event: tauri::webview::DownloadEvent<'_>
             }
             let name = destination.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "Loom download.zip".into());
             *destination = unique_path(&dir.join(name));
-            page_toast(&a, "info", &format!("Downloading {}…", file_label(destination)), false);
+            page_toast(&a, "info", &format!("Downloading {}… wait for it to finish before opening.", file_label(destination)), false);
             true
         }
         DownloadEvent::Finished { path, success, .. } => {
             match (success, path) {
-                (true, Some(p)) => page_toast(&a, "success", &format!("Saved {} to {}", file_label(&p), p.parent().map(|d| d.display().to_string()).unwrap_or_default()), false),
+                (true, Some(p)) => {
+                    let a_done = a.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                        while std::time::Instant::now() < deadline {
+                            match std::fs::File::open(&p) {
+                                Ok(_) => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        page_toast(
+                            &a_done,
+                            "success",
+                            &format!("Saved {} to {}", file_label(&p), p.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+                            false,
+                        );
+                    });
+                }
                 _ => page_toast(&a, "error", "The download didn't finish. Try again.", false),
             }
             true

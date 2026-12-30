@@ -67,6 +67,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const usedPaths = new Set<string>();
   const visitedIds = new Set<string>();
   let totalBytes = 0;
+  let hasUnknownSize = false;
 
   const uniqueZipPath = (rawPath: string) => {
     if (!usedPaths.has(rawPath)) {
@@ -116,10 +117,12 @@ export const POST = route<Ctx>(async (req, { params }) => {
     const exp = isGoogleWorkspaceFile(file.mimeType) ? defaultExportFor(file.mimeType) : null;
     const entryName = exp ? ensureExportExtension(safeName, exp.ext) : safeName;
     const sz = Number(file.size ?? "0");
+    const isLmenc = !exp && safeName.toLowerCase().endsWith(".lmenc");
+    if (exp || isLmenc || sz <= 0) hasUnknownSize = true;
     totalBytes += sz;
     if (totalBytes > MAX_ZIP_BYTES) throw badRequest("Selection exceeds the 20 GB streaming ZIP limit");
     const zipPath = uniqueZipPath(prefix ? `${prefix}/${entryName}` : entryName);
-    entries.push({ fileId: file.id, zipPath, exportMime: exp?.mimeType, size: sz, isLmenc: !exp && safeName.toLowerCase().endsWith(".lmenc") });
+    entries.push({ fileId: file.id, zipPath, exportMime: exp?.mimeType, size: sz, isLmenc });
   };
 
   for (const fid of fileIds.slice(0, MAX_ZIP_ENTRIES)) {
@@ -148,26 +151,48 @@ export const POST = route<Ctx>(async (req, { params }) => {
   const finalZipName = zipName.toLowerCase().endsWith(".zip") ? zipName : `${zipName}.zip`;
   const archive = archiver("zip", { zlib: { level: 0 } });
   const pass = new PassThrough();
-  archive.on("error", () => {
-    pass.destroy(new Error("Archive error"));
-  });
-  archive.pipe(pass);
-
   const ctrl = new AbortController();
-  req.signal.addEventListener("abort", () => {
+  let finished = false;
+  let stopped = false;
+  const cleanup = () => {
+    req.signal.removeEventListener("abort", onReqAbort);
+    releaseZipSlot();
+  };
+  const stopStream = (err?: Error) => {
+    if (stopped || finished) return;
+    stopped = true;
+    cleanup();
     ctrl.abort();
     archive.abort();
-    pass.destroy();
-    releaseZipSlot();
-  }, { once: true });
+    if (!pass.destroyed) pass.destroy(err);
+  };
+  const onReqAbort = () => stopStream();
+  archive.on("warning", (err) => console.warn("[gdrive-zip] warning:", err.message));
+  archive.on("error", (err) => {
+    console.error("[gdrive-zip] error:", err.message);
+    stopStream(err);
+  });
+  archive.pipe(pass);
+  req.signal.addEventListener("abort", onReqAbort, { once: true });
+  pass.once("end", () => {
+    finished = true;
+    cleanup();
+  });
+  pass.once("close", () => {
+    if (!finished) stopStream();
+    else cleanup();
+  });
+  pass.once("error", () => stopStream());
 
   const { decryptLmencStream, parseLmencHeaderPrefix, LMENC_FIXED_PREFIX, LMENC_ALIGNED_HEADER_BYTES } = await import("@/lib/gdrive/e2e-file");
   void (async () => {
     try {
       for (const e of entries) {
-        if (ctrl.signal.aborted) break;
+        if (ctrl.signal.aborted || stopped) return;
         const upstream = await streamDriveMedia(id, e.fileId, { exportMime: e.exportMime ?? null, signal: ctrl.signal });
-        if (!upstream.ok || !upstream.body) continue;
+        if (!upstream.ok || !upstream.body) {
+          throw new Error(`Google Drive returned HTTP ${upstream.status} for "${e.zipPath}"`);
+        }
         let sourceStream: ReadableStream<Uint8Array> = upstream.body;
         let entryZipPath = e.zipPath;
         if (e.isLmenc) {
@@ -211,24 +236,22 @@ export const POST = route<Ctx>(async (req, { params }) => {
           sourceStream = decryptLmencStream(replay);
         }
         const readable = Readable.fromWeb(sourceStream as import("stream/web").ReadableStream);
-        archive.append(readable, { name: entryZipPath });
+        archive.append(readable, { name: entryZipPath, store: true });
         await new Promise<void>((resolve, reject) => {
           readable.once("end", resolve);
           readable.once("error", reject);
         });
       }
+      if (ctrl.signal.aborted || stopped) return;
       if (truncated) {
         archive.append(
           Buffer.from(`This ZIP reached the ${MAX_ZIP_ENTRIES}-file limit. Download remaining folders separately.\n`, "utf8"),
-          { name: "_LOOM_ZIP_TRUNCATED.txt" }
+          { name: "_LOOM_ZIP_TRUNCATED.txt", store: true }
         );
       }
       await archive.finalize();
-    } catch {
-      archive.abort();
-      pass.destroy(new Error("Stream decryption or download failed"));
-    } finally {
-      releaseZipSlot();
+    } catch (err) {
+      stopStream(err instanceof Error ? err : new Error("Stream decryption or download failed"));
     }
   })();
 
@@ -239,6 +262,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
       "Content-Disposition": contentDisposition("attachment", finalZipName),
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",
+      ...(!hasUnknownSize && totalBytes > 0 ? { "X-Loom-Zip-Expected-Bytes": String(totalBytes) } : {}),
       ...(truncated ? { "X-Loom-Zip-Truncated": "1" } : {}),
     },
   });

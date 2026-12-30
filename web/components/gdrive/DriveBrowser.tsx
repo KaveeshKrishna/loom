@@ -52,7 +52,7 @@ import { toast } from "@/components/ui/Toaster";
 import { dialogs, Dialog } from "@/components/ui/Dialog";
 import { FileIcon } from "@/components/files/FileIcon";
 import { Menu, type MenuItem } from "@/components/files/Menu";
-import { useNativeLocation } from "@/lib/client/native";
+import { nativeDownload, useNativeLocation } from "@/lib/client/native";
 import { pickFolder } from "@/components/files/FolderPicker";
 import { MediaViewer, type MediaSourceAdapter } from "@/components/viewer/MediaViewer";
 import type { LNode } from "@/lib/client/types";
@@ -668,11 +668,14 @@ export function DriveBrowser() {
 
   const downloadZip = async (ids: string[]) => {
     if (ids.length === 0) return;
+    const single = ids.length === 1 ? items.find((i) => i.id === ids[0]) : undefined;
+    const baseName = single?.name?.trim() || account?.label || "drive";
+    const zipName = baseName.toLowerCase().endsWith(".zip") ? baseName : `${baseName}.zip`;
     try {
       const checkRes = await fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/download/zip?check=1`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fileIds: ids, name: `${account?.label ?? "drive"}.zip` }),
+        body: JSON.stringify({ fileIds: ids, name: zipName }),
       });
       if (!checkRes.ok) {
         const d = await checkRes.json().catch(() => ({}));
@@ -683,8 +686,20 @@ export function DriveBrowser() {
       toast.error("Network error checking ZIP download");
       return;
     }
-    toast.info(`Starting streaming ZIP download for ${ids.length} item(s)…`);
-    submitStreamingZipForm(accountId, ids, `${account?.label ?? "drive"}.zip`);
+    const fallback = () => {
+      toast.info(`Downloading ${zipName} — wait for the download to finish before extracting.`);
+      submitStreamingZipForm(accountId, ids, zipName);
+    };
+    const nativeItems = ids.map((fid) => {
+      const it = items.find((x) => x.id === fid);
+      return {
+        path: `gdrive://${accountId}/${fid}`,
+        name: it?.name ?? fid,
+        type: (it?.type === "DIRECTORY" ? "DIRECTORY" : "FILE") as "FILE" | "DIRECTORY",
+      };
+    });
+    if (nativeDownload(nativeItems, fallback, { zip: true, gdriveZip: true })) return;
+    fallback();
   };
 
   const runTransferToLocal = async (targetItems: DriveItem[], mode: "copy" | "move") => {

@@ -516,7 +516,7 @@ async fn downloads_a_folder_and_resumes_a_partial_file() {
     let db = tmp.path().join("dl.db");
     let e = engine_at(&base, &token, &db, Settings { speed_limit: 3 * MIB as u64, ..settings() }).await;
     let id = e
-        .download(DownloadRequest { entries: vec![RemoteEntry { path: format!("{dest}/Album"), name: "Album".into(), is_dir: true }], local_dir: out.clone(), title: None })
+        .download(DownloadRequest { entries: vec![RemoteEntry { path: format!("{dest}/Album"), name: "Album".into(), is_dir: true }], local_dir: out.clone(), title: None, zip: false })
         .await
         .unwrap();
     wait_for("some progress", 30, || e.batches(true).unwrap().iter().find(|b| b.id == id).map(|b| b.bytes_done > 3 * MIB as i64).unwrap_or(false)).await;

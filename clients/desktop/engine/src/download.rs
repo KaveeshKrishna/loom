@@ -167,6 +167,9 @@ pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
 
 impl DownloadCtx {
     pub async fn run(&self, item: &Item, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
+        if item.kind == "zip" {
+            return self.run_zip(item, progress).await;
+        }
         let target = PathBuf::from(&item.local_path);
         if let Some(dir) = target.parent() {
             tokio::fs::create_dir_all(dir).await?;
@@ -317,11 +320,80 @@ impl DownloadCtx {
         };
         let final_path = free_name(&final_target);
         tokio::fs::rename(&part, &final_path).await?;
+        wait_readable(&final_path).await;
         if item.mtime_ms > 0 {
             let t = filetime::FileTime::from_unix_time(item.mtime_ms / 1000, ((item.mtime_ms % 1000) * 1_000_000) as u32);
             let _ = filetime::set_file_mtime(&final_path, t);
         }
         Ok(Ok(final_path.to_string_lossy().into_owned()))
+    }
+
+    /// Stream a local or Google Drive ZIP to `<name>.zip.loomdownload`, flush & sync,
+    /// rename atomically to `<name>.zip`, and wait until readable before marking Done.
+    async fn run_zip(&self, item: &Item, progress: Arc<AtomicI64>) -> Result<std::result::Result<String, Stop>> {
+        let target = PathBuf::from(&item.local_path);
+        if let Some(dir) = target.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        let part = part_path(&target);
+        progress.store(0, Ordering::Relaxed);
+        let res = self.api.download_zip(&item.remote_path).await?;
+        let expected_size = res
+            .headers()
+            .get("x-loom-zip-expected-bytes")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(0);
+        if expected_size > 0 {
+            let _ = self.store.set_size(item.id, expected_size);
+        }
+        let mut file = tokio::fs::File::create(&part).await?;
+        let mut stream = res.bytes_stream();
+        let mut since_flush = 0usize;
+        while let Some(chunk) = stream.next().await {
+            if self.cancel.is_cancelled() {
+                drop(file);
+                tokio::fs::remove_file(&part).await.ok();
+                return Ok(Err(Stop::Cancelled));
+            }
+            let chunk = chunk?;
+            self.limiter.take(chunk.len()).await;
+            file.write_all(&chunk).await?;
+            self.meter.moved(item.batch_id, chunk.len() as u64);
+            progress.fetch_add(chunk.len() as i64, Ordering::Relaxed);
+            since_flush += chunk.len();
+            if since_flush > 8 << 20 {
+                file.flush().await?;
+                since_flush = 0;
+            }
+        }
+        file.flush().await?;
+        file.sync_data().await?;
+        drop(file);
+        let len = tokio::fs::metadata(&part).await?.len();
+        if expected_size > 0 && (len as i64) < expected_size {
+            return Err(Error::Transient("The ZIP download was cut short".into()));
+        }
+        let _ = self.store.set_size(item.id, len as i64);
+        let final_path = free_name(&target);
+        tokio::fs::rename(&part, &final_path).await?;
+        wait_readable(&final_path).await;
+        Ok(Ok(final_path.to_string_lossy().into_owned()))
+    }
+}
+
+/// Wait briefly if Windows/Defender still holds a sharing lock on a just-written file.
+async fn wait_readable(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        match std::fs::File::open(path) {
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(_) => return,
+        }
     }
 }
 
