@@ -362,7 +362,13 @@ export function BackupsDashboard() {
         fetch("/api/gdrive/accounts", { cache: "no-store" }),
       ]);
       if (!rR.ok || !hR.ok) {
-        setLoadError("Could not load LoomVault status. Please retry.");
+        const failed = !hR.ok ? hR : rR;
+        const errBody = await failed.json().catch(() => ({} as { error?: string }));
+        const msg =
+          typeof errBody?.error === "string" && errBody.error.trim()
+            ? errBody.error
+            : `Could not load LoomVault status (HTTP ${failed.status}). Please retry.`;
+        setLoadError(msg);
         return;
       }
       const [h, r, p, s, rn, da] = await Promise.all([

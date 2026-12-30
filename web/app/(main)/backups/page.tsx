@@ -1,15 +1,17 @@
 import { redirect } from "next/navigation";
-import { headers } from "next/headers";
-import { auth } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/http";
 import { BackupsDashboard } from "@/components/backups/BackupsDashboard";
+import { BrowserOnlyNotice } from "@/components/layout/BrowserOnlyNotice";
 
 export const dynamic = "force-dynamic";
 
 export default async function BackupsPage() {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session?.user) redirect("/login");
-  const user = await prisma.user.findUnique({ where: { email: session.user.email! }, select: { role: true } });
-  if (user?.role !== "OWNER") redirect("/files");
+  const user = await getSessionUser();
+  if (!user) redirect("/login");
+  if (user.disabled) redirect("/login?disabled=1");
+  if (user.role !== "OWNER") redirect("/files");
+  if (user.deviceId) {
+    return <BrowserOnlyNotice feature="LoomVault backups" targetPath="/backups" />;
+  }
   return <BackupsDashboard />;
 }
