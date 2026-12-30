@@ -19,6 +19,7 @@ import {
   publishChange,
 } from "./common.js";
 import { abortResumableUpload, decryptGDriveSecret } from "./backup/gdrive.js";
+import { pruneOldBackupRuns } from "./backup/scheduler.js";
 
 const DAY = 86_400_000;
 const AUDIT_RETENTION_DAYS = Math.max(1, parseInt(process.env.LOOM_AUDIT_RETENTION_DAYS ?? "180", 10) || 180);
@@ -237,6 +238,7 @@ export async function pruneHistory() {
     select: { id: true },
   });
   if (oldRescans.length) await prisma.scanJob.deleteMany({ where: { id: { in: oldRescans.map((j) => j.id) } } });
+  await pruneOldBackupRuns().catch(() => {});
   await prisma.auditLog.deleteMany({ where: { timestamp: { lt: new Date(now - AUDIT_RETENTION_DAYS * DAY) } } });
   await prisma.notification.deleteMany({ where: { read: true, createdAt: { lt: new Date(now - 30 * DAY) } } });
   // App pairing requests are valid for minutes (web/lib/devices.ts).

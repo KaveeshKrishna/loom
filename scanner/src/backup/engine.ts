@@ -1156,6 +1156,7 @@ async function runGcSweep(
     await prisma.backupFileCheckpoint.deleteMany({ where: { snapshotId: ps.id } }).catch(() => {});
     const files = Array.isArray(ps.manifestFileIds) ? (ps.manifestFileIds as { accountId: string; fileId: string; size?: number }[]) : [];
     if (files.length === 0) {
+      await prisma.backupSnapshot.deleteMany({ where: { id: ps.id, status: "PRUNED" } }).catch(() => {});
       stepsDone++;
       continue;
     }
@@ -1182,7 +1183,11 @@ async function runGcSweep(
         remaining.push(mf);
       }
     }
-    await prisma.backupSnapshot.update({ where: { id: ps.id }, data: { manifestFileIds: remaining } }).catch(() => {});
+    if (remaining.length === 0) {
+      await prisma.backupSnapshot.deleteMany({ where: { id: ps.id, status: "PRUNED" } }).catch(() => {});
+    } else {
+      await prisma.backupSnapshot.update({ where: { id: ps.id }, data: { manifestFileIds: remaining } }).catch(() => {});
+    }
     stepsDone++;
     await report(`Cleaning old manifests (${packsDeleted} packs deleted)`);
   }

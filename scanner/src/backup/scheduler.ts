@@ -11,7 +11,31 @@ import { isDriveGloballyEnabled } from "./gdrive.js";
 
 const ACTIVE_UPLOAD_WINDOW_MS = 20_000;
 const STALE_ACCOUNT_DAYS = 150; // warn before Google's 6-month inactivity rule
+const MAX_BACKUP_RUN_HISTORY = 100;
 const WORKER_ID = `scanner-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+
+/**
+ * Trim finished backup run history so total listings stay at or below `maxTotal`
+ * (default 100). Active/pending/paused runs are never deleted.
+ */
+export async function pruneOldBackupRuns(maxTotal = MAX_BACKUP_RUN_HISTORY): Promise<number> {
+  const cap = Math.max(0, Math.floor(maxTotal));
+  const activeCount = await prisma.backupRun.count({
+    where: { status: { in: ["PENDING", "RUNNING", "PAUSED"] } },
+  });
+  const keepFinished = Math.max(0, cap - activeCount);
+  const deleted = await prisma.$executeRaw`
+    DELETE FROM "backup_runs"
+    WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      AND id NOT IN (
+        SELECT id FROM "backup_runs"
+        WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')
+        ORDER BY "createdAt" DESC, id DESC
+        LIMIT ${keepFinished}
+      )
+  `;
+  return Number(deleted) || 0;
+}
 
 function parseCronFieldValues(field: string, min: number, max: number, allow7As0 = false): Set<number> | null {
   const out = new Set<number>();
@@ -290,6 +314,7 @@ export async function claimAndRunNextBackup(opts?: { isStopping?: () => boolean 
       })
       .catch(() => {});
   }
+  await pruneOldBackupRuns().catch(() => {});
   return true;
 }
 

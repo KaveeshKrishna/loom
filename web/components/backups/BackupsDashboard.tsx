@@ -214,6 +214,25 @@ function fullStripeWidth(mode: Repo["redundancyMode"], dataShards: number, parit
   return Math.max(2, dataShards) + Math.max(1, parityShards);
 }
 
+function formatRedundancy(r: Pick<Repo, "redundancyMode" | "dataShards" | "parityShards">): string {
+  if (r.redundancyMode === "REED_SOLOMON") return `RS ${r.dataShards}+${r.parityShards}`;
+  if (r.redundancyMode === "XOR_PARITY") return `XOR ${r.dataShards}+1`;
+  if (r.redundancyMode === "MIRROR_2X") return "Mirror 2×";
+  return "None (1×)";
+}
+
+function formatRetention(p: Pick<Policy, "retainLast" | "retainDaily" | "retainWeekly" | "retainMonthly" | "retainYearly">): string {
+  const parts: string[] = [];
+  if ((p.retainLast ?? 0) > 0) parts.push(`last ${p.retainLast}`);
+  const buckets: string[] = [];
+  if ((p.retainDaily ?? 0) > 0) buckets.push(`${p.retainDaily}d`);
+  if ((p.retainWeekly ?? 0) > 0) buckets.push(`${p.retainWeekly}w`);
+  if ((p.retainMonthly ?? 0) > 0) buckets.push(`${p.retainMonthly}m`);
+  if ((p.retainYearly ?? 0) > 0) buckets.push(`${p.retainYearly}y`);
+  if (buckets.length > 0) parts.push(buckets.join("/"));
+  return parts.length > 0 ? `Keep ${parts.join(" + ")}` : "Keep latest only";
+}
+
 const emptyPolicyForm = (repoId = "") => ({
   id: "" as string,
   repositoryId: repoId,
@@ -247,6 +266,12 @@ export function BackupsDashboard() {
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [runs, setRuns] = useState<BackupRunRow[]>([]);
+  const [runsMeta, setRunsMeta] = useState<{ totalCount: number; finishedCount: number; maxHistory: number }>({
+    totalCount: 0,
+    finishedCount: 0,
+    maxHistory: 100,
+  });
+  const [clearingRuns, setClearingRuns] = useState(false);
   const [driveAccounts, setDriveAccounts] = useState<DriveAccountOpt[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -391,7 +416,16 @@ export function BackupsDashboard() {
       setRepos(r.repos ?? []);
       setPolicies(p.policies ?? []);
       setSnapshots(s.snapshots ?? []);
-      setRuns(rn.runs ?? []);
+      const nextRuns: BackupRunRow[] = rn.runs ?? [];
+      setRuns(nextRuns);
+      setRunsMeta({
+        totalCount: typeof rn.totalCount === "number" ? rn.totalCount : nextRuns.length,
+        finishedCount:
+          typeof rn.finishedCount === "number"
+            ? rn.finishedCount
+            : nextRuns.filter((x) => x.status === "COMPLETED" || x.status === "FAILED" || x.status === "CANCELLED").length,
+        maxHistory: typeof rn.maxHistory === "number" ? rn.maxHistory : 100,
+      });
       setDriveAccounts(da.accounts ?? []);
       setPolicyForm((f) => (!f.repositoryId && r.repos?.length ? { ...f, repositoryId: r.repos[0].id } : f));
     } catch {
@@ -916,6 +950,51 @@ export function BackupsDashboard() {
     await load();
   };
 
+  const clearFinishedRuns = async () => {
+    const finishedCount =
+      runsMeta.finishedCount ||
+      runs.filter((x) => x.status === "COMPLETED" || x.status === "FAILED" || x.status === "CANCELLED").length;
+    if (finishedCount === 0) return;
+    const ok = await dialogs.confirm({
+      title: `Clear ${finishedCount} finished run log${finishedCount === 1 ? "" : "s"}?`,
+      message:
+        "Removes completed, failed, and cancelled run logs from this list. Active or paused runs, snapshots, and Google Drive backups are untouched. Last error notes shown on partial snapshots will also be cleared.",
+      confirmLabel: "Clear finished",
+      danger: true,
+    });
+    if (!ok) return;
+    setClearingRuns(true);
+    try {
+      const res = await fetch("/api/backups/runs", { method: "DELETE" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not clear finished runs");
+      } else {
+        toast.success(`Cleared ${Number(d.deletedCount ?? finishedCount)} finished run log${Number(d.deletedCount ?? finishedCount) === 1 ? "" : "s"}`);
+      }
+      await load();
+    } catch {
+      toast.error("Network error clearing runs");
+    } finally {
+      setClearingRuns(false);
+    }
+  };
+
+  const deleteSingleRun = async (id: string) => {
+    try {
+      const res = await fetch(`/api/backups/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not remove run log");
+      } else {
+        toast.success("Run log removed");
+        await load();
+      }
+    } catch {
+      toast.error("Network error removing run log");
+    }
+  };
+
   const toggleLockSnapshot = async (s: Snapshot) => {
     const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(s.id)}`, {
       method: "PATCH",
@@ -1424,229 +1503,405 @@ export function BackupsDashboard() {
       )}
 
       {/* POLICIES */}
-      {tab === "policies" && (
-        <div className="space-y-4">
-          <div className="flex justify-end">
-            <button
-              onClick={() => {
-                setPolicyForm(emptyPolicyForm(repos[0]?.id ?? ""));
-                setPreview(null);
-                setShowPolicyForm(true);
-              }}
-              disabled={repos.length === 0}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50"
-            >
-              <Plus size={13} /> New Policy
-            </button>
-          </div>
-          <div className="divide-y border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
-            {policies.length === 0 ? (
-              <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No backup policies yet.</p>
+      {tab === "policies" && (() => {
+        const repoById = new Map(repos.map((r) => [r.id, r]));
+        const groups: { id: string; name: string; repo?: Repo; items: Policy[] }[] = repos.map((r) => ({
+          id: r.id,
+          name: r.name,
+          repo: r,
+          items: policies.filter((p) => p.repositoryId === r.id),
+        }));
+        for (const p of policies) {
+          if (!repoById.has(p.repositoryId)) {
+            const existing = groups.find((g) => g.id === p.repositoryId);
+            if (existing) existing.items.push(p);
+            else groups.push({ id: p.repositoryId, name: p.repository.name, items: [p] });
+          }
+        }
+        return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                Each policy belongs to a single vault{repos.length > 1 ? ` · grouped across ${repos.length} vaults` : ""}.
+              </p>
+              <button
+                onClick={() => {
+                  setPolicyForm(emptyPolicyForm(repos[0]?.id ?? ""));
+                  setPreview(null);
+                  setShowPolicyForm(true);
+                }}
+                disabled={repos.length === 0}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg disabled:opacity-50"
+              >
+                <Plus size={13} /> New Policy
+              </button>
+            </div>
+            {groups.length === 0 ? (
+              <div className="border rounded-xl bg-[hsl(var(--card))] py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">
+                Create a Backup Vault first to add policies.
+              </div>
             ) : (
-              policies.map((p) => (
-                <div key={p.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
-                      {p.name}
-                      {!p.enabled && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">Paused</span>}
-                      {p.autoPruneAfterBackup && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">Auto-prune</span>}
-                      {Boolean(p.priority && p.priority !== 0) && (
-                        <span
-                          className={cn(
-                            "text-[10px] px-1.5 py-0.5 rounded",
-                            (p.priority ?? 0) < 0
-                              ? "bg-slate-500/15 text-slate-600 dark:text-slate-300"
-                              : "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
-                          )}
-                        >
-                          Priority {p.priority}
+              groups.map((g) => (
+                <div key={g.id} className="border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
+                  <div className="px-4 py-2.5 bg-[hsl(var(--accent)/0.45)] border-b flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <HardDrive size={14} className="text-[hsl(var(--primary))] shrink-0" />
+                      <span className="font-semibold text-sm truncate">{g.name}</span>
+                      {g.repo && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--card))] border text-[hsl(var(--muted-foreground))]">
+                          {formatRedundancy(g.repo)}
                         </span>
                       )}
-                    </p>
-                    <p className="text-[hsl(var(--muted-foreground))]">
-                      Vault: {p.repository.name} · {p.scopeMode === "FULL_LIBRARY" ? "Full library" : `${(p.includePaths ?? []).join(", ") || "Selected folders"}`} · {p.scheduleMode}
-                      {p.nextRunAt ? ` · Next: ${new Date(p.nextRunAt).toLocaleString()}` : ""}
-                    </p>
+                      <span className="text-[11px] text-[hsl(var(--muted-foreground))]">
+                        {g.items.length} {g.items.length === 1 ? "policy" : "policies"}
+                      </span>
+                    </div>
+                    {g.repo && (
+                      <button
+                        onClick={() => {
+                          setPolicyForm(emptyPolicyForm(g.id));
+                          setPreview(null);
+                          setShowPolicyForm(true);
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border rounded-lg bg-[hsl(var(--card))] hover:bg-[hsl(var(--accent))]"
+                      >
+                        <Plus size={12} /> Add Policy
+                      </button>
+                    )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button onClick={() => void runPolicyNow(p)} className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
-                      <Play size={12} /> Back up now
-                    </button>
-                    <button onClick={() => void togglePolicyEnabled(p)} className="px-2 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">{p.enabled ? "Disable" : "Enable"}</button>
-                    <button onClick={() => editPolicy(p)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title="Edit policy"><Pencil size={12} /></button>
-                    <button onClick={() => void deletePolicy(p)} className="p-1.5 border rounded-lg text-rose-500 hover:bg-rose-500/10" title="Delete policy"><Trash2 size={12} /></button>
+                  <div className="divide-y">
+                    {g.items.length === 0 ? (
+                      <p className="px-4 py-5 text-center text-xs text-[hsl(var(--muted-foreground))]">No policies for this vault yet.</p>
+                    ) : (
+                      g.items.map((p) => (
+                        <div key={p.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                              {p.name}
+                              {!p.enabled && <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">Paused</span>}
+                              {p.autoPruneAfterBackup && <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">Auto-prune</span>}
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{formatRetention(p)}</span>
+                              {Boolean(p.priority && p.priority !== 0) && (
+                                <span
+                                  className={cn(
+                                    "text-[10px] px-1.5 py-0.5 rounded",
+                                    (p.priority ?? 0) < 0
+                                      ? "bg-slate-500/15 text-slate-600 dark:text-slate-300"
+                                      : "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                                  )}
+                                >
+                                  Priority {p.priority}
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[hsl(var(--muted-foreground))]">
+                              {p.scopeMode === "FULL_LIBRARY" ? "Full library" : `${(p.includePaths ?? []).join(", ") || "Selected folders"}`} · {p.scheduleMode}
+                              {p.nextRunAt ? ` · Next: ${new Date(p.nextRunAt).toLocaleString()}` : ""}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button onClick={() => void runPolicyNow(p)} className="px-3 py-1.5 text-xs font-medium bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1.5">
+                              <Play size={12} /> Back up now
+                            </button>
+                            <button onClick={() => void togglePolicyEnabled(p)} className="px-2 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">{p.enabled ? "Disable" : "Enable"}</button>
+                            <button onClick={() => editPolicy(p)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title="Edit policy"><Pencil size={12} /></button>
+                            <button onClick={() => void deletePolicy(p)} className="p-1.5 border rounded-lg text-rose-500 hover:bg-rose-500/10" title="Delete policy"><Trash2 size={12} /></button>
+                          </div>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
               ))
             )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* SNAPSHOTS */}
-      {tab === "snapshots" && (
-        <div className="divide-y border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
-          {snapshots.length === 0 ? (
-            <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No snapshots created yet.</p>
-          ) : (
-            snapshots.map((s) => {
-              const browsable = s.status === "COMPLETE" || s.status === "DEGRADED";
-              const isPartial = s.status === "INCOMPLETE" || s.status === "FAILED";
-              const durText = formatDurationMs(s.durationMs);
-              const reusable = Number(s.reusableBytes ?? 0);
-              return (
-                <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                  <div className="space-y-0.5 min-w-0">
-                    <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
-                      {s.status === "BUILDING" && <Loader2 size={13} className="animate-spin text-sky-500" />}
-                      <span>{s.policy?.name ? `${s.policy.name} — ` : ""}{new Date(s.createdAt).toLocaleString()}</span>
-                      <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(s.status))}>{s.status}</span>
-                      {s.isLocked && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center gap-1"><Lock size={10} /> Locked</span>}
+      {tab === "snapshots" && (() => {
+        if (snapshots.length === 0) {
+          return (
+            <div className="border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
+              <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No snapshots created yet.</p>
+            </div>
+          );
+        }
+        const repoById = new Map(repos.map((r) => [r.id, r]));
+        const policyById = new Map(policies.map((p) => [p.id, p]));
+        const vaultOrder: string[] = [
+          ...repos.map((r) => r.id).filter((id) => snapshots.some((s) => s.repositoryId === id)),
+          ...[...new Set(snapshots.map((s) => s.repositoryId))].filter((id) => !repoById.has(id)),
+        ];
+        const renderSnapshotRow = (s: Snapshot) => {
+          const browsable = s.status === "COMPLETE" || s.status === "DEGRADED";
+          const isPartial = s.status === "INCOMPLETE" || s.status === "FAILED";
+          const durText = formatDurationMs(s.durationMs);
+          const reusable = Number(s.reusableBytes ?? 0);
+          return (
+            <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold text-sm flex flex-wrap items-center gap-2">
+                  {s.status === "BUILDING" && <Loader2 size={13} className="animate-spin text-sky-500" />}
+                  <span>{new Date(s.createdAt).toLocaleString()}</span>
+                  <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(s.status))}>{s.status}</span>
+                  {s.isLocked && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center gap-1"><Lock size={10} /> Locked</span>}
+                </p>
+                <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
+                  {isPartial && s.filesTotal
+                    ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files`
+                    : `${s.fileCount.toLocaleString()} files`}{" "}
+                  · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
+                  {durText ? ` · Took ${durText}` : ""}
+                </p>
+                <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
+                  <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-400">{s.modifiedCount} modified</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{s.unchangedCount} unchanged</span>
+                  {s.deletedCount > 0 && <span className="px-1.5 py-0.5 rounded bg-rose-500/12 text-rose-700 dark:text-rose-400">{s.deletedCount} deleted</span>}
+                </div>
+                {isPartial && (
+                  <div className="space-y-0.5 pt-0.5">
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                      {reusable > 0
+                        ? `${formatBytes(reusable)} reusable chunks kept in this Vault — Resume to continue without re-uploading, or Delete to remove.`
+                        : s.repoHasChunks && Number(s.repoBackupBytes ?? 0) > 0
+                          ? `${formatBytes(Number(s.repoBackupBytes))} of chunks already stored in this Vault — Resume skips uploading them.`
+                          : "Partial run — Resume to retry from checkpoint, or Delete to clear this entry."}
                     </p>
-                    <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
-                      Vault: {s.repository.name} ·{" "}
-                      {isPartial && s.filesTotal
-                        ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files`
-                        : `${s.fileCount.toLocaleString()} files`}{" "}
-                      · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
-                      {durText ? ` · Took ${durText}` : ""}
-                    </p>
-                    <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
-                      <span className="px-1.5 py-0.5 rounded bg-sky-500/12 text-sky-700 dark:text-sky-400">{s.modifiedCount} modified</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))]">{s.unchangedCount} unchanged</span>
-                      {s.deletedCount > 0 && <span className="px-1.5 py-0.5 rounded bg-rose-500/12 text-rose-700 dark:text-rose-400">{s.deletedCount} deleted</span>}
-                    </div>
-                    {isPartial && (
-                      <div className="space-y-0.5 pt-0.5">
-                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
-                          {reusable > 0
-                            ? `${formatBytes(reusable)} reusable chunks kept in this Vault — Resume to continue without re-uploading, or Delete to remove.`
-                            : s.repoHasChunks && Number(s.repoBackupBytes ?? 0) > 0
-                              ? `${formatBytes(Number(s.repoBackupBytes))} of chunks already stored in this Vault — Resume skips uploading them.`
-                              : "Partial run — Resume to retry from checkpoint, or Delete to clear this entry."}
-                        </p>
-                        {s.lastRunError && <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate" title={s.lastRunError}>Last error: {s.lastRunError}</p>}
-                      </div>
-                    )}
+                    {s.lastRunError && <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate" title={s.lastRunError}>Last error: {s.lastRunError}</p>}
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"} aria-label={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
-                      {s.isLocked ? <Unlock size={13} /> : <Lock size={13} />}
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button onClick={() => void toggleLockSnapshot(s)} className="p-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]" title={s.isLocked ? "Unlock snapshot" : "Lock snapshot"} aria-label={s.isLocked ? "Unlock snapshot" : "Lock snapshot"}>
+                  {s.isLocked ? <Unlock size={13} /> : <Lock size={13} />}
+                </button>
+                {isPartial && s.policy && (
+                  <button onClick={() => void resumeSnapshot(s)} className="px-2.5 py-1.5 bg-amber-600 text-white rounded-lg flex items-center gap-1 hover:bg-amber-700">
+                    <Play size={12} /> Resume
+                  </button>
+                )}
+                {browsable && (
+                  <>
+                    <button onClick={() => browseSnapshot(s)} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
+                    <button onClick={() => openRestoreModal(s, "")} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1">
+                      <RotateCcw size={12} /> Restore
                     </button>
-                    {isPartial && s.policy && (
-                      <button onClick={() => void resumeSnapshot(s)} className="px-2.5 py-1.5 bg-amber-600 text-white rounded-lg flex items-center gap-1 hover:bg-amber-700">
-                        <Play size={12} /> Resume
-                      </button>
-                    )}
-                    {browsable && (
-                      <>
-                        <button onClick={() => browseSnapshot(s)} className="px-2.5 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))]">Browse</button>
-                        <button onClick={() => openRestoreModal(s, "")} className="px-2.5 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg flex items-center gap-1">
-                          <RotateCcw size={12} /> Restore
-                        </button>
-                      </>
-                    )}
-                    <button
-                      disabled={Boolean(s.isLocked)}
-                      onClick={() => openDeleteSnapshotModal(s)}
-                      className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
-                      title={s.isLocked ? "Unlock snapshot before deleting" : "Delete snapshot"}
-                      aria-label="Delete snapshot"
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                  </>
+                )}
+                <button
+                  disabled={Boolean(s.isLocked)}
+                  onClick={() => openDeleteSnapshotModal(s)}
+                  className="p-1.5 border border-rose-500/20 text-rose-500 rounded-lg hover:bg-rose-500/10 disabled:opacity-40 disabled:cursor-not-allowed"
+                  title={s.isLocked ? "Unlock snapshot before deleting" : "Delete snapshot"}
+                  aria-label="Delete snapshot"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          );
+        };
+        return (
+          <div className="space-y-4">
+            {vaultOrder.map((vaultId) => {
+              const repo = repoById.get(vaultId);
+              const vSnaps = snapshots.filter((s) => s.repositoryId === vaultId);
+              const vaultName = repo?.name ?? vSnaps[0]?.repository.name ?? vaultId;
+              const completeCnt = vSnaps.filter((s) => s.status === "COMPLETE" || s.status === "DEGRADED").length;
+              const partialCnt = vSnaps.filter((s) => s.status === "INCOMPLETE" || s.status === "FAILED" || s.status === "BUILDING").length;
+              const prunedCnt = vSnaps.filter((s) => s.status === "PRUNED").length;
+
+              const policyGroupsMap = new Map<string, { key: string; name: string; policy?: Policy; items: Snapshot[] }>();
+              for (const s of vSnaps) {
+                const key = s.policy?.id ?? "__unassigned__";
+                const existing = policyGroupsMap.get(key);
+                if (existing) {
+                  existing.items.push(s);
+                } else {
+                  policyGroupsMap.set(key, {
+                    key,
+                    name: s.policy?.name ?? "Unassigned / Deleted policy",
+                    policy: s.policy ? policyById.get(s.policy.id) : undefined,
+                    items: [s],
+                  });
+                }
+              }
+              const policyGroups = [...policyGroupsMap.values()].sort((a, b) => {
+                if (a.key === "__unassigned__") return 1;
+                if (b.key === "__unassigned__") return -1;
+                return a.name.localeCompare(b.name);
+              });
+
+              return (
+                <div key={vaultId} className="border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
+                  <div className="px-4 py-2.5 bg-[hsl(var(--accent)/0.45)] border-b flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <HardDrive size={14} className="text-[hsl(var(--primary))] shrink-0" />
+                      <span className="font-semibold text-sm truncate">{vaultName}</span>
+                      {repo && (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-[hsl(var(--card))] border text-[hsl(var(--muted-foreground))]">
+                          {formatRedundancy(repo)}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                      {[
+                        `${vSnaps.length} total`,
+                        completeCnt > 0 ? `${completeCnt} complete` : null,
+                        partialCnt > 0 ? `${partialCnt} partial/failed` : null,
+                        prunedCnt > 0 ? `${prunedCnt} pending cleanup` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                  <div className="divide-y">
+                    {policyGroups.map((pg) => (
+                      <div key={pg.key}>
+                        <div className="px-4 py-2 bg-[hsl(var(--accent)/0.2)] border-b flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="font-medium truncate">{pg.name}</span>
+                            {pg.policy && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[hsl(var(--card))] border text-[hsl(var(--muted-foreground))]">
+                                {formatRetention(pg.policy)}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                            {pg.items.length} {pg.items.length === 1 ? "snapshot" : "snapshots"}
+                          </span>
+                        </div>
+                        <div className="divide-y">{pg.items.map(renderSnapshotRow)}</div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               );
-            })
-          )}
-        </div>
-      )}
+            })}
+          </div>
+        );
+      })()}
 
       {/* RUNS */}
-      {tab === "runs" && (
-        <div className="divide-y border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
-          {runs.length === 0 ? (
-            <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No backup runs recorded yet.</p>
-          ) : (
-            runs.map((r) => {
-              const commonParent = typeof r.stats?.commonParent === "string" ? r.stats.commonParent : "";
-              const focusNames = Array.isArray(r.stats?.focusNames) ? (r.stats.focusNames as string[]).filter(Boolean) : [];
-              const restoredHref = (() => {
-                if (r.kind === "RESTORE_TO_DRIVE" && r.status === "COMPLETED") {
-                  const accId = typeof r.stats?.targetDriveAccountId === "string" ? r.stats.targetDriveAccountId : "";
-                  const fldId = typeof r.stats?.targetFolderId === "string" ? r.stats.targetFolderId : "root";
-                  if (accId) return `/drive/${encodeURIComponent(accId)}${fldId && fldId !== "root" ? `?folder=${encodeURIComponent(fldId)}` : ""}`;
-                }
-                if (r.kind !== "RESTORE" || r.status !== "COMPLETED") return null;
-                const base = commonParent ? `/files/${commonParent.split("/").map(encodeURIComponent).join("/")}` : "/files";
-                return focusNames.length > 0 ? `${base}?focus=${encodeURIComponent(focusNames.slice(0, 10).join(","))}` : base;
-              })();
-              const runDurMs = r.durationMs ?? (typeof r.stats?.durationMs === "number" ? r.stats.durationMs : r.activeMs ?? (r.startedAt && r.completedAt ? Math.max(0, new Date(r.completedAt).getTime() - new Date(r.startedAt).getTime()) : null));
-              const liveElapsedMs = r.status === "RUNNING" && r.startedAt ? Math.max(0, (r.activeMs ?? 0) + (nowTick - new Date(r.startedAt).getTime())) : r.status === "PAUSED" ? (r.activeMs ?? null) : null;
-              const durLabel = r.status === "RUNNING" || r.status === "PAUSED"
-                ? (liveElapsedMs !== null ? `Elapsed ${formatDurationMs(liveElapsedMs)}` : "")
-                : (runDurMs !== null ? `Took ${formatDurationMs(runDurMs)}` : "");
-              return (
-                <div key={r.id} className="px-4 py-3 space-y-1.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold flex flex-wrap items-center gap-2">
-                      {r.status === "COMPLETED" && <CheckCircle2 size={14} className="text-emerald-500" />}
-                      {r.status === "RUNNING" && <Loader2 size={14} className="animate-spin text-sky-500" />}
-                      {r.kind}{r.policy?.name ? ` · ${r.policy.name}` : ""} · {r.repository.name}
-                      <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(r.status))}>{r.status}</span>
-                      {durLabel && <span className="text-[11px] font-normal text-[hsl(var(--muted-foreground))] tabular-nums">{durLabel}</span>}
-                      {r.attemptCount && r.maxAttempts && r.attemptCount > 1 && (
-                        <span className="text-[10px] font-normal text-[hsl(var(--muted-foreground))]">Attempt {r.attemptCount}/{r.maxAttempts}</span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {restoredHref && (
-                        <Link href={restoredHref} className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 hover:bg-emerald-500/20">
-                          <ExternalLink size={11} /> {r.kind === "RESTORE_TO_DRIVE" ? "Open in Google Drive" : "Open Restored Folder"}
-                        </Link>
-                      )}
-                      {r.status === "RUNNING" && <button onClick={() => void controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
-                      {r.status === "PAUSED" && <button onClick={() => void controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
-                      {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => void controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
-                      {(r.status === "FAILED" || r.status === "CANCELLED") && (
-                        <button onClick={() => void controlRun(r.id, "retry")} className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--accent))]">Retry</button>
-                      )}
-                    </div>
-                  </div>
-                  {(r.status === "RUNNING" || r.status === "PAUSED") && (
-                    <div className="space-y-1">
-                      <div className="h-1.5 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
-                        <div className="h-full bg-[hsl(var(--primary))]" style={{ width: `${r.progress}%` }} />
+      {tab === "runs" && (() => {
+        const localFinished = runs.filter((x) => x.status === "COMPLETED" || x.status === "FAILED" || x.status === "CANCELLED").length;
+        const finishedCount = Math.max(runsMeta.finishedCount, localFinished);
+        return (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
+                {runsMeta.totalCount > runs.length
+                  ? `Showing newest ${runs.length} of ${runsMeta.totalCount} runs`
+                  : `${runs.length} run${runs.length === 1 ? "" : "s"}`}{" "}
+                · Finished history auto-clears past {runsMeta.maxHistory}
+              </p>
+              <button
+                type="button"
+                disabled={finishedCount === 0 || clearingRuns}
+                onClick={() => void clearFinishedRuns()}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded-lg hover:bg-rose-500/10 hover:text-rose-500 hover:border-rose-500/30 disabled:opacity-40 disabled:pointer-events-none"
+              >
+                {clearingRuns ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                Clear finished{finishedCount > 0 ? ` (${finishedCount})` : ""}
+              </button>
+            </div>
+            <div className="divide-y border rounded-xl bg-[hsl(var(--card))] overflow-hidden">
+              {runs.length === 0 ? (
+                <p className="py-10 text-center text-sm text-[hsl(var(--muted-foreground))]">No backup runs recorded yet.</p>
+              ) : (
+                runs.map((r) => {
+                  const commonParent = typeof r.stats?.commonParent === "string" ? r.stats.commonParent : "";
+                  const focusNames = Array.isArray(r.stats?.focusNames) ? (r.stats.focusNames as string[]).filter(Boolean) : [];
+                  const restoredHref = (() => {
+                    if (r.kind === "RESTORE_TO_DRIVE" && r.status === "COMPLETED") {
+                      const accId = typeof r.stats?.targetDriveAccountId === "string" ? r.stats.targetDriveAccountId : "";
+                      const fldId = typeof r.stats?.targetFolderId === "string" ? r.stats.targetFolderId : "root";
+                      if (accId) return `/drive/${encodeURIComponent(accId)}${fldId && fldId !== "root" ? `?folder=${encodeURIComponent(fldId)}` : ""}`;
+                    }
+                    if (r.kind !== "RESTORE" || r.status !== "COMPLETED") return null;
+                    const base = commonParent ? `/files/${commonParent.split("/").map(encodeURIComponent).join("/")}` : "/files";
+                    return focusNames.length > 0 ? `${base}?focus=${encodeURIComponent(focusNames.slice(0, 10).join(","))}` : base;
+                  })();
+                  const runDurMs = r.durationMs ?? (typeof r.stats?.durationMs === "number" ? r.stats.durationMs : r.activeMs ?? (r.startedAt && r.completedAt ? Math.max(0, new Date(r.completedAt).getTime() - new Date(r.startedAt).getTime()) : null));
+                  const liveElapsedMs = r.status === "RUNNING" && r.startedAt ? Math.max(0, (r.activeMs ?? 0) + (nowTick - new Date(r.startedAt).getTime())) : r.status === "PAUSED" ? (r.activeMs ?? null) : null;
+                  const durLabel = r.status === "RUNNING" || r.status === "PAUSED"
+                    ? (liveElapsedMs !== null ? `Elapsed ${formatDurationMs(liveElapsedMs)}` : "")
+                    : (runDurMs !== null ? `Took ${formatDurationMs(runDurMs)}` : "");
+                  const isTerminal = r.status === "COMPLETED" || r.status === "FAILED" || r.status === "CANCELLED";
+                  return (
+                    <div key={r.id} className="px-4 py-3 space-y-1.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold flex flex-wrap items-center gap-2">
+                          {r.status === "COMPLETED" && <CheckCircle2 size={14} className="text-emerald-500" />}
+                          {r.status === "RUNNING" && <Loader2 size={14} className="animate-spin text-sky-500" />}
+                          {r.kind}{r.policy?.name ? ` · ${r.policy.name}` : ""} · {r.repository.name}
+                          <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-medium", statusPillClass(r.status))}>{r.status}</span>
+                          {durLabel && <span className="text-[11px] font-normal text-[hsl(var(--muted-foreground))] tabular-nums">{durLabel}</span>}
+                          {r.attemptCount && r.maxAttempts && r.attemptCount > 1 && (
+                            <span className="text-[10px] font-normal text-[hsl(var(--muted-foreground))]">Attempt {r.attemptCount}/{r.maxAttempts}</span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {restoredHref && (
+                            <Link href={restoredHref} className="px-2.5 py-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-medium flex items-center gap-1 hover:bg-emerald-500/20">
+                              <ExternalLink size={11} /> {r.kind === "RESTORE_TO_DRIVE" ? "Open in Google Drive" : "Open Restored Folder"}
+                            </Link>
+                          )}
+                          {r.status === "RUNNING" && <button onClick={() => void controlRun(r.id, "pause")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Pause"><Pause size={13} /></button>}
+                          {r.status === "PAUSED" && <button onClick={() => void controlRun(r.id, "resume")} className="p-1 rounded hover:bg-[hsl(var(--accent))]" title="Resume"><Play size={13} /></button>}
+                          {(r.status === "RUNNING" || r.status === "PENDING" || r.status === "PAUSED") && <button onClick={() => void controlRun(r.id, "cancel")} className="px-2 py-0.5 rounded text-rose-500 hover:bg-rose-500/10">Cancel</button>}
+                          {(r.status === "FAILED" || r.status === "CANCELLED") && (
+                            <button onClick={() => void controlRun(r.id, "retry")} className="px-2 py-0.5 rounded border hover:bg-[hsl(var(--accent))]">Retry</button>
+                          )}
+                          {isTerminal && (
+                            <button
+                              type="button"
+                              onClick={() => void deleteSingleRun(r.id)}
+                              className="p-1 rounded text-[hsl(var(--muted-foreground))] hover:text-rose-500 hover:bg-rose-500/10"
+                              title="Remove run log"
+                              aria-label="Remove run log"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {typeof r.stats?.currentFile === "string" && (
-                        <p className="text-[11px] text-[hsl(var(--muted-foreground))] truncate">{r.progress}% · {r.stats.currentFile}</p>
+                      {(r.status === "RUNNING" || r.status === "PAUSED") && (
+                        <div className="space-y-1">
+                          <div className="h-1.5 rounded-full bg-[hsl(var(--muted))] overflow-hidden">
+                            <div className="h-full bg-[hsl(var(--primary))]" style={{ width: `${r.progress}%` }} />
+                          </div>
+                          {typeof r.stats?.currentFile === "string" && (
+                            <p className="text-[11px] text-[hsl(var(--muted-foreground))] truncate">{r.progress}% · {r.stats.currentFile}</p>
+                          )}
+                        </div>
                       )}
+                      {r.status === "COMPLETED" && r.stats && (
+                        <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                          {r.kind === "BACKUP" && `Files: ${r.stats.fileCount ?? 0} · Uploaded: ${formatBytes(Number(r.stats.uploadedBytes ?? 0))}${r.stats.prunedCount ? ` · Auto-pruned: ${r.stats.prunedCount}` : ""}`}
+                          {(r.kind === "VERIFY" || r.kind === "SCRUB") && `Checked: ${r.stats.checked ?? 0} · Healthy: ${r.stats.healthy ?? 0} · Bad: ${r.stats.bad ?? 0}${r.stats.inconclusive ? ` · Inconclusive: ${r.stats.inconclusive}` : ""}`}
+                          {r.kind === "GC" && `Chunks deleted: ${r.stats.chunksDeleted ?? 0} · Packs deleted: ${r.stats.packsDeleted ?? 0} · Reclaimed: ${formatBytes(Number(r.stats.reclaimedBytes ?? 0))}`}
+                          {r.kind === "RESTORE" && `Restored: ${r.stats.restored ?? 0} file(s)${commonParent ? ` → /${commonParent}` : " → /"}`}
+                          {r.kind === "RESTORE_TO_DRIVE" && `Uploaded to Google Drive: ${r.stats.restored ?? 0} file(s) · ${formatBytes(Number(r.stats.bytesUploaded ?? 0))}${r.stats.encrypted ? " (.lmenc encrypted)" : ""}`}
+                          {typeof r.stats.degradedPlacementWarning === "string" && (
+                            <span className="block text-amber-600 dark:text-amber-400 mt-0.5">{r.stats.degradedPlacementWarning}</span>
+                          )}
+                          {r.kind === "REPAIR" && `Repaired: ${r.stats.repaired ?? 0} pack(s)`}
+                          {r.kind === "DRAIN" && `Migrated: ${r.stats.moved ?? 0} pack(s)`}
+                          {r.kind === "CONVERT" && `Converted to ${String(r.stats.targetMode ?? "new mode")}${r.stats.deletedShards ? ` (${r.stats.deletedShards} redundant shards cleaned)` : ""}`}
+                        </p>
+                      )}
+                      {r.error && <p className="text-rose-500">{r.error}</p>}
                     </div>
-                  )}
-                  {r.status === "COMPLETED" && r.stats && (
-                    <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                      {r.kind === "BACKUP" && `Files: ${r.stats.fileCount ?? 0} · Uploaded: ${formatBytes(Number(r.stats.uploadedBytes ?? 0))}${r.stats.prunedCount ? ` · Auto-pruned: ${r.stats.prunedCount}` : ""}`}
-                      {(r.kind === "VERIFY" || r.kind === "SCRUB") && `Checked: ${r.stats.checked ?? 0} · Healthy: ${r.stats.healthy ?? 0} · Bad: ${r.stats.bad ?? 0}${r.stats.inconclusive ? ` · Inconclusive: ${r.stats.inconclusive}` : ""}`}
-                      {r.kind === "GC" && `Chunks deleted: ${r.stats.chunksDeleted ?? 0} · Packs deleted: ${r.stats.packsDeleted ?? 0} · Reclaimed: ${formatBytes(Number(r.stats.reclaimedBytes ?? 0))}`}
-                      {r.kind === "RESTORE" && `Restored: ${r.stats.restored ?? 0} file(s)${commonParent ? ` → /${commonParent}` : " → /"}`}
-                      {r.kind === "RESTORE_TO_DRIVE" && `Uploaded to Google Drive: ${r.stats.restored ?? 0} file(s) · ${formatBytes(Number(r.stats.bytesUploaded ?? 0))}${r.stats.encrypted ? " (.lmenc encrypted)" : ""}`}
-                      {typeof r.stats.degradedPlacementWarning === "string" && (
-                        <span className="block text-amber-600 dark:text-amber-400 mt-0.5">{r.stats.degradedPlacementWarning}</span>
-                      )}
-                      {r.kind === "REPAIR" && `Repaired: ${r.stats.repaired ?? 0} pack(s)`}
-                      {r.kind === "DRAIN" && `Migrated: ${r.stats.moved ?? 0} pack(s)`}
-                      {r.kind === "CONVERT" && `Converted to ${String(r.stats.targetMode ?? "new mode")}${r.stats.deletedShards ? ` (${r.stats.deletedShards} redundant shards cleaned)` : ""}`}
-                    </p>
-                  )}
-                  {r.error && <p className="text-rose-500">{r.error}</p>}
-                </div>
-              );
-            })
-          )}
-        </div>
-      )}
+                  );
+                })
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Create Vault Dialog */}
       <Dialog open={showRepoForm} onClose={() => { if (!creatingRepo) setShowRepoForm(false); }} title="Create Backup Vault" wide>
@@ -1867,6 +2122,9 @@ export function BackupsDashboard() {
                 </div>
               ))}
             </div>
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+              Rules are combined (union): a snapshot is kept if it matches <strong>any</strong> box above. To keep strictly the last N snapshots only, set Daily, Weekly, Monthly, and Yearly to <code>0</code>. The newest successful snapshot and any locked snapshots are always kept.
+            </p>
           </div>
 
           <div className="space-y-1">

@@ -1,6 +1,7 @@
 /**
- * GET   /api/backups/runs/:id — run details/progress/duration (Owner only)
- * PATCH /api/backups/runs/:id { action: "pause"|"resume"|"cancel"|"retry", passphrase? }
+ * GET    /api/backups/runs/:id — run details/progress/duration (Owner only)
+ * PATCH  /api/backups/runs/:id { action: "pause"|"resume"|"cancel"|"retry", passphrase? }
+ * DELETE /api/backups/runs/:id — remove a single finished run log (COMPLETED/FAILED/CANCELLED)
  */
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
@@ -140,4 +141,28 @@ export const PATCH = route<Ctx>(async (req, { params }) => {
   }
   if (nextStatus === "PENDING" || nextStatus === "RUNNING") await notifyScanner();
   return NextResponse.json(toJson({ run: { ...updated, payload: scrubPayload(updated.payload), durationMs: durationOf(updated) } }));
+});
+
+export const DELETE = route<Ctx>(async (_req, { params }) => {
+  const owner = await requireOwner();
+  const { id } = await params;
+  const existing = await prisma.backupRun.findUnique({ where: { id }, select: { id: true, status: true, repositoryId: true, kind: true } });
+  if (!existing) throw notFound("Backup run not found");
+  if (existing.status !== "COMPLETED" && existing.status !== "FAILED" && existing.status !== "CANCELLED") {
+    throw conflict("Only finished runs (completed, failed, or cancelled) can be removed. Cancel active runs first.");
+  }
+  const deleted = await prisma.backupRun.deleteMany({
+    where: { id, status: { in: ["COMPLETED", "FAILED", "CANCELLED"] } },
+  });
+  if (deleted.count === 0) {
+    throw conflict("Run state changed concurrently. Refresh and try again.");
+  }
+  await prisma.auditLog.create({
+    data: {
+      userId: owner.id,
+      action: "BACKUP_RUN_DELETED",
+      details: { runId: id, repositoryId: existing.repositoryId, kind: existing.kind, status: existing.status },
+    },
+  });
+  return NextResponse.json({ success: true });
 });
