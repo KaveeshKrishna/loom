@@ -19,6 +19,7 @@ import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, forbidden, toJson } from "@/lib/http";
 import { MEDIA_ROOT } from "@/lib/path-security";
 import { assertMediaWriteAllowed, getStorageMountStatus } from "@/lib/storage-health";
+import { publishChange } from "@/lib/events";
 
 export const dynamic = "force-dynamic";
 
@@ -501,6 +502,7 @@ export const DELETE = route(async (req) => {
         details: { roots: removedPaths, deletedCount, reclaimedBytes: reclaimedBytes.toString() },
       },
     });
+    if (deletedCount > 0) await publishChange([], [], "storage");
     return NextResponse.json({ success: true, deletedCount, reclaimedBytes: reclaimedBytes.toString() });
   }
 
@@ -563,5 +565,6 @@ export const DELETE = route(async (req) => {
       details: { paths: removedPaths, deletedCount, reclaimedBytes: reclaimedBytes.toString() },
     },
   });
+  if (deletedCount > 0) await publishChange([], [], "storage");
   return NextResponse.json({ success: true, deletedCount, reclaimedBytes: reclaimedBytes.toString() });
 });

@@ -9,6 +9,7 @@ import { formatBytes } from "@/lib/utils";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
 import { dialogs } from "@/components/ui/Dialog";
+import { useStorageEvents } from "@/lib/client/live";
 
 interface Disk {
   total: number;
@@ -85,6 +86,7 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
           try {
             const r = await api<{ removed: number; bytes: number }>("/api/upload/sessions?stale=1", { method: "DELETE" });
             toast.success(`Removed ${r.removed} unfinished upload${r.removed === 1 ? "" : "s"} (${formatBytes(r.bytes)})`);
+            window.dispatchEvent(new Event("loom-storage-changed"));
             onChange();
           } catch (e) {
             toast.error((e as Error).message);
@@ -196,6 +198,7 @@ export function StoragePanel() {
       .catch((e) => setError((e as Error).message));
   };
   useEffect(load, []);
+  useStorageEvents(load);
   if (error) {
     return (
       <div className="max-w-2xl bg-rose-500/10 border border-rose-500/30 rounded-xl p-4 text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">

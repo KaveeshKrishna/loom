@@ -221,6 +221,7 @@ export default function TrashPage() {
     try {
       await api(`/api/fs/trash/${item.id}`, { method: "DELETE" });
       setItems((prev) => prev.filter((i) => i.id !== item.id));
+      window.dispatchEvent(new Event("loom-storage-changed"));
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -242,6 +243,7 @@ export default function TrashPage() {
     try {
       const r = await api<{ deletedCount: number }>("/api/fs/trash", { method: "DELETE" });
       toast.success(`Permanently deleted ${r.deletedCount} item(s)`);
+      window.dispatchEvent(new Event("loom-storage-changed"));
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -263,6 +265,7 @@ export default function TrashPage() {
         json: { action: "empty_windows_trash" },
       });
       toast.success(`Freed ${formatBytes(Number(r.reclaimedBytes ?? 0))} (${r.deletedCount} entry/entries removed)`);
+      window.dispatchEvent(new Event("loom-storage-changed"));
       setHiddenLoaded(false);
     } catch (e) {
       toast.error((e as Error).message);
@@ -285,6 +288,7 @@ export default function TrashPage() {
         json: { paths: [relPath] },
       });
       toast.success(`Deleted "${label}" (freed ${formatBytes(Number(r.reclaimedBytes ?? 0))})`);
+      window.dispatchEvent(new Event("loom-storage-changed"));
       if (refresh === "windows") {
         setHiddenLoaded(false);
         await loadWindowsTrash();

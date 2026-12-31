@@ -234,3 +234,31 @@ export function useDirChanges(dir: string | null, onChange: (nodeIds: string[]) 
     };
   }, [dir, debounceMs, maxWaitMs]);
 }
+
+/** Called (debounced) when SSD/library usage may have changed (uploads, deletes, trash/system-file cleanups). */
+export function useStorageEvents(onChange: () => void, debounceMs = 1500, maxWaitMs = 5000) {
+  const cb = useRef(onChange);
+  cb.current = onChange;
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let firstPending = 0;
+    const fire = () => {
+      timer = null;
+      firstPending = 0;
+      cb.current();
+    };
+    const l: Listener = (dirs, _nodeIds, reason) => {
+      if (reason === "processed") return;
+      if (dirs.length > 0 && dirs.every((d) => d === "__devices__" || d === "__gdrive__")) return;
+      const now = Date.now();
+      if (!firstPending) firstPending = now;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(fire, Math.max(0, Math.min(debounceMs, firstPending + maxWaitMs - now)));
+    };
+    listeners.add(l);
+    return () => {
+      listeners.delete(l);
+      if (timer) clearTimeout(timer);
+    };
+  }, [debounceMs, maxWaitMs]);
+}

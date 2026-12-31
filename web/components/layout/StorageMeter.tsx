@@ -2,10 +2,11 @@
 
 /** Small "x GB of y GB used" meter at the bottom of the sidebar. */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { HardDrive } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
+import { useStorageEvents } from "@/lib/client/live";
 
 interface Disk {
   total: number | null;
@@ -15,23 +16,50 @@ interface Disk {
 
 export function StorageMeter({ isOwner }: { isOwner: boolean }) {
   const [media, setMedia] = useState<Disk | null>(null);
+  const aliveRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const runRef = useRef<() => void>(() => {});
+
+  const load = useCallback(() => {
+    if (inFlightRef.current) {
+      dirtyRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
+    dirtyRef.current = false;
+    fetch("/api/storage", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (aliveRef.current && d?.media) setMedia(d.media);
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlightRef.current = false;
+        if (dirtyRef.current && aliveRef.current) {
+          dirtyRef.current = false;
+          runRef.current();
+        }
+      });
+  }, []);
+  runRef.current = load;
+
   useEffect(() => {
-    let alive = true;
-    const load = () =>
-      fetch("/api/storage")
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => alive && d?.media && setMedia(d.media))
-        .catch(() => {});
+    aliveRef.current = true;
     load();
     const onRefresh = () => load();
     window.addEventListener("loom-refresh", onRefresh);
+    window.addEventListener("loom-storage-changed", onRefresh);
     const t = setInterval(() => document.visibilityState === "visible" && load(), 5 * 60_000);
     return () => {
-      alive = false;
+      aliveRef.current = false;
       window.removeEventListener("loom-refresh", onRefresh);
+      window.removeEventListener("loom-storage-changed", onRefresh);
       clearInterval(t);
     };
-  }, []);
+  }, [load]);
+
+  useStorageEvents(load);
   if (!media) return null;
   if (media.total === 0) return null;
   const hasLimit = typeof media.total === "number" && media.total > 0;
