@@ -260,7 +260,7 @@ export default function TrashPage() {
     try {
       const r = await api<{ deletedCount: number; reclaimedBytes: string }>("/api/storage/system-files", {
         method: "DELETE",
-        body: JSON.stringify({ action: "empty_windows_trash" }),
+        json: { action: "empty_windows_trash" },
       });
       toast.success(`Freed ${formatBytes(Number(r.reclaimedBytes ?? 0))} (${r.deletedCount} entry/entries removed)`);
       setHiddenLoaded(false);
@@ -282,7 +282,7 @@ export default function TrashPage() {
     try {
       const r = await api<{ reclaimedBytes: string }>("/api/storage/system-files", {
         method: "DELETE",
-        body: JSON.stringify({ paths: [relPath] }),
+        json: { paths: [relPath] },
       });
       toast.success(`Deleted "${label}" (freed ${formatBytes(Number(r.reclaimedBytes ?? 0))})`);
       if (refresh === "windows") {
