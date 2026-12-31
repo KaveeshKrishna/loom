@@ -348,4 +348,23 @@ Security rules enforced by Loom:
 When `LOOM_HOST_MOUNT_URL` is configured and the SSD is detached, Loom shows **Remount SSD**, sends `{ "action": "mount", "source": "loom" }` to Sentinel, waits up to 3s for `rslave` propagation, then exits maintenance mode and resumes paused runs automatically.
 
 ### Note on `deviceChanged` after server reboots
-Loom compares Linux's runtime `stat(MEDIA_ROOT).dev` (`MAJOR:MINOR`). After a reboot, Linux can renumber USB drives (for example `/dev/sdb1` `8:17` → `2065` becoming `/dev/sda1` `8:1` → `2049`) even though the filesystem **UUID** (`3261-720C`) is identical. Clicking **Acknowledge** in Settings → Storage clears the warning and saves the new `st_dev`.
+Loom compares Linux's runtime `stat(MEDIA_ROOT).dev` (`MAJOR:MINOR`). After a reboot, Linux can renumber USB drives (for example `/dev/sdb1` `8:17` → `2065` becoming `/dev/sda1` `8:1` → `2049`) even though the filesystem **UUID** (`3261-720C`) is identical.
+
+To avoid false warnings without losing security, Loom keeps a hidden random marker at `.tmp-upload/.volume-id` (preserved by housekeeping and never exposed in the UI or backups) matched against `SystemStatus.media_volume_id` using constant-time comparison:
+- **Marker matches** on a `st_dev` change → Loom auto-updates `media_last_st_dev`, keeps `deviceChanged: false`, sets `volumeIdVerified: true`, logs `STORAGE_DEVICE_ID_AUTO_VERIFIED`, and sends the Owner an in-app notification (`STORAGE_DEVICE_RENUMBERED`) — **no manual Acknowledge required**.
+- **Marker missing or mismatch** → Loom keeps `deviceChanged: true` and warns the Owner to manually **Acknowledge** (protecting against an accidentally swapped drive). Manual acknowledgement re-seeds `.tmp-upload/.volume-id` for the newly accepted drive.
+
+*(No changes are needed in Sentinel for this — all existing endpoints and fields remain backwards-compatible, with `volumeIdVerified` added as an optional informational boolean.)*
+
+---
+
+## 7. Opt-in Idle SSD Auto-Park & Auto-Wake
+
+Loom supports an **opt-in** Idle SSD Auto-Park & Auto-Wake mode (disabled by default, configurable in **Settings → Storage** with `6h`, `7h`, `12h`, or `24h` presets, or `1–168h` via API). It reuses the exact same `LOOM_HOST_UNMOUNT_URL` and `LOOM_HOST_MOUNT_URL` webhooks — **no Sentinel changes are required**.
+
+- **Tracking:** Only real `/media` operations (file reads/streams/downloads, uploads, writes, system-files inspection, backup previews, and completed scan/backup jobs) reset the idle timer. Passive polling (`/api/health`, `/api/storage`, `mount-status`, Google Drive, Settings, NVMe `/cache` thumbnails) never resets the timer or wakes the drive.
+- **Safety guard (`maintenanceSource`):** `GET /api/storage/mount-status` exposes `maintenanceSource` (`"idle-park" | "manual" | "sentinel" | null`) and `isIdleParked` (boolean).
+  - `"idle-park"` → calm sky-blue sleep banner in the Owner UI; non-Owner family accounts see no red warning; Loom transparently wakes the SSD behind a single coalesced mutex on any real file access, upload, backup, or scan.
+  - `"manual"` (**Unmount SSD** button) and `"sentinel"` (`LOOM_MAINTENANCE_TOKEN` call) → **never** auto-wake. Clicking **Unmount SSD** while the SSD is sleeping flips `maintenanceSource` from `"idle-park"` to `"manual"` so you can unplug safely.
+- **Backoff & upcoming backups:** Skips parking if `activeWriters.total > 0`, jobs are queued/running, or a scheduled backup is due within 30 minutes. Failed auto-park webhooks keep the SSD awake and back off `15m → 1h → 4h`.
+- **Owner API:** `GET/PATCH/POST /api/storage/autopark` (interactive Owner session only; `POST` accepts `{ "action": "sleep_now" | "wake_now" }`).

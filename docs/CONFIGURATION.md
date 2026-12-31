@@ -9,7 +9,7 @@ All configuration is environment variables in `.env` at the repo root. Docker Co
 | `LOOM_MEDIA_PATH` | `./data/media` | Yes, point it at your real files | Host folder mounted at `/media` in both containers (or the logical SSD path when using the parent bind-mount override below). This is your file library. Loom works on it in place and keeps its own working files only in the hidden `.LoomTrash/` and `.tmp-upload/` subfolders. |
 | `LOOM_MEDIA_BIND_SOURCE` | `${LOOM_MEDIA_PATH}` | No | Optional host **parent** directory (on your internal OS drive) to bind-mount instead of the SSD mountpoint itself, enabling zero-downtime unmount/remount propagation without stopping containers. Example: `/srv/storage/personal`. |
 | `LOOM_MEDIA_BIND_TARGET` | `/media` | No | In-container target path for `LOOM_MEDIA_BIND_SOURCE`. Example: `/host-media`. |
-| `LOOM_CONTAINER_MEDIA_ROOT` | `/media` | No | In-container `MEDIA_ROOT` passed to both `loom-web` and `loom-scanner`. Example: `/host-media/media` (must be inside `LOOM_MEDIA_BIND_TARGET`). See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md). |
+| `LOOM_CONTAINER_MEDIA_ROOT` | `/media` | No | In-container `MEDIA_ROOT` passed to both `loom-web` and `loom-scanner`. Example: `/host-media/media` (must be inside `LOOM_MEDIA_BIND_TARGET`). See [docs/loom integrations/SENTINEL-UNMOUNT.md](loom%20integrations/SENTINEL-UNMOUNT.md). |
 | `LOOM_CACHE_PATH` | `./data/cache` | Yes, pick a path with free space | Host folder mounted at `/cache`. Holds generated thumbnails, previews, video posters and converted video segments. Entirely derived and safe to delete; Loom regenerates it. **Must not be the media folder or inside it**: the installer refuses that, and the scanner won't change any file ownership if it detects it. |
 
 Both folders must be accessible to uid 1000. See [Installation → File permissions](INSTALLATION.md#file-permissions).
@@ -118,7 +118,7 @@ Google OAuth credentials are normally configured once in **Settings → Google D
 | `LOOM_GDRIVE_MAX_CONCURRENT` | `3` | Polite max concurrent API calls per Google Drive account (1–6). |
 | `LOOM_GDRIVE_CACHE_MAX_GB` | `10` | Max disk cache under `/cache/gdrive/` for thumbnails and HLS segments. |
 | `LOOM_MAINTENANCE_TOKEN` | unset | Optional bearer token (24+ random chars) enabling external host scripts to call `GET /api/storage/mount-status` and `POST /api/storage/maintenance` before safely unmounting or restarting Loom. |
-| `LOOM_HOST_UNMOUNT_URL` | unset | Optional outbound webhook URL (loopback, RFC1918, or `host.docker.internal`) called by Loom's Owner-only **Unmount SSD** button (`POST /api/storage/unmount`) after draining all active writers. See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md). |
+| `LOOM_HOST_UNMOUNT_URL` | unset | Optional outbound webhook URL (loopback, RFC1918, or `host.docker.internal`) called by Loom's Owner-only **Unmount SSD** button (`POST /api/storage/unmount`) after draining all active writers. See [docs/loom integrations/SENTINEL-UNMOUNT.md](loom%20integrations/SENTINEL-UNMOUNT.md). |
 | `LOOM_HOST_MOUNT_URL` | unset | Optional outbound webhook URL for Loom's **Remount SSD** button (`POST /api/storage/mount`) and opt-in Idle SSD Auto-Park wakeups (`/api/storage/autopark`). |
 | `LOOM_HOST_UNMOUNT_TOKEN` | unset | Optional bearer token (24+ chars) sent to `LOOM_HOST_UNMOUNT_URL` / `LOOM_HOST_MOUNT_URL`. |
 

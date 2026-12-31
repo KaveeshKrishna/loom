@@ -25,7 +25,7 @@ Dedicated least-privilege Bearer token (min 24 chars) — see [SENTINEL-UNMOUNT.
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/storage/mount-status` | Mount health, `mediaMountWarning`, `deviceId`, `deviceMajorMinor`, `fsType`, `mountSource`, `mountPropagation`, `mountHasMaster`, `zeroDowntimeUnmountReady`, `deviceChanged`, `activeWriters`, `activeJobs`, `safeToUnmount`, `safeToRestart` |
+| `GET /api/storage/mount-status` | Mount health, `mediaMountWarning`, `maintenanceSource` (`"idle-park" \| "manual" \| "sentinel" \| null`), `isIdleParked`, `deviceId`, `deviceMajorMinor`, `fsType`, `mountSource`, `mountPropagation`, `mountHasMaster`, `zeroDowntimeUnmountReady`, `deviceChanged`, `volumeIdVerified`, `activeWriters`, `activeJobs`, `safeToUnmount`, `safeToRestart` |
 | `POST /api/storage/maintenance` | Body `{ "enabled": boolean, "scope"?: "storage" \| "service", "reason"?: string, "resumePaused"?: boolean }` — quiesces all backups/maintenance runs, rescans, and Drive transfers; auto-resumes maintenance-paused work on exit |
 
 ---
@@ -64,6 +64,7 @@ Device tokens are issued via `/api/devices/codes`, `/api/devices/login`, or `/ap
 | `DELETE /api/storage/system-files` | `{ action: "empty_windows_trash" }` or `{ paths: string[] }` (refuses `.LoomTrash`, `.tmp-upload`, `System Volume Information`, symlinks, and normal library files) |
 | `POST /api/storage/unmount` | 1-click **Unmount SSD**: enters maintenance, waits up to 20s for `safeToUnmount`, then calls optional `LOOM_HOST_UNMOUNT_URL` (Sentinel webhook) to physically unmount |
 | `POST /api/storage/mount` | 1-click **Remount SSD**: calls optional `LOOM_HOST_MOUNT_URL` (Sentinel webhook), waits for `rslave` propagation, exits maintenance, and resumes paused runs |
+| `GET / PATCH / POST /api/storage/autopark` | Opt-in **Idle SSD Auto-Park & Auto-Wake** (disabled by default): read config & readiness (`GET`), toggle `enabled` / `idleHours` 1–168 (`PATCH`), or `{ "action": "sleep_now" \| "wake_now" }` (`POST`) |
 | `GET /api/backups/health` | Aggregate backup pool capacity, reserves, snapshot counts, active runs, `mediaMountWarning`, `maintenanceMode` |
 | `GET /api/backups/runs` / `DELETE` | List recent backup/restore/maintenance runs (auto-capped at 100) / clear finished run logs |
 | `PATCH /api/backups/runs/:id` / `DELETE` | `{ action: "pause" \| "resume" \| "cancel" \| "retry" }` / delete one finished run log |
