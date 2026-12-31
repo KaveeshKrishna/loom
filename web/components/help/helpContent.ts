@@ -52,7 +52,7 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
         title: "Understanding Snapshot & Storage Sizes",
         entries: [
           { term: "Raw", badge: "Uncompressed", summary: "Exact uncompressed byte size of all backed-up files in that snapshot. Excludes OS/internal folders like $RECYCLE.BIN, System Volume Information, .LoomTrash, and .tmp-upload (which is why raw size can be smaller than df -h / Windows disk used)." },
-          { term: "Deduped", badge: "Skipped", summary: "Bytes skipped because identical FastCDC chunks were already stored in the Vault (from an earlier file or snapshot). Incremental runs typically dedupe >95% of bytes." },
+          { term: "Deduped", badge: "Deduplicated", summary: "Bytes NOT re-uploaded because identical FastCDC chunks already existed in the Vault. Even a first full run deduplicates duplicate files/blocks across folders on your SSD; incremental runs also dedupe unchanged files from earlier snapshots." },
           { term: "New (compressed)", badge: "Pre-parity", summary: "Newly stored bytes after lossless zstd compression and AES-256-GCM encryption, measured BEFORE adding mirror copies or parity shards. Already-compressed media (MP4, JPG, ZIP) shrinks very little." },
           { term: "Uploaded (with redundancy)", badge: "Actual Drive", summary: "Total bytes actually uploaded to Google Drive including mirror copies or XOR/Reed-Solomon parity shards plus pack framing and recovery manifests. Stored Backups on Pool Health shows the combined total across all pooled Drives." },
           { term: "Binary GiB vs decimal GB", badge: "Units", summary: "Loom formats sizes using powers of 1024 (matching df -h and Windows Explorer). 127.7 GB shown in Loom equals ~137.1 GB in decimal SI units." },

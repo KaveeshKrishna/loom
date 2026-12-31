@@ -1665,12 +1665,16 @@ export function BackupsDashboard() {
           const repo = repoById.get(s.repositoryId);
           const uploadedLabel =
             repo?.redundancyMode === "MIRROR_2X"
-              ? "Uploaded (with mirror)"
+              ? "uploaded (with mirror)"
               : repo?.redundancyMode === "XOR_PARITY" || repo?.redundancyMode === "REED_SOLOMON"
-                ? "Uploaded (with parity)"
-                : "Uploaded";
+                ? "uploaded (with parity)"
+                : "uploaded";
+          const rawBytesNum = Number(s.rawBytes ?? 0);
           const dedupedBytes = Number(s.dedupedBytes ?? 0);
           const compressedBytes = Number(s.compressedBytes ?? 0);
+          const processedFilesCount = (s.addedCount ?? 0) + (s.modifiedCount ?? 0);
+          const newRawBytes = Math.max(0, rawBytesNum - dedupedBytes);
+          const isIncremental = browsable && s.unchangedCount > 0;
           return (
             <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
               <div className="space-y-0.5 min-w-0">
@@ -1682,13 +1686,14 @@ export function BackupsDashboard() {
                 </p>
                 <p className="text-[hsl(var(--muted-foreground))] tabular-nums">
                   {isPartial && s.filesTotal
-                    ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files`
-                    : `${s.fileCount.toLocaleString()} files`}{" "}
-                  · Raw {formatBytes(Number(s.rawBytes))}
+                    ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files · Raw ${formatBytes(rawBytesNum)}`
+                    : isIncremental
+                      ? `Total: ${s.fileCount.toLocaleString()} files (${formatBytes(rawBytesNum)}) · Processed this run: ${processedFilesCount.toLocaleString()} file${processedFilesCount === 1 ? "" : "s"} (${formatBytes(newRawBytes)} new raw)`
+                      : `Total: ${s.fileCount.toLocaleString()} files (${formatBytes(rawBytesNum)}) · Full scan (all files processed)`}
                   {durText ? ` · Took ${durText}` : ""}
                 </p>
                 <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
-                  Deduped {formatBytes(dedupedBytes)} · New (compressed) {formatBytes(compressedBytes)} · {uploadedLabel} {formatBytes(Number(s.uploadedBytes))}
+                  {formatBytes(rawBytesNum)} raw − {formatBytes(dedupedBytes)} deduped ({isIncremental ? "unchanged & duplicates" : "duplicates"}) → {formatBytes(compressedBytes)} compressed → {formatBytes(Number(s.uploadedBytes))} {uploadedLabel}
                 </p>
                 <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
