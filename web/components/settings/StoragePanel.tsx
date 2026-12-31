@@ -24,6 +24,10 @@ interface MountStatus {
   indexedFileCount: number;
   maintenanceMode: boolean;
   deviceChanged?: boolean;
+  hostUnmountConfigured?: boolean;
+  hostMountConfigured?: boolean;
+  mountPropagation?: string;
+  zeroDowntimeUnmountReady?: boolean;
   safeToUnmount: boolean;
   activeWriters: {
     uploads: number;
@@ -113,20 +117,63 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
 
 function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
-  const toggle = async () => {
-    const enabling = !ms.maintenanceMode;
+
+  const unmountSsd = async () => {
     const ok = await dialogs.confirm({
-      title: enabling ? "Enable Safe-to-Unmount Maintenance Mode?" : "Resume Normal Storage Mode?",
-      message: enabling
-        ? "Loom will block new SSD writes, pause running backups/restores, and pause background scanning so you or your host manager can safely unmount the drive."
-        : "Loom will resume normal SSD writes and background scanning.",
-      confirmLabel: enabling ? "Enable Maintenance" : "Resume Normal Mode",
+      title: ms.hostUnmountConfigured ? "Unmount external SSD now?" : "Pause Loom and prepare SSD for unmount?",
+      message: ms.hostUnmountConfigured
+        ? "Loom will block new SSD writes, pause running backups/rescans, wait for active writers to finish, and ask your host manager (Sentinel) to sync and physically unmount the SSD."
+        : "Loom will block new SSD writes, pause running backups/rescans, and wait for active writers to finish. (To perform the physical unmount directly from this button, configure LOOM_HOST_UNMOUNT_URL in .env for Sentinel.)",
+      confirmLabel: "Unmount SSD",
+      danger: true,
     });
     if (!ok) return;
     setBusy(true);
     try {
-      await api("/api/storage/maintenance", { method: "POST", json: { enabled: enabling } });
-      toast.success(enabling ? "Storage maintenance mode enabled" : "Storage maintenance mode disabled");
+      const r = await api<{ ok?: boolean; unmounted?: boolean; message?: string }>("/api/storage/unmount", {
+        method: "POST",
+      });
+      toast.success(r.message ?? (r.unmounted ? "SSD unmounted safely" : "SSD ready to unmount"));
+      window.dispatchEvent(new Event("loom-refresh"));
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+      onChange();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remountSsd = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ ok?: boolean; mounted?: boolean; message?: string }>("/api/storage/mount", {
+        method: "POST",
+        json: { resumePaused: true },
+      });
+      if (r.mounted) toast.success(r.message ?? "SSD remounted and Loom resumed");
+      else toast.error(r.message ?? "SSD could not be mounted");
+      window.dispatchEvent(new Event("loom-refresh"));
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+      onChange();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resumeNormal = async () => {
+    const ok = await dialogs.confirm({
+      title: "Resume Normal Storage Mode?",
+      message: "Loom will resume normal SSD writes, background scanning, and any jobs paused by maintenance.",
+      confirmLabel: "Resume Normal Mode",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api("/api/storage/maintenance", { method: "POST", json: { enabled: false, resumePaused: true } });
+      toast.success("Storage maintenance mode disabled");
       window.dispatchEvent(new Event("loom-refresh"));
       onChange();
     } catch (e) {
@@ -161,7 +208,7 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
       )}
       {ms.deviceChanged && !ms.mediaMountWarning && (
         <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 text-xs text-amber-800 dark:text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <span>The media mount device ID changed since the last check (typical after unplug/replug or remount). Verify files look healthy before resuming backups.</span>
+          <span>The media mount device ID changed since the last check (normal after a reboot when Linux renumbers USB drives like <code>/dev/sdb1</code> ↔ <code>/dev/sda1</code>, or after unplug/replug). If this is the same SSD and your files look healthy, click Acknowledge.</span>
           <button disabled={busy} onClick={ackChange} className="shrink-0 px-2.5 py-1.5 rounded border border-amber-500/40 hover:bg-amber-500/10 font-medium">
             Acknowledge
           </button>
@@ -170,27 +217,64 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-1 text-xs">
           <p className="text-sm font-medium flex items-center gap-2">
-            {ms.safeToUnmount ? <CheckCircle2 size={15} className="text-emerald-500" /> : <ShieldAlert size={15} className="text-amber-500" />}
-            Safe-to-Unmount Maintenance Mode
+            {ms.mediaMountWarning ? <ShieldAlert size={15} className="text-rose-500" /> : ms.safeToUnmount ? <CheckCircle2 size={15} className="text-emerald-500" /> : <ShieldAlert size={15} className="text-amber-500" />}
+            External SSD Mount &amp; Safety
           </p>
           <p className="text-[hsl(var(--muted-foreground))]">
-            {ms.maintenanceMode
-              ? ms.safeToUnmount
-                ? "Active — 0 writers running. Safe for you (or an external host manager) to sync, unmount the SSD, or restart Loom."
-                : `Active — waiting for ${ms.activeWriters.total} active job(s) to flush and pause (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns + (ms.activeWriters.backupMaintenance ?? 0) + (ms.activeWriters.backupPausedNotAcked ?? 0)}, scanner ${ms.activeWriters.scannerJobs}).`
-              : "Pause scanning, backups, and new SSD writes before unmounting your external SSD."}
+            {ms.mediaMountWarning
+              ? "SSD is unmounted/detached. Loom stays online for Google Drive, Backups & Settings while blocking SSD writes."
+              : ms.maintenanceMode
+                ? ms.safeToUnmount
+                  ? ms.hostUnmountConfigured
+                    ? "Paused — 0 writers running. Click Unmount SSD again to ask Sentinel to unmount it, or Resume Normal Mode."
+                    : "Paused — 0 writers running. Safe to unmount on the host or via Sentinel (set LOOM_HOST_UNMOUNT_URL for 1-click physical unmount)."
+                  : `Active — waiting for ${ms.activeWriters.total} active job(s) to flush and pause (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns + (ms.activeWriters.backupMaintenance ?? 0) + (ms.activeWriters.backupPausedNotAcked ?? 0)}, scanner ${ms.activeWriters.scannerJobs}).`
+                : ms.hostUnmountConfigured
+                  ? "Pauses scanning, backups, and writes, waits for active jobs to drain, then asks Sentinel to physically unmount the SSD."
+                  : "Pauses scanning, backups, and writes and drains active jobs so the SSD can be unmounted safely (add LOOM_HOST_UNMOUNT_URL for 1-click physical unmount)."}
           </p>
           <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
             <Link href="/backups" className="underline hover:text-[hsl(var(--foreground))]">Backups</Link> · <Link href="/settings?tab=gdrive" className="underline hover:text-[hsl(var(--foreground))]">Google Drive cache &amp; sessions</Link>
           </p>
         </div>
-        <button
-          disabled={busy}
-          onClick={toggle}
-          className="shrink-0 self-start sm:self-center text-xs font-medium px-3.5 py-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
-        >
-          {busy ? "Working…" : ms.maintenanceMode ? "Resume Normal Mode" : "Prepare to Unmount"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
+          {ms.mediaMountWarning && ms.hostMountConfigured ? (
+            <button
+              disabled={busy}
+              onClick={remountSsd}
+              className="text-xs font-medium px-3.5 py-2 rounded-lg bg-[hsl(var(--primary))] text-white hover:opacity-90 disabled:opacity-50"
+            >
+              {busy ? "Mounting…" : "Remount SSD"}
+            </button>
+          ) : ms.maintenanceMode ? (
+            <>
+              {!ms.mediaMountWarning && ms.hostUnmountConfigured && (
+                <button
+                  disabled={busy}
+                  onClick={unmountSsd}
+                  className="text-xs font-medium px-3.5 py-2 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                >
+                  {busy ? "Unmounting…" : "Unmount SSD"}
+                </button>
+              )}
+              <button
+                disabled={busy}
+                onClick={resumeNormal}
+                className="text-xs font-medium px-3.5 py-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+              >
+                {busy ? "Working…" : "Resume Normal Mode"}
+              </button>
+            </>
+          ) : (
+            <button
+              disabled={busy}
+              onClick={unmountSsd}
+              className="text-xs font-medium px-3.5 py-2 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              {busy ? "Unmounting…" : "Unmount SSD"}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

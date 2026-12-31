@@ -175,6 +175,8 @@ export interface StorageMountStatus {
   mountHasMaster: boolean;
   zeroDowntimeUnmountReady: boolean;
   deviceChanged: boolean;
+  hostUnmountConfigured: boolean;
+  hostMountConfigured: boolean;
   activeWriters: {
     uploads: number;
     copyJobs: number;
@@ -427,9 +429,175 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     mountHasMaster: mountInfo.mountHasMaster,
     zeroDowntimeUnmountReady: mountInfo.zeroDowntimeUnmountReady,
     deviceChanged,
+    hostUnmountConfigured: getHostHookConfig().unmountConfigured,
+    hostMountConfigured: getHostHookConfig().mountConfigured,
     activeWriters,
     activeJobs,
     safeToUnmount: allQuiesced,
     safeToRestart: allQuiesced,
   };
+}
+
+// ─── Shared maintenance quiesce/resume + Sentinel outbound unmount/mount hooks ──
+
+const gMaint = globalThis as unknown as { __loomMaintPausedTransfers?: string[] };
+
+async function upsertStatus(key: string, value: string): Promise<void> {
+  await prisma.systemStatus.upsert({
+    where: { key },
+    update: { value },
+    create: { key, value },
+  });
+}
+
+export function isAllowedHostHookUrl(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  if (u.username || u.password) return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "host.docker.internal" || host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return false;
+  const octets = ipv4.slice(1).map(Number);
+  if (octets.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function getHostHookConfig(): {
+  unmountUrl: string | null;
+  mountUrl: string | null;
+  token: string | null;
+  unmountConfigured: boolean;
+  mountConfigured: boolean;
+} {
+  const rawUnmount = process.env.LOOM_HOST_UNMOUNT_URL?.trim() || "";
+  const rawMount = process.env.LOOM_HOST_MOUNT_URL?.trim() || "";
+  const rawToken = process.env.LOOM_HOST_UNMOUNT_TOKEN?.trim() || "";
+  const unmountUrl = rawUnmount && isAllowedHostHookUrl(rawUnmount) ? rawUnmount : null;
+  const mountUrl = rawMount && isAllowedHostHookUrl(rawMount) ? rawMount : null;
+  const token = rawToken.length >= 24 ? rawToken : null;
+  return {
+    unmountUrl,
+    mountUrl,
+    token,
+    unmountConfigured: Boolean(unmountUrl),
+    mountConfigured: Boolean(mountUrl),
+  };
+}
+
+export async function enterStorageMaintenance(opts: {
+  scope: "storage" | "service";
+  reason: string | null;
+}): Promise<{ pausedRunsCount: number }> {
+  await setStorageMaintenanceMode(true);
+  await upsertStatus(MAINT_SCOPE_KEY, opts.scope);
+  await upsertStatus(MAINT_REASON_KEY, opts.reason ?? "");
+
+  let pausedRunsCount = 0;
+  const running = await prisma.backupRun.findMany({
+    where: { status: "RUNNING" },
+    select: { id: true },
+  });
+  if (running.length > 0) {
+    const prevRow = await prisma.systemStatus.findUnique({ where: { key: MAINT_PAUSED_RUNS_KEY } });
+    let prevIds: string[] = [];
+    try {
+      const parsed = JSON.parse(prevRow?.value ?? "[]");
+      if (Array.isArray(parsed)) prevIds = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      prevIds = [];
+    }
+    const ids = running.map((r) => r.id);
+    await prisma.backupRun.updateMany({
+      where: { id: { in: ids }, status: "RUNNING" },
+      data: { status: "PAUSED" },
+    });
+    pausedRunsCount = ids.length;
+    const merged = [...new Set([...prevIds, ...ids])].slice(-100);
+    await upsertStatus(MAINT_PAUSED_RUNS_KEY, JSON.stringify(merged));
+  }
+
+  const { pauseAllActiveDriveTransfers } = await import("./gdrive/transfers");
+  const pausedTransfers = pauseAllActiveDriveTransfers();
+  if (pausedTransfers.length > 0) {
+    gMaint.__loomMaintPausedTransfers = [...new Set([...(gMaint.__loomMaintPausedTransfers ?? []), ...pausedTransfers])];
+  }
+
+  await prisma.$executeRaw`SELECT pg_notify('loom_jobs', 'maintenance')`.catch(() => {});
+  return { pausedRunsCount };
+}
+
+export async function exitStorageMaintenance(opts: { resumePaused?: boolean } = {}): Promise<{ resumedRunsCount: number }> {
+  await setStorageMaintenanceMode(false);
+  await upsertStatus(MAINT_REASON_KEY, "");
+  await upsertStatus(MAINT_SCOPE_KEY, "");
+
+  const shouldResume = opts.resumePaused !== false;
+  let resumedRunsCount = 0;
+  const prevRow = await prisma.systemStatus.findUnique({ where: { key: MAINT_PAUSED_RUNS_KEY } });
+  let pausedIds: string[] = [];
+  try {
+    const parsed = JSON.parse(prevRow?.value ?? "[]");
+    if (Array.isArray(parsed)) pausedIds = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    pausedIds = [];
+  }
+  if (shouldResume && pausedIds.length > 0) {
+    const res = await prisma.backupRun.updateMany({
+      where: { id: { in: pausedIds }, status: "PAUSED" },
+      data: { status: "PENDING" },
+    });
+    resumedRunsCount = res.count;
+  }
+  await upsertStatus(MAINT_PAUSED_RUNS_KEY, "[]");
+
+  const tIds = gMaint.__loomMaintPausedTransfers ?? [];
+  gMaint.__loomMaintPausedTransfers = [];
+  if (shouldResume && tIds.length > 0) {
+    const { resumeDriveTransfers } = await import("./gdrive/transfers");
+    resumeDriveTransfers(tIds);
+  }
+
+  await prisma.$executeRaw`SELECT pg_notify('loom_jobs', 'maintenance')`.catch(() => {});
+  return { resumedRunsCount };
+}
+
+export async function callHostStorageHook(
+  action: "unmount" | "mount",
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; statusCode?: number; body?: Record<string, unknown>; error?: string }> {
+  const cfg = getHostHookConfig();
+  const url = action === "unmount" ? cfg.unmountUrl : cfg.mountUrl;
+  if (!url) return { ok: false, error: `Host ${action} hook is not configured` };
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.status >= 300 && res.status < 400) {
+      return { ok: false, statusCode: res.status, error: "Host hook unexpectedly returned a redirect (blocked for security)." };
+    }
+    if (!res.ok) {
+      const msg = typeof body.error === "string" ? body.error : `Host ${action} hook failed (HTTP ${res.status})`;
+      return { ok: false, statusCode: res.status, body, error: msg };
+    }
+    return { ok: true, statusCode: res.status, body };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Could not reach host ${action} hook (${(err as Error)?.message ?? "network error"})`,
+    };
+  }
 }

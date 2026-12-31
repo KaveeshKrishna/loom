@@ -304,3 +304,48 @@ def resume_loom_after_remount(token: str) -> dict:
 | `401 Unauthorized` | Missing/invalid `LOOM_MAINTENANCE_TOKEN` (or token not set / shorter than 24 chars) and no Owner session |
 | `400 Bad Request` | `enabled` is not a boolean, or maintenance token sent `acknowledgeDeviceChange: true` |
 | `503 Service Unavailable` | Returned by Loom's write endpoints while maintenance mode is active (expected) |
+
+---
+
+## 6. 1-Click "Unmount SSD" from Loom's UI (Outbound Webhook to Sentinel)
+
+Because Loom stays unprivileged (`UID 1000`, `cap_drop: ALL`), the **Unmount SSD** button in **Settings → Storage** (`POST /api/storage/unmount`, Owner session only) delegates the physical `sync && umount` call to Sentinel over an optional, SSRF-restricted webhook — keeping root authority strictly in Sentinel.
+
+### Configuration (in Loom's `.env`, then recreate `loom-web`)
+
+```dotenv
+LOOM_HOST_UNMOUNT_URL=http://host.docker.internal:<PORT>/api/internal/loom/unmount
+LOOM_HOST_MOUNT_URL=http://host.docker.internal:<PORT>/api/internal/loom/mount    # optional
+LOOM_HOST_UNMOUNT_TOKEN=<separate-random-secret-min-24-chars>
+```
+
+Security rules enforced by Loom:
+- Only `http:` / `https:` URLs targeting `host.docker.internal`, `localhost`, `127.0.0.1`, `::1`, or RFC1918 private IPv4 addresses are allowed. Redirects are rejected (`redirect: "manual"`).
+- `LOOM_HOST_UNMOUNT_TOKEN` is sent as `Authorization: Bearer <token>` (ignored if shorter than 24 characters).
+- Only interactive **Owner** sessions can call `POST /api/storage/unmount` and `POST /api/storage/mount` (device tokens and `LOOM_MAINTENANCE_TOKEN` are rejected).
+- `compose.yml` maps `host.docker.internal` to the host gateway automatically for `loom-web`.
+
+### Sequence when the Owner clicks **Unmount SSD**
+1. Loom enters maintenance mode (`storage_maintenance = true`, pauses all running LoomVault jobs, Drive transfers, and `FULL_RESCAN`s).
+2. Loom waits up to 20s for `safeToUnmount === true` (`activeWriters.total === 0`, including `backupPausedAck`). If still busy, returns `409 Conflict` with `activeJobs` (keeps maintenance ON safely).
+3. Loom sends `POST <LOOM_HOST_UNMOUNT_URL>`:
+   ```json
+   {
+     "action": "unmount",
+     "source": "loom",
+     "mediaPath": "/host-media/media",
+     "deviceMajorMinor": "8:1",
+     "fsType": "exfat",
+     "mountSource": "/dev/sda1",
+     "mountPropagation": "parent-rslave",
+     "zeroDowntimeUnmountReady": true
+   }
+   ```
+4. Sentinel verifies the bearer token, runs `sync && umount /srv/storage/personal/media` (stopping/restarting containers only if `mountPropagation !== "parent-rslave"`), and returns HTTP `200` with JSON (e.g. `{ "ok": true }`).
+5. On error (non-2xx / timeout), Loom keeps maintenance mode **ON** safely and returns `502` with Sentinel's `error` message.
+
+### Optional **Remount SSD** (`POST /api/storage/mount`)
+When `LOOM_HOST_MOUNT_URL` is configured and the SSD is detached, Loom shows **Remount SSD**, sends `{ "action": "mount", "source": "loom" }` to Sentinel, waits up to 3s for `rslave` propagation, then exits maintenance mode and resumes paused runs automatically.
+
+### Note on `deviceChanged` after server reboots
+Loom compares Linux's runtime `stat(MEDIA_ROOT).dev` (`MAJOR:MINOR`). After a reboot, Linux can renumber USB drives (for example `/dev/sdb1` `8:17` → `2065` becoming `/dev/sda1` `8:1` → `2049`) even though the filesystem **UUID** (`3261-720C`) is identical. Clicking **Acknowledge** in Settings → Storage clears the warning and saves the new `st_dev`.

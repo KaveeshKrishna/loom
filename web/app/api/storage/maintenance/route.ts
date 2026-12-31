@@ -20,25 +20,15 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest } from "@/lib/http";
-import { getStorageMountStatus, hasMaintenanceBearer, setStorageMaintenanceMode } from "@/lib/storage-health";
-import { pauseAllActiveDriveTransfers, resumeDriveTransfers } from "@/lib/gdrive/transfers";
+import {
+  enterStorageMaintenance,
+  exitStorageMaintenance,
+  getStorageMountStatus,
+  hasMaintenanceBearer,
+} from "@/lib/storage-health";
 import { publish } from "@/lib/events";
 
 export const dynamic = "force-dynamic";
-
-const MAINT_REASON_KEY = "maintenance_reason";
-const MAINT_SCOPE_KEY = "maintenance_scope";
-const MAINT_PAUSED_RUNS_KEY = "maintenance_paused_runs";
-
-const g = globalThis as unknown as { __loomMaintPausedTransfers?: string[] };
-
-async function upsertStatus(key: string, value: string) {
-  await prisma.systemStatus.upsert({
-    where: { key },
-    update: { value },
-    create: { key, value },
-  });
-}
 
 export const POST = route(async (req) => {
   const viaToken = hasMaintenanceBearer(req);
@@ -58,7 +48,13 @@ export const POST = route(async (req) => {
 
   if (body.acknowledgeDeviceChange === true) {
     if (viaToken) throw badRequest("Only the Owner can acknowledge a device change");
-    await upsertStatus("media_device_changed_ack", "false").catch(() => {});
+    await prisma.systemStatus
+      .upsert({
+        where: { key: "media_device_changed_ack" },
+        update: { value: "false" },
+        create: { key: "media_device_changed_ack", value: "false" },
+      })
+      .catch(() => {});
     if (typeof body.enabled !== "boolean") {
       return NextResponse.json(await getStorageMountStatus({ includeWriters: true }));
     }
@@ -75,70 +71,12 @@ export const POST = route(async (req) => {
   let resumedRunsCount = 0;
 
   if (body.enabled) {
-    await setStorageMaintenanceMode(true);
-    await upsertStatus(MAINT_SCOPE_KEY, scope);
-    await upsertStatus(MAINT_REASON_KEY, reason ?? "");
-
-    // Capture only currently RUNNING runs so manually Owner-paused runs stay paused on resume.
-    const running = await prisma.backupRun.findMany({
-      where: { status: "RUNNING" },
-      select: { id: true },
-    });
-    if (running.length > 0) {
-      const prevRow = await prisma.systemStatus.findUnique({ where: { key: MAINT_PAUSED_RUNS_KEY } });
-      let prevIds: string[] = [];
-      try {
-        const parsed = JSON.parse(prevRow?.value ?? "[]");
-        if (Array.isArray(parsed)) prevIds = parsed.filter((x): x is string => typeof x === "string");
-      } catch {
-        prevIds = [];
-      }
-      const ids = running.map((r) => r.id);
-      await prisma.backupRun.updateMany({
-        where: { id: { in: ids }, status: "RUNNING" },
-        data: { status: "PAUSED" },
-      });
-      pausedRunsCount = ids.length;
-      const merged = [...new Set([...prevIds, ...ids])].slice(-100);
-      await upsertStatus(MAINT_PAUSED_RUNS_KEY, JSON.stringify(merged));
-    }
-
-    const pausedTransfers = pauseAllActiveDriveTransfers();
-    if (pausedTransfers.length > 0) {
-      g.__loomMaintPausedTransfers = [...new Set([...(g.__loomMaintPausedTransfers ?? []), ...pausedTransfers])];
-    }
+    const res = await enterStorageMaintenance({ scope, reason });
+    pausedRunsCount = res.pausedRunsCount;
   } else {
-    await setStorageMaintenanceMode(false);
-    await upsertStatus(MAINT_REASON_KEY, "");
-    await upsertStatus(MAINT_SCOPE_KEY, "");
-
-    const shouldResume = body.resumePaused !== false;
-    const prevRow = await prisma.systemStatus.findUnique({ where: { key: MAINT_PAUSED_RUNS_KEY } });
-    let pausedIds: string[] = [];
-    try {
-      const parsed = JSON.parse(prevRow?.value ?? "[]");
-      if (Array.isArray(parsed)) pausedIds = parsed.filter((x): x is string => typeof x === "string");
-    } catch {
-      pausedIds = [];
-    }
-    if (shouldResume && pausedIds.length > 0) {
-      const res = await prisma.backupRun.updateMany({
-        where: { id: { in: pausedIds }, status: "PAUSED" },
-        data: { status: "PENDING" },
-      });
-      resumedRunsCount = res.count;
-    }
-    await upsertStatus(MAINT_PAUSED_RUNS_KEY, "[]");
-
-    const tIds = g.__loomMaintPausedTransfers ?? [];
-    g.__loomMaintPausedTransfers = [];
-    if (shouldResume && tIds.length > 0) {
-      resumeDriveTransfers(tIds);
-    }
+    const res = await exitStorageMaintenance({ resumePaused: body.resumePaused !== false });
+    resumedRunsCount = res.resumedRunsCount;
   }
-
-  // Wake scanner immediately so it notices maintenance ON/OFF without waiting for poll interval.
-  await prisma.$executeRaw`SELECT pg_notify('loom_jobs', 'maintenance')`.catch(() => {});
 
   await prisma.auditLog.create({
     data: {

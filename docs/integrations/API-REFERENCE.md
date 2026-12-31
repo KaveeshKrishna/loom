@@ -62,6 +62,8 @@ Device tokens are issued via `/api/devices/codes`, `/api/devices/login`, or `/ap
 | `DELETE /api/scan?id=` | Cancel queued/running rescan or clear finished scan history |
 | `GET /api/storage/system-files?scope=windows-trash\|hidden` | Inspect `$RECYCLE.BIN` / `RECYCLER` / `.Trashes` (with decoded `$I*` original names) or hidden/OS entries on `/media` |
 | `DELETE /api/storage/system-files` | `{ action: "empty_windows_trash" }` or `{ paths: string[] }` (refuses `.LoomTrash`, `.tmp-upload`, `System Volume Information`, symlinks, and normal library files) |
+| `POST /api/storage/unmount` | 1-click **Unmount SSD**: enters maintenance, waits up to 20s for `safeToUnmount`, then calls optional `LOOM_HOST_UNMOUNT_URL` (Sentinel webhook) to physically unmount |
+| `POST /api/storage/mount` | 1-click **Remount SSD**: calls optional `LOOM_HOST_MOUNT_URL` (Sentinel webhook), waits for `rslave` propagation, exits maintenance, and resumes paused runs |
 | `GET /api/backups/health` | Aggregate backup pool capacity, reserves, snapshot counts, active runs, `mediaMountWarning`, `maintenanceMode` |
 | `GET /api/backups/runs` / `DELETE` | List recent backup/restore/maintenance runs (auto-capped at 100) / clear finished run logs |
 | `PATCH /api/backups/runs/:id` / `DELETE` | `{ action: "pause" \| "resume" \| "cancel" \| "retry" }` / delete one finished run log |

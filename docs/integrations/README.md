@@ -4,7 +4,7 @@ This folder documents the HTTP APIs that external services (such as **Sentinel**
 
 | Guide | Purpose |
 |---|---|
-| [SENTINEL-UNMOUNT.md](SENTINEL-UNMOUNT.md) | Step-by-step **Safe SSD Unmount, Restart & Remount** workflow using `LOOM_MAINTENANCE_TOKEN` (including zero-downtime `parent-rslave` binding) |
+| [SENTINEL-UNMOUNT.md](SENTINEL-UNMOUNT.md) | Step-by-step **Safe SSD Unmount, Restart & Remount** workflow (`LOOM_MAINTENANCE_TOKEN`), zero-downtime `parent-rslave` binding, and the outbound **1-click Unmount SSD** webhook contract |
 | [API-REFERENCE.md](API-REFERENCE.md) | Complete index of public, maintenance-token, device-token, and Owner-only operational APIs |
 
 ## Authentication Tiers

@@ -117,7 +117,10 @@ Google OAuth credentials are normally configured once in **Settings → Google D
 | `LOOM_GDRIVE_UPLOAD_CHUNK_MB` | `8` | Chunk size (MB) for resumable Drive uploads (rounded down to a multiple of 256 KiB; 1–32). |
 | `LOOM_GDRIVE_MAX_CONCURRENT` | `3` | Polite max concurrent API calls per Google Drive account (1–6). |
 | `LOOM_GDRIVE_CACHE_MAX_GB` | `10` | Max disk cache under `/cache/gdrive/` for thumbnails and HLS segments. |
-| `LOOM_MAINTENANCE_TOKEN` | unset | Optional bearer token (24+ random chars) enabling external host scripts to call `POST /api/storage/maintenance` before safely unmounting `/media`. |
+| `LOOM_MAINTENANCE_TOKEN` | unset | Optional bearer token (24+ random chars) enabling external host scripts to call `GET /api/storage/mount-status` and `POST /api/storage/maintenance` before safely unmounting or restarting Loom. |
+| `LOOM_HOST_UNMOUNT_URL` | unset | Optional outbound webhook URL (loopback, RFC1918, or `host.docker.internal`) called by Loom's Owner-only **Unmount SSD** button (`POST /api/storage/unmount`) after draining all active writers. See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md). |
+| `LOOM_HOST_MOUNT_URL` | unset | Optional outbound webhook URL for Loom's **Remount SSD** button (`POST /api/storage/mount`). |
+| `LOOM_HOST_UNMOUNT_TOKEN` | unset | Optional bearer token (24+ chars) sent to `LOOM_HOST_UNMOUNT_URL` / `LOOM_HOST_MOUNT_URL`. |
 
 ## Advanced: in-container path overrides
 
