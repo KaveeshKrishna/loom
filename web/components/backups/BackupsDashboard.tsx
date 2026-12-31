@@ -300,8 +300,50 @@ export function BackupsDashboard() {
   const [copiedKey, setCopiedKey] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  // Snapshot delete modal with explicit Drive-cleanup option
-  const [deleteSnapModal, setDeleteSnapModal] = useState<{ snap: Snapshot; deleteDriveData: boolean; busy: boolean } | null>(null);
+interface SnapshotImpact {
+  otherLiveSnapshotsCount: number;
+  otherBrowsableSnapshotsCount: number;
+  files: {
+    total: number;
+    sharedSameVersion: number;
+    differentVersion: number;
+    differentVersionRawBytes: string;
+    onlyInThisPath: number;
+    onlyInThisRenamedElsewhere: number;
+    onlyInThisUniqueContent: number;
+    onlyInThisRawBytes: string;
+    sampleAffected: { relativePath: string; size: string; kind: "only_in_snapshot" | "different_version" | "renamed_elsewhere" }[];
+  };
+  chunks: {
+    total: number;
+    shared: number;
+    exclusive: number;
+    exclusiveRawBytes: string;
+    exclusiveCompressedBytes: string;
+  };
+  drive: {
+    manifestCount: number;
+    manifestBytes: string;
+    reclaimablePacks: number;
+    reclaimableStripes: number;
+    reclaimablePackBytes: string;
+    totalReclaimableNowBytes: string;
+    deferredBytes: string;
+    alreadyOrphanChunks: number;
+    alreadyOrphanPacks: number;
+    alreadyOrphanPackBytes: string;
+  };
+}
+
+  // Snapshot delete modal with explicit Drive-cleanup option + Dry Run impact preview
+  const [deleteSnapModal, setDeleteSnapModal] = useState<{
+    snap: Snapshot;
+    deleteDriveData: boolean;
+    busy: boolean;
+    impact: SnapshotImpact | null;
+    impactLoading: boolean;
+    impactError: string | null;
+  } | null>(null);
 
   // Unified pool member Limits modal (replaces 3 chained prompts)
   const [limitsModal, setLimitsModal] = useState<{ repoId: string; member: PoolMember; keepFreeGb: string; maxPct: string; maxGb: string; busy: boolean } | null>(null);
@@ -1032,7 +1074,35 @@ export function BackupsDashboard() {
 
   const openDeleteSnapshotModal = (s: Snapshot) => {
     const defaultDeleteDrive = s.status === "COMPLETE" || s.status === "DEGRADED";
-    setDeleteSnapModal({ snap: s, deleteDriveData: defaultDeleteDrive, busy: false });
+    setDeleteSnapModal({
+      snap: s,
+      deleteDriveData: defaultDeleteDrive,
+      busy: false,
+      impact: null,
+      impactLoading: false,
+      impactError: null,
+    });
+  };
+
+  const runSnapshotDeleteDryRun = async () => {
+    if (!deleteSnapModal) return;
+    const snapId = deleteSnapModal.snap.id;
+    setDeleteSnapModal((m) => (m && m.snap.id === snapId ? { ...m, impactLoading: true, impactError: null } : m));
+    try {
+      const res = await fetch(`/api/backups/snapshots/${encodeURIComponent(snapId)}/impact`, { cache: "no-store" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteSnapModal((m) =>
+          m && m.snap.id === snapId ? { ...m, impactLoading: false, impactError: d.error ?? "Dry run failed" } : m
+        );
+        return;
+      }
+      setDeleteSnapModal((m) => (m && m.snap.id === snapId ? { ...m, impactLoading: false, impact: d as SnapshotImpact } : m));
+    } catch {
+      setDeleteSnapModal((m) =>
+        m && m.snap.id === snapId ? { ...m, impactLoading: false, impactError: "Network error running dry run" } : m
+      );
+    }
   };
 
   const confirmDeleteSnapshot = async () => {
@@ -2411,8 +2481,8 @@ export function BackupsDashboard() {
         </div>
       </Dialog>
 
-      {/* Delete Snapshot Modal (explicit Drive cleanup checkbox) */}
-      <Dialog open={Boolean(deleteSnapModal)} onClose={() => { if (!deleteSnapModal?.busy) setDeleteSnapModal(null); }} title={deleteSnapModal ? `Delete snapshot from ${new Date(deleteSnapModal.snap.createdAt).toLocaleString()}?` : "Delete Snapshot"} role="alertdialog">
+      {/* Delete Snapshot Modal (explicit Drive cleanup checkbox + Dry Run preview) */}
+      <Dialog open={Boolean(deleteSnapModal)} onClose={() => { if (!deleteSnapModal?.busy) setDeleteSnapModal(null); }} title={deleteSnapModal ? `Delete snapshot from ${new Date(deleteSnapModal.snap.createdAt).toLocaleString()}?` : "Delete Snapshot"} role="alertdialog" wide>
         {deleteSnapModal && (
           <div className="space-y-4 text-xs">
             <p className="text-[hsl(var(--muted-foreground))]">
@@ -2439,11 +2509,137 @@ export function BackupsDashboard() {
                 </span>
               </span>
             </label>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setDeleteSnapModal(null)} disabled={deleteSnapModal.busy} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
-              <button onClick={() => void confirmDeleteSnapshot()} disabled={deleteSnapModal.busy} className="px-4 py-1.5 bg-rose-600 text-white rounded-lg font-medium flex items-center gap-1.5 disabled:opacity-50">
-                {deleteSnapModal.busy && <Loader2 size={12} className="animate-spin" />} Delete Snapshot
+
+            {/* Dry Run Impact Preview */}
+            {deleteSnapModal.impactError && (
+              <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px]">
+                {deleteSnapModal.impactError}
+              </div>
+            )}
+            {deleteSnapModal.impact && (() => {
+              const imp = deleteSnapModal.impact;
+              const isOnlySnap = imp.otherLiveSnapshotsCount === 0;
+              const hasLoss = imp.files.onlyInThisUniqueContent > 0 || imp.files.differentVersion > 0;
+              const totallySafe = !isOnlySnap && !hasLoss && imp.files.onlyInThisPath === 0 && imp.chunks.exclusive === 0;
+              const orphanBytes = Number(imp.drive.alreadyOrphanPackBytes);
+              const deferredBytes = Number(imp.drive.deferredBytes);
+              return (
+                <div className="rounded-lg border bg-[hsl(var(--accent)/0.35)] p-3 space-y-2.5 text-[11px]">
+                  <div className={cn(
+                    "flex items-start gap-2 rounded-md p-2 border",
+                    isOnlySnap
+                      ? "bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300"
+                      : totallySafe
+                        ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
+                        : hasLoss
+                          ? "bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300"
+                          : "bg-blue-500/10 border-blue-500/30 text-blue-700 dark:text-blue-300"
+                  )}>
+                    {totallySafe ? <CheckCircle2 size={14} className="shrink-0 mt-0.5" /> : <AlertTriangle size={14} className="shrink-0 mt-0.5" />}
+                    <span className="leading-relaxed">
+                      {isOnlySnap
+                        ? "This is the only snapshot in this vault. Deleting it removes every restore point (and all Drive packs if Drive cleanup is checked)."
+                        : totallySafe
+                          ? `100% shared with ${imp.otherBrowsableSnapshotsCount} other snapshot${imp.otherBrowsableSnapshotsCount === 1 ? "" : "s"}. Deleting loses zero files and zero unique data — only its small manifest file is removed.`
+                          : hasLoss
+                            ? `Deleting removes ${imp.files.onlyInThisUniqueContent.toLocaleString()} unique file${imp.files.onlyInThisUniqueContent === 1 ? "" : "s"} (${formatBytes(Number(imp.files.onlyInThisRawBytes))}) and ${imp.files.differentVersion.toLocaleString()} alternate file version${imp.files.differentVersion === 1 ? "" : "s"} (${formatBytes(Number(imp.files.differentVersionRawBytes))}) that are not in any other snapshot.`
+                            : `Every file's content still exists in another snapshot (${imp.files.onlyInThisRenamedElsewhere.toLocaleString()} under a different path/name).`}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 tabular-nums">
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Shared files (safe)</p>
+                      <p className="font-semibold text-xs">{imp.files.sharedSameVersion.toLocaleString()}</p>
+                    </div>
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Only in this snapshot</p>
+                      <p className={cn("font-semibold text-xs", imp.files.onlyInThisUniqueContent > 0 && "text-amber-600 dark:text-amber-400")}>
+                        {imp.files.onlyInThisPath.toLocaleString()}
+                        {imp.files.onlyInThisRenamedElsewhere > 0 ? ` (${imp.files.onlyInThisRenamedElsewhere} renamed)` : ""}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Different version</p>
+                      <p className={cn("font-semibold text-xs", imp.files.differentVersion > 0 && "text-amber-600 dark:text-amber-400")}>
+                        {imp.files.differentVersion.toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Shared chunks kept</p>
+                      <p className="font-semibold text-xs">{imp.chunks.shared.toLocaleString()}</p>
+                    </div>
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Exclusive chunks</p>
+                      <p className="font-semibold text-xs">
+                        {imp.chunks.exclusive.toLocaleString()} ({formatBytes(Number(imp.chunks.exclusiveCompressedBytes))})
+                      </p>
+                    </div>
+                    <div className="p-2 rounded bg-[hsl(var(--card))] border">
+                      <p className="text-[10px] text-[hsl(var(--muted-foreground))]">Drive freed now</p>
+                      <p className="font-semibold text-xs text-emerald-700 dark:text-emerald-400">
+                        {deleteSnapModal.deleteDriveData ? formatBytes(Number(imp.drive.totalReclaimableNowBytes)) : "0 B (kept)"}
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="text-[10px] text-[hsl(var(--muted-foreground))] leading-relaxed">
+                    {deleteSnapModal.deleteDriveData ? (
+                      <>
+                        Drive cleanup removes <strong>{imp.drive.reclaimablePacks}</strong> empty pack{imp.drive.reclaimablePacks === 1 ? "" : "s"}
+                        {imp.drive.reclaimableStripes > 0 ? ` (${imp.drive.reclaimableStripes} stripe${imp.drive.reclaimableStripes === 1 ? "" : "s"})` : ""}
+                        {" "}({formatBytes(Number(imp.drive.reclaimablePackBytes))}) + <strong>{imp.drive.manifestCount}</strong> manifest file{imp.drive.manifestCount === 1 ? "" : "s"} ({formatBytes(Number(imp.drive.manifestBytes))}).
+                        {deferredBytes > 0 && ` Note: ${formatBytes(deferredBytes)} of exclusive chunks sit inside mixed stripes still holding shared chunks from other snapshots, so those Drive files stay until those other snapshots are also deleted.`}
+                        {orphanBytes > 0 && ` Additionally, ${imp.drive.alreadyOrphanPacks} already-unreferenced pack${imp.drive.alreadyOrphanPacks === 1 ? "" : "s"} (${formatBytes(orphanBytes)}) from earlier pruned/failed runs will be cleaned up in the same sweep.`}
+                      </>
+                    ) : (
+                      <>Drive packs stay on Google Drive for deduplication/resume. Unshared data is only reclaimed later if you run <strong>Prune &amp; GC</strong>.</>
+                    )}
+                  </p>
+
+                  {imp.files.sampleAffected.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[10px] font-medium text-[hsl(var(--muted-foreground))]">
+                        Sample affected files ({imp.files.sampleAffected.length}{imp.files.onlyInThisPath + imp.files.differentVersion > imp.files.sampleAffected.length ? ` of ${(imp.files.onlyInThisPath + imp.files.differentVersion).toLocaleString()}` : ""}):
+                      </p>
+                      <ul className="max-h-32 overflow-y-auto rounded border bg-[hsl(var(--card))] divide-y font-mono text-[10px]">
+                        {imp.files.sampleAffected.map((f) => (
+                          <li key={`${f.kind}:${f.relativePath}`} className="px-2 py-1 flex items-center justify-between gap-2">
+                            <span className="truncate">{f.relativePath}</span>
+                            <span className={cn(
+                              "shrink-0 px-1 rounded font-sans",
+                              f.kind === "only_in_snapshot"
+                                ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                                : f.kind === "different_version"
+                                  ? "bg-amber-500/12 text-amber-700 dark:text-amber-400"
+                                  : "bg-blue-500/12 text-blue-600 dark:text-blue-400"
+                            )}>
+                              {f.kind === "only_in_snapshot" ? "lost" : f.kind === "different_version" ? "alt version" : "renamed"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                onClick={() => void runSnapshotDeleteDryRun()}
+                disabled={deleteSnapModal.busy || deleteSnapModal.impactLoading}
+                className="px-3 py-1.5 border rounded-lg hover:bg-[hsl(var(--accent))] flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {deleteSnapModal.impactLoading ? <Loader2 size={12} className="animate-spin" /> : <SearchCheck size={13} />}
+                {deleteSnapModal.impact ? "Re-run Dry Run" : "Dry Run (Preview Impact)"}
               </button>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setDeleteSnapModal(null)} disabled={deleteSnapModal.busy} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
+                <button onClick={() => void confirmDeleteSnapshot()} disabled={deleteSnapModal.busy} className="px-4 py-1.5 bg-rose-600 text-white rounded-lg font-medium flex items-center gap-1.5 disabled:opacity-50">
+                  {deleteSnapModal.busy && <Loader2 size={12} className="animate-spin" />} Delete Snapshot
+                </button>
+              </div>
             </div>
           </div>
         )}
