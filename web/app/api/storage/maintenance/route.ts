@@ -25,6 +25,7 @@ import {
   exitStorageMaintenance,
   getStorageMountStatus,
   hasMaintenanceBearer,
+  seedVolumeIdMarker,
 } from "@/lib/storage-health";
 import { publish } from "@/lib/events";
 
@@ -55,6 +56,19 @@ export const POST = route(async (req) => {
         create: { key: "media_device_changed_ack", value: "false" },
       })
       .catch(() => {});
+    const st = await getStorageMountStatus({ includeWriters: false });
+    if (!st.mediaMountWarning && st.mounted) {
+      await seedVolumeIdMarker().catch(() => null);
+      if (st.deviceId) {
+        await prisma.systemStatus
+          .upsert({
+            where: { key: "media_last_st_dev" },
+            update: { value: st.deviceId },
+            create: { key: "media_last_st_dev", value: st.deviceId },
+          })
+          .catch(() => {});
+      }
+    }
     if (typeof body.enabled !== "boolean") {
       return NextResponse.json(await getStorageMountStatus({ includeWriters: true }));
     }

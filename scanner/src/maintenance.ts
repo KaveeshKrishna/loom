@@ -158,7 +158,7 @@ export async function purgeUploads(): Promise<number> {
     .deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 7 * DAY) } } })
     .catch(() => {});
   for (const f of await readdir(UPLOAD_TEMP_DIR).catch(() => [] as string[])) {
-    if (live.has(f.replace(/\.partial$/, "")) || f === "journal") continue; // journal: web/lib/fs-journal.ts
+    if (live.has(f.replace(/\.partial$/, "")) || f === "journal" || f === ".volume-id") continue; // journal: fs-journal.ts; .volume-id: storage-health.ts
     const st = await stat(join(UPLOAD_TEMP_DIR, f)).catch(() => null);
     if (st && Date.now() - st.mtimeMs > DAY) {
       await rm(join(UPLOAD_TEMP_DIR, f), { recursive: true, force: true }).catch(() => {});

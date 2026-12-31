@@ -932,7 +932,7 @@ export async function purgeExpiredUploads(): Promise<number> {
   const live = new Set((await prisma.uploadSession.findMany({ select: { id: true } })).map((s) => s.id));
   for (const f of await fs.readdir(UPLOAD_TEMP_DIR).catch(() => [] as string[])) {
     const id = f.replace(/\.partial$/, "");
-    if (live.has(id) || path.join(UPLOAD_TEMP_DIR, f) === JOURNAL_DIR) continue;
+    if (live.has(id) || f === ".volume-id" || path.join(UPLOAD_TEMP_DIR, f) === JOURNAL_DIR) continue;
     const st = await fs.stat(path.join(UPLOAD_TEMP_DIR, f)).catch(() => null);
     if (st && Date.now() - st.mtimeMs > SESSION_TTL_MS) {
       await fs.rm(path.join(UPLOAD_TEMP_DIR, f), { force: true, recursive: true }).catch(() => {});

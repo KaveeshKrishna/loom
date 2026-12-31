@@ -24,6 +24,9 @@ const MAINT_PAUSED_RUNS_KEY = "maintenance_paused_runs";
 const SCANNER_OPS_KEY = "scanner_active_ops";
 const LAST_DEV_KEY = "media_last_st_dev";
 const DEV_CHANGED_KEY = "media_device_changed_ack";
+const VOLUME_ID_KEY = "media_volume_id";
+const VOLUME_ID_FILENAME = ".volume-id";
+const VOLUME_ID_REGEX = /^[a-f0-9]{32,128}$/;
 
 export interface ActiveJobSummary {
   kind: string;
@@ -175,6 +178,7 @@ export interface StorageMountStatus {
   mountHasMaster: boolean;
   zeroDowntimeUnmountReady: boolean;
   deviceChanged: boolean;
+  volumeIdVerified: boolean;
   hostUnmountConfigured: boolean;
   hostMountConfigured: boolean;
   activeWriters: {
@@ -257,6 +261,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
             SCANNER_OPS_KEY,
             LAST_DEV_KEY,
             DEV_CHANGED_KEY,
+            VOLUME_ID_KEY,
           ],
         },
       },
@@ -267,6 +272,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
   const maintRow = statusMap.get(MAINT_KEY);
   const lastDevRow = statusMap.get(LAST_DEV_KEY);
   const changedFlagRow = statusMap.get(DEV_CHANGED_KEY);
+  const dbVolumeId = statusMap.get(VOLUME_ID_KEY)?.trim() || null;
   const maintenanceReason = statusMap.get(MAINT_REASON_KEY) || null;
   const rawScope = statusMap.get(MAINT_SCOPE_KEY);
   const maintenanceScope: "storage" | "service" | null =
@@ -291,24 +297,72 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
   }
 
   let deviceChanged = changedFlagRow === "true";
-  if (deviceId && !mediaMountWarning && lastDevRow && lastDevRow !== deviceId) {
-    deviceChanged = true;
-    await prisma.systemStatus
-      .upsert({
-        where: { key: DEV_CHANGED_KEY },
-        update: { value: "true" },
-        create: { key: DEV_CHANGED_KEY, value: "true" },
-      })
-      .catch(() => {});
+  let volumeIdVerified = false;
+  const maintenanceActive = maintRow === "true";
+
+  // Seed hidden volume marker inside .tmp-upload/.volume-id once on a healthy mounted SSD.
+  if (deviceId && !mediaMountWarning && !maintenanceActive && !dbVolumeId) {
+    const existingDiskId = await readVolumeIdMarker();
+    if (existingDiskId) {
+      await upsertStatus(VOLUME_ID_KEY, existingDiskId).catch(() => {});
+      volumeIdVerified = true;
+    } else if (!deviceChanged) {
+      volumeIdVerified = Boolean(await seedVolumeIdMarker());
+    }
+  } else if (deviceId && !mediaMountWarning && dbVolumeId && (!lastDevRow || lastDevRow === deviceId)) {
+    volumeIdVerified = await verifyVolumeIdMarker(dbVolumeId);
   }
-  if (deviceId && !mediaMountWarning && (!lastDevRow || lastDevRow !== deviceId)) {
-    await prisma.systemStatus
-      .upsert({
-        where: { key: LAST_DEV_KEY },
-        update: { value: deviceId },
-        create: { key: LAST_DEV_KEY, value: deviceId },
-      })
-      .catch(() => {});
+
+  if (deviceId && !mediaMountWarning && lastDevRow && lastDevRow !== deviceId) {
+    const matched = dbVolumeId ? await verifyVolumeIdMarker(dbVolumeId) : false;
+    if (matched) {
+      // Exact same physical SSD (e.g. Linux renumbered /dev/sdb1 -> /dev/sda1 on reboot).
+      // Claim the transition atomically so concurrent polls send exactly one notification.
+      const claimed = await prisma.systemStatus
+        .updateMany({ where: { key: LAST_DEV_KEY, value: lastDevRow }, data: { value: deviceId } })
+        .catch(() => ({ count: 0 }));
+      deviceChanged = false;
+      volumeIdVerified = true;
+      await upsertStatus(DEV_CHANGED_KEY, "false").catch(() => {});
+      if (claimed.count === 1) {
+        const srcText = mountInfo.mountSource ? ` (${mountInfo.mountSource})` : "";
+        const title = "SSD device ID changed (verified)";
+        const message = `Your SSD was assigned a new Linux device ID (${lastDevRow} → ${deviceId}${srcText}) after a reboot or remount. Loom verified it is the exact same drive using its hidden volume marker — no action needed.`;
+        await prisma.auditLog
+          .create({
+            data: {
+              action: "STORAGE_DEVICE_ID_AUTO_VERIFIED",
+              details: {
+                previousDeviceId: lastDevRow,
+                deviceId,
+                deviceMajorMinor: mountInfo.deviceMajorMinor,
+                mountSource: mountInfo.mountSource,
+              },
+            },
+          })
+          .catch(() => {});
+        const owners = await prisma.user.findMany({ where: { role: "OWNER" }, select: { id: true } }).catch(() => []);
+        if (owners.length > 0) {
+          await prisma.notification
+            .createMany({
+              data: owners.map((o) => ({
+                userId: o.id,
+                type: "STORAGE_DEVICE_RENUMBERED",
+                title,
+                message,
+              })),
+            })
+            .catch(() => {});
+        }
+      }
+    } else {
+      deviceChanged = true;
+      volumeIdVerified = false;
+      await upsertStatus(DEV_CHANGED_KEY, "true").catch(() => {});
+      await upsertStatus(LAST_DEV_KEY, deviceId).catch(() => {});
+    }
+  } else if (deviceId && !mediaMountWarning && !lastDevRow) {
+    await upsertStatus(LAST_DEV_KEY, deviceId).catch(() => {});
   }
 
   let activeWriters = {
@@ -429,6 +483,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     mountHasMaster: mountInfo.mountHasMaster,
     zeroDowntimeUnmountReady: mountInfo.zeroDowntimeUnmountReady,
     deviceChanged,
+    volumeIdVerified,
     hostUnmountConfigured: getHostHookConfig().unmountConfigured,
     hostMountConfigured: getHostHookConfig().mountConfigured,
     activeWriters,
@@ -448,6 +503,50 @@ async function upsertStatus(key: string, value: string): Promise<void> {
     update: { value },
     create: { key, value },
   });
+}
+
+function volumeIdFilePath(): string {
+  return path.join(MEDIA_ROOT, ".tmp-upload", VOLUME_ID_FILENAME);
+}
+
+export async function readVolumeIdMarker(): Promise<string | null> {
+  const filePath = volumeIdFilePath();
+  try {
+    const st = await fs.lstat(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size < 32 || st.size > 160) return null;
+    const raw = (await fs.readFile(filePath, "utf8")).trim().toLowerCase();
+    return VOLUME_ID_REGEX.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyVolumeIdMarker(expected: string): Promise<boolean> {
+  const normExpected = expected.trim().toLowerCase();
+  if (!VOLUME_ID_REGEX.test(normExpected)) return false;
+  const actual = await readVolumeIdMarker();
+  if (!actual) return false;
+  const a = Buffer.from(actual, "utf8");
+  const b = Buffer.from(normExpected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export async function seedVolumeIdMarker(): Promise<string | null> {
+  const tmpDir = path.join(MEDIA_ROOT, ".tmp-upload");
+  const filePath = volumeIdFilePath();
+  const id = crypto.randomBytes(32).toString("hex");
+  try {
+    await fs.mkdir(tmpDir, { recursive: true });
+    const existing = await fs.lstat(filePath).catch(() => null);
+    if (existing?.isSymbolicLink()) return null;
+    const stagePath = path.join(tmpDir, `.volume-id.tmp-${process.pid}-${Date.now()}`);
+    await fs.writeFile(stagePath, `${id}\n`, { mode: 0o600 });
+    await fs.rename(stagePath, filePath);
+    await upsertStatus(VOLUME_ID_KEY, id);
+    return id;
+  } catch {
+    return null;
+  }
 }
 
 export function isAllowedHostHookUrl(raw: string): boolean {

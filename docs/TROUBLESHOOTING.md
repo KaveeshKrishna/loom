@@ -145,6 +145,8 @@ LOOM_CONTAINER_MEDIA_ROOT=/host-media/media
 
 Then recreate both containers with `docker compose up -d --no-deps loom-web loom-scanner` and verify `GET /api/storage/mount-status` reports `mountPropagation: "parent-rslave"` and `zeroDowntimeUnmountReady: true`. See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md) for the full safe-unmount and remount workflow.
 
+If Linux renumbers the same SSD after a reboot (e.g. `/dev/sdb1` → `/dev/sda1`), Loom verifies the hidden `.tmp-upload/.volume-id` marker in constant time, auto-accepts the new runtime device ID, logs `STORAGE_DEVICE_ID_AUTO_VERIFIED`, and sends the Owner an in-app notification without requiring manual acknowledgement. Missing or mismatched markers still trigger the **Acknowledge** warning to protect against an accidentally swapped drive.
+
 ## Schema drift between web/ and scanner/
 
 If `web/prisma/schema.prisma` was edited without updating `scanner/prisma/schema.prisma` (or the other way round), the scanner's Prisma client can disagree with the real database. Run:
