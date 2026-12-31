@@ -275,6 +275,7 @@ export function BackupsDashboard() {
   const [clearingRuns, setClearingRuns] = useState(false);
   const [driveAccounts, setDriveAccounts] = useState<DriveAccountOpt[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // New repo modal
@@ -1336,6 +1337,18 @@ interface SnapshotImpact {
   const totalLim = Number(health?.totalLimitBytes ?? 0);
   const pct = (v?: string) => (totalLim > 0 ? Math.min(100, (Number(v ?? 0) / totalLim) * 100) : 0);
 
+  const manualRefresh = async () => {
+    setRefreshing(true);
+    const t0 = Date.now();
+    try {
+      await load();
+    } finally {
+      const remain = Math.max(0, 350 - (Date.now() - t0));
+      if (remain > 0) await new Promise((r) => setTimeout(r, remain));
+      setRefreshing(false);
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto p-4 sm:p-6 space-y-6 pb-8">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1352,7 +1365,15 @@ interface SnapshotImpact {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <HelpTriggerButton guideId="backups" label="Backups help" className="sm:hidden" />
-          <button onClick={() => void load()} className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))]" title="Refresh"><RefreshCw size={14} /></button>
+          <button
+            onClick={() => void manualRefresh()}
+            disabled={refreshing}
+            className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+            title="Refresh"
+            aria-label="Refresh"
+          >
+            <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />
+          </button>
           <button
             onClick={() => {
               if (driveAccounts.length === 0) {

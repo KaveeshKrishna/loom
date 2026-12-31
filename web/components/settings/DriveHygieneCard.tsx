@@ -11,12 +11,19 @@ import { dialogs } from "@/components/ui/Dialog";
 export function DriveHygieneCard() {
   const [info, setInfo] = useState<{ cacheBytes: string; sessionCount: number } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const load = useCallback(() => {
+    setRefreshing(true);
+    const t0 = Date.now();
     fetch("/api/gdrive/hygiene", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then(setInfo)
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        const remain = Math.max(0, 350 - (Date.now() - t0));
+        window.setTimeout(() => setRefreshing(false), remain);
+      });
   }, []);
 
   useEffect(load, [load]);
@@ -57,7 +64,9 @@ export function DriveHygieneCard() {
             <Link href="/settings?tab=storage" className="underline hover:text-[hsl(var(--foreground))]">Local SSD storage</Link>
           </p>
         </div>
-        <button onClick={load} className="p-1.5 rounded border hover:bg-[hsl(var(--accent))] shrink-0" title="Refresh" aria-label="Refresh"><RefreshCw size={13} /></button>
+        <button onClick={load} disabled={refreshing} className="p-1.5 rounded border hover:bg-[hsl(var(--accent))] shrink-0 disabled:opacity-50" title="Refresh" aria-label="Refresh">
+          <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
+        </button>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
         <div className="p-3 rounded-lg bg-[hsl(var(--accent)/0.4)] border flex items-center justify-between gap-2">

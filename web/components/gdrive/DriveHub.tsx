@@ -169,6 +169,8 @@ export function DriveHub() {
   useDirChanges("__gdrive__", () => void load(), 400);
 
   const [refreshingQuotaId, setRefreshingQuotaId] = useState<string | null>(null);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+
   const refreshAccountQuota = async (acc: DriveAccountCard) => {
     setRefreshingQuotaId(acc.id);
     try {
@@ -184,6 +186,30 @@ export function DriveHub() {
       toast.error("Network error refreshing Drive storage");
     } finally {
       setRefreshingQuotaId(null);
+    }
+  };
+
+  const refreshAllQuotas = async () => {
+    setRefreshingAll(true);
+    try {
+      const res = await fetch("/api/gdrive/accounts/refresh-all", { method: "POST" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error ?? "Could not refresh Google Drives");
+        return;
+      }
+      await load();
+      if ((d.failed ?? 0) > 0) {
+        toast.error(`Refreshed ${d.refreshed ?? 0}/${d.total ?? 0} Google Drive(s) (${d.failed} failed)`);
+      } else if ((d.total ?? 0) === 0) {
+        toast.info("No connected Google Drives to refresh");
+      } else {
+        toast.success(`Refreshed storage for all ${d.refreshed} connected Google Drive${d.refreshed === 1 ? "" : "s"}`);
+      }
+    } catch {
+      toast.error("Network error refreshing Google Drives");
+    } finally {
+      setRefreshingAll(false);
     }
   };
 
@@ -366,6 +392,18 @@ export function DriveHub() {
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <HelpTriggerButton guideId="gdrive" label="Google Drive help" className="sm:hidden" />
+          {accounts.some((a) => a.status === "CONNECTED" && !a.scopedFolder) && (
+            <button
+              onClick={() => void refreshAllQuotas()}
+              disabled={refreshingAll}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
+              title="Refresh live storage usage across all connected Google Drives"
+              aria-label="Refresh all Google Drives"
+            >
+              <RefreshCw size={14} className={refreshingAll ? "animate-spin" : ""} />
+              <span>{refreshingAll ? "Refreshing…" : "Refresh All"}</span>
+            </button>
+          )}
           {caps.isOwner && (
             <>
               <Link href="/backups" className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border hover:bg-[hsl(var(--accent))]">

@@ -333,11 +333,12 @@ export default function TrashPage() {
           {isOwner && tab !== "loom" && (
             <button
               onClick={() => (tab === "windows" ? void loadWindowsTrash() : void loadHidden())}
-              className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))]"
+              disabled={tab === "windows" ? winLoading : hiddenLoading}
+              className="p-2 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50"
               title="Refresh"
               aria-label="Refresh"
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={(tab === "windows" ? winLoading : hiddenLoading) ? "animate-spin" : ""} />
             </button>
           )}
           {tab === "loom" && items.length > 0 && caps.canDelete && (
