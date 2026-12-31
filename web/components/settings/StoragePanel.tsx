@@ -9,7 +9,7 @@ import { formatBytes } from "@/lib/utils";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
 import { dialogs } from "@/components/ui/Dialog";
-import { useStorageEvents } from "@/lib/client/live";
+import { useStorageEvents, useStorageStatusEvent } from "@/lib/client/live";
 
 interface Disk {
   total: number;
@@ -159,6 +159,7 @@ function AutoParkCard({ onChange }: { onChange: () => void }) {
 
   useEffect(loadAp, []);
   useStorageEvents(loadAp);
+  useStorageStatusEvent(loadAp, 150);
 
   if (!ap) return null;
 
@@ -204,18 +205,23 @@ function AutoParkCard({ onChange }: { onChange: () => void }) {
   };
 
   const missingReason = !ap.hostUnmountConfigured || !ap.hostMountConfigured
-    ? "Requires both LOOM_HOST_UNMOUNT_URL and LOOM_HOST_MOUNT_URL configured for Sentinel."
+    ? "Optional feature — Loom works completely standalone without Sentinel or any webhook. To auto-sleep/wake your SSD and turn off its USB LED automatically, configure LOOM_HOST_UNMOUNT_URL and LOOM_HOST_MOUNT_URL (for example with Sentinel). Without it, use Unmount SSD above to pause Loom before unmounting manually."
     : ap.mountPropagation !== "parent-rslave" && ap.mountPropagation !== "parent-detached"
-      ? `Requires parent-rslave bind mount mode (currently ${ap.mountPropagation}).`
+      ? `Requires parent-rslave bind mount mode (currently ${ap.mountPropagation}). Set LOOM_MEDIA_BIND_SOURCE, LOOM_MEDIA_BIND_TARGET, and LOOM_CONTAINER_MEDIA_ROOT to enable zero-downtime sleep/wake.`
       : null;
 
   return (
     <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
         <div className="space-y-1 text-xs min-w-0">
-          <p className="text-sm font-medium flex items-center gap-2">
+          <p className="text-sm font-medium flex flex-wrap items-center gap-2">
             <Moon size={15} className={ap.isIdleParked ? "text-sky-500" : ap.enabled ? "text-[hsl(var(--primary))]" : "text-[hsl(var(--muted-foreground))]"} />
             Idle SSD Auto-Park &amp; Auto-Wake
+            {!ap.ready && (
+              <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-[hsl(var(--muted))] text-[hsl(var(--muted-foreground))]">
+                Optional
+              </span>
+            )}
           </p>
           <p className="text-[hsl(var(--muted-foreground))]">
             Automatically unmounts and powers down the SSD after inactivity (turning off the USB LED via Sentinel), and wakes it transparently in ~2–6 seconds when you or your family open, upload, or back up a file.
@@ -244,7 +250,7 @@ function AutoParkCard({ onChange }: { onChange: () => void }) {
       </div>
 
       {missingReason && (
-        <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+        <p className="text-[11px] text-[hsl(var(--muted-foreground))] bg-[hsl(var(--muted)/0.5)] border rounded-lg px-3 py-2 leading-relaxed">
           {missingReason}
         </p>
       )}
@@ -538,6 +544,7 @@ export function StoragePanel() {
   };
   useEffect(load, []);
   useStorageEvents(load);
+  useStorageStatusEvent(load, 150);
   if (error) {
     return (
       <div className="max-w-2xl bg-rose-500/10 border border-rose-500/30 rounded-xl p-4 text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">

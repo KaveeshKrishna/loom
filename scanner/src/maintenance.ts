@@ -240,7 +240,13 @@ export async function pruneHistory() {
   if (oldRescans.length) await prisma.scanJob.deleteMany({ where: { id: { in: oldRescans.map((j) => j.id) } } });
   await pruneOldBackupRuns().catch(() => {});
   await prisma.auditLog.deleteMany({ where: { timestamp: { lt: new Date(now - AUDIT_RETENTION_DAYS * DAY) } } });
-  await prisma.notification.deleteMany({ where: { read: true, createdAt: { lt: new Date(now - 30 * DAY) } } });
+  const readCutoff = new Date(now - DAY);
+  await prisma.notification.deleteMany({
+    where: {
+      read: true,
+      OR: [{ readAt: { lt: readCutoff } }, { readAt: null, createdAt: { lt: readCutoff } }],
+    },
+  });
   // App pairing requests are valid for minutes (web/lib/devices.ts).
   await prisma.devicePairing.deleteMany({ where: { expiresAt: { lt: new Date(now - 3_600_000) } } });
   // Google Drive OAuth states & expired/cancelled resumable upload sessions

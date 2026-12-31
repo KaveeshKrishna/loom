@@ -44,6 +44,7 @@ import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
 import { HelpTriggerButton } from "@/components/help/HelpGuide";
 import { BackupMap } from "./BackupMap";
 import { RedundancyEstimator } from "./RedundancyEstimator";
+import { useStorageStatusEvent } from "@/lib/client/live";
 
 interface HealthSummary {
   connectedAccounts: number;
@@ -480,6 +481,8 @@ interface SnapshotImpact {
       setLoading(false);
     }
   }, []);
+
+  useStorageStatusEvent(() => void load(), 250);
 
   useEffect(() => {
     void load();

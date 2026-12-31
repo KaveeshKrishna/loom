@@ -235,6 +235,28 @@ export function useDirChanges(dir: string | null, onChange: (nodeIds: string[]) 
   }, [dir, debounceMs, maxWaitMs]);
 }
 
+/** Called (debounced) when storage mount/maintenance/sleep state changes (`__storage__`). */
+export function useStorageStatusEvent(onChange: () => void, debounceMs = 150) {
+  const cb = useRef(onChange);
+  cb.current = onChange;
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const l: Listener = (dirs) => {
+      if (!dirs.includes("__storage__") && !dirs.includes("*")) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        cb.current();
+      }, debounceMs);
+    };
+    listeners.add(l);
+    return () => {
+      listeners.delete(l);
+      if (timer) clearTimeout(timer);
+    };
+  }, [debounceMs]);
+}
+
 /** Called (debounced) when SSD/library usage may have changed (uploads, deletes, trash/system-file cleanups). */
 export function useStorageEvents(onChange: () => void, debounceMs = 1500, maxWaitMs = 5000) {
   const cb = useRef(onChange);

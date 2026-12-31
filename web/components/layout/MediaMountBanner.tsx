@@ -5,9 +5,10 @@
  * unmounted/empty or when Storage Maintenance ("Safe to Unmount") is enabled.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, Moon, ShieldAlert } from "lucide-react";
+import { useStorageStatusEvent } from "@/lib/client/live";
 
 interface MountBannerState {
   mediaMountWarning: boolean;
@@ -19,13 +20,15 @@ interface MountBannerState {
 
 export function MediaMountBanner({ isOwner }: { isOwner: boolean }) {
   const [state, setState] = useState<MountBannerState | null>(null);
+  const seqRef = useRef(0);
 
   const check = useCallback(() => {
     if (!isOwner) return;
+    const seq = ++seqRef.current;
     fetch("/api/storage/mount-status", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d) {
+        if (d && seq === seqRef.current) {
           setState({
             mediaMountWarning: Boolean(d.mediaMountWarning),
             warningReason: d.warningReason ?? null,
@@ -37,6 +40,8 @@ export function MediaMountBanner({ isOwner }: { isOwner: boolean }) {
       })
       .catch(() => {});
   }, [isOwner]);
+
+  useStorageStatusEvent(check, 150);
 
   useEffect(() => {
     if (!isOwner) return;

@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
-import { Search, Grid3X3, List, Menu, SunMedium, Moon, Monitor, LogOut, ChevronDown, Globe, FolderSearch, X, Bell, CheckCircle2, AlertCircle, MonitorSmartphone, ArrowDownUp, SlidersHorizontal, HelpCircle } from "lucide-react";
+import { Search, Grid3X3, List, Menu, SunMedium, Moon, Monitor, LogOut, ChevronDown, Globe, FolderSearch, X, Bell, CheckCircle2, AlertCircle, MonitorSmartphone, ArrowDownUp, SlidersHorizontal, HelpCircle, Trash2 } from "lucide-react";
 import { HelpGuideDialog } from "@/components/help/HelpGuide";
 import { cn, truncateName } from "@/lib/utils";
 import { signOut } from "@/lib/auth-client";
@@ -128,7 +128,7 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
 
   const fetchNotifications = useCallback(async () => {
     try {
-      const res = await fetch("/api/notifications");
+      const res = await fetch("/api/notifications", { cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         setNotifications(data);
@@ -159,17 +159,36 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(id ? { notificationId: id } : { dismissAll: true })
       });
+      const now = new Date();
       if (id) {
-        setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
+        setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true, readAt: n.readAt ?? now } : n));
       } else {
-        setNotifications(prev => prev.map(n => ({ ...n, read: true })));
+        setNotifications(prev => prev.map(n => ({ ...n, read: true, readAt: n.readAt ?? now })));
       }
     } catch (e) {
       console.error("Failed to dismiss notifications", e);
     }
   };
 
+  const clearNotifications = async (opts: { id?: string; scope?: "read" | "all" }) => {
+    try {
+      const qs = opts.id ? `id=${encodeURIComponent(opts.id)}` : `scope=${opts.scope ?? "read"}`;
+      const res = await fetch(`/api/notifications?${qs}`, { method: "DELETE" });
+      if (!res.ok) return;
+      if (opts.id) {
+        setNotifications(prev => prev.filter(n => n.id !== opts.id));
+      } else if (opts.scope === "all") {
+        setNotifications([]);
+      } else {
+        setNotifications(prev => prev.filter(n => !n.read));
+      }
+    } catch (e) {
+      console.error("Failed to clear notifications", e);
+    }
+  };
+
   const unreadCount = notifications.filter(n => !n.read).length;
+  const readCount = notifications.filter(n => n.read).length;
 
   useEffect(() => {
     function handle(e: MouseEvent) {
@@ -408,17 +427,36 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
           </button>
 
           {notificationsOpen && (
-            <div className="absolute right-0 top-full mt-1.5 w-80 bg-[hsl(var(--card))] border rounded-xl shadow-lg py-2 animate-in-slide-up z-50 overflow-hidden flex flex-col max-h-[400px]">
-              <div className="px-4 py-2 border-b flex items-center justify-between shrink-0">
-                <p className="font-medium text-sm">Notifications</p>
-                {unreadCount > 0 && (
-                  <button 
-                    onClick={() => dismissNotification()}
-                    className="text-xs text-[hsl(var(--primary))] hover:underline"
-                  >
-                    Mark all as read
-                  </button>
-                )}
+            <div className="absolute right-0 top-full mt-1.5 w-[min(22rem,calc(100vw-2rem))] sm:w-96 bg-[hsl(var(--card))] border rounded-xl shadow-lg py-2 animate-in-slide-up z-50 overflow-hidden flex flex-col max-h-[420px]">
+              <div className="px-4 py-2 border-b flex items-center justify-between gap-2 shrink-0">
+                <p className="font-medium text-sm shrink-0">Notifications</p>
+                <div className="flex items-center gap-2.5 text-xs whitespace-nowrap">
+                  {unreadCount > 0 && (
+                    <button
+                      onClick={() => dismissNotification()}
+                      className="text-[hsl(var(--primary))] hover:underline"
+                    >
+                      Mark all read
+                    </button>
+                  )}
+                  {readCount > 0 && (
+                    <button
+                      onClick={() => clearNotifications({ scope: "read" })}
+                      className="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] hover:underline"
+                    >
+                      Clear read
+                    </button>
+                  )}
+                  {unreadCount > 0 && (
+                    <button
+                      onClick={() => clearNotifications({ scope: "all" })}
+                      className="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))] hover:underline"
+                      title="Delete all notifications"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="overflow-y-auto overflow-x-hidden p-2 flex-1 no-scrollbar flex flex-col gap-1">
                 {notifications.length === 0 ? (
@@ -450,19 +488,33 @@ export function TopBar({ onMenuToggle, userName }: TopBarProps) {
                           {new Date(notification.createdAt).toLocaleString()}
                         </p>
                       </div>
-                      {!notification.read && (
+                      <div className="absolute right-2 top-2 flex items-center gap-0.5 can-hover:opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        {!notification.read && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); dismissNotification(notification.id); }}
+                            className="p-1 rounded-md hover:bg-[hsl(var(--background))]"
+                            title="Mark as read"
+                          >
+                            <X size={14} className="text-[hsl(var(--muted-foreground))]" />
+                          </button>
+                        )}
                         <button
-                          onClick={(e) => { e.stopPropagation(); dismissNotification(notification.id); }}
-                          className="absolute right-2 top-2 p-1 rounded-md can-hover:opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-[hsl(var(--background))] transition-opacity"
-                          title="Mark as read"
+                          onClick={(e) => { e.stopPropagation(); clearNotifications({ id: notification.id }); }}
+                          className="p-1 rounded-md hover:bg-[hsl(var(--background))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]"
+                          title="Delete notification"
                         >
-                          <X size={14} className="text-[hsl(var(--muted-foreground))]" />
+                          <Trash2 size={13} />
                         </button>
-                      )}
+                      </div>
                     </div>
                   ))
                 )}
               </div>
+              {readCount > 0 && (
+                <div className="px-4 py-1.5 border-t text-[10px] text-[hsl(var(--muted-foreground))] shrink-0">
+                  Read notifications auto-clear 24h after being read.
+                </div>
+              )}
             </div>
           )}
         </div>
