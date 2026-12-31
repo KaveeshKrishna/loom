@@ -136,7 +136,7 @@ export class UserScope {
   async ensureHomeRootExists(): Promise<void> {
     if (!this.homeRootPath) return;
     try {
-      await resolveMediaPath(this.homeRootPath, true);
+      await resolveMediaPath(this.homeRootPath, true, { touchActivity: false });
     } catch {
       throw notFound("Your workspace folder was not found. Contact the server owner.");
     }

@@ -27,18 +27,40 @@ const DRAIN_POLL_MS = 1_000;
 
 export const POST = route(async () => {
   const owner = await requireOwner();
+  const before = await getStorageMountStatus({ includeWriters: true });
   const { pausedRunsCount } = await enterStorageMaintenance({
     scope: "storage",
     reason: "Owner UI unmount",
+    source: "manual",
   });
 
   await prisma.auditLog.create({
     data: {
       userId: owner.id,
       action: "STORAGE_MAINTENANCE_ON",
-      details: { source: "owner-unmount", scope: "storage", pausedRunsCount },
+      details: {
+        source: "owner-unmount",
+        scope: "storage",
+        pausedRunsCount,
+        convertedFromIdlePark: before.isIdleParked,
+      },
     },
   });
+
+  // If the SSD was already detached by idle auto-park, flipping source to "manual"
+  // is all that's needed to disable auto-wake for physical unplugging.
+  if (before.isIdleParked && before.mediaMountWarning) {
+    const after = await getStorageMountStatus({ includeWriters: true });
+    void publish({ type: "changed", dirs: ["__storage__"] });
+    return NextResponse.json({
+      ok: true,
+      prepared: true,
+      unmounted: true,
+      hostHookConfigured: getHostHookConfig().unmountConfigured,
+      message: "Switched from power-save sleep to manual unmount — auto-wake is now disabled. You can unplug the SSD safely.",
+      status: after,
+    });
+  }
 
   let status = await getStorageMountStatus({ includeWriters: true });
   const deadline = Date.now() + DRAIN_TIMEOUT_MS;

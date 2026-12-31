@@ -20,6 +20,7 @@ import { UNFINISHED } from "./uploads";
 const MAINT_KEY = "storage_maintenance";
 const MAINT_REASON_KEY = "maintenance_reason";
 const MAINT_SCOPE_KEY = "maintenance_scope";
+const MAINT_SOURCE_KEY = "maintenance_source";
 const MAINT_PAUSED_RUNS_KEY = "maintenance_paused_runs";
 const SCANNER_OPS_KEY = "scanner_active_ops";
 const LAST_DEV_KEY = "media_last_st_dev";
@@ -169,6 +170,8 @@ export interface StorageMountStatus {
   maintenanceMode: boolean;
   maintenanceReason: string | null;
   maintenanceScope: "storage" | "service" | null;
+  maintenanceSource: "idle-park" | "manual" | "sentinel" | null;
+  isIdleParked: boolean;
   maintenancePausedRuns: number;
   deviceId: string | null;
   deviceMajorMinor: string | null;
@@ -221,6 +224,8 @@ export async function setStorageMaintenanceMode(enabled: boolean): Promise<void>
 }
 
 export async function assertMediaWriteAllowed(): Promise<void> {
+  const { ensureMediaAwake } = await import("./ssd-autopark");
+  await ensureMediaAwake({ reason: "media-write" });
   if (await isStorageMaintenanceMode()) {
     throw new HttpError(503, "Storage maintenance mode is active (Safe to Unmount). Try again after maintenance ends.");
   }
@@ -230,7 +235,9 @@ export async function assertMediaWriteAllowed(): Promise<void> {
   }
 }
 
-export async function getStorageMountStatus(opts: { includeWriters?: boolean } = {}): Promise<StorageMountStatus> {
+export async function getStorageMountStatus(
+  opts: { includeWriters?: boolean; suppressRenumberNotify?: boolean } = {}
+): Promise<StorageMountStatus> {
   const includeWriters = opts.includeWriters !== false;
   let mounted = true;
   let entryCount = 0;
@@ -257,6 +264,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
             MAINT_KEY,
             MAINT_REASON_KEY,
             MAINT_SCOPE_KEY,
+            MAINT_SOURCE_KEY,
             MAINT_PAUSED_RUNS_KEY,
             SCANNER_OPS_KEY,
             LAST_DEV_KEY,
@@ -277,6 +285,9 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
   const rawScope = statusMap.get(MAINT_SCOPE_KEY);
   const maintenanceScope: "storage" | "service" | null =
     rawScope === "service" || rawScope === "storage" ? rawScope : null;
+  const rawSource = statusMap.get(MAINT_SOURCE_KEY);
+  const maintenanceSource: "idle-park" | "manual" | "sentinel" | null =
+    rawSource === "idle-park" || rawSource === "manual" || rawSource === "sentinel" ? rawSource : null;
   let maintenancePausedRuns = 0;
   try {
     const parsed = JSON.parse(statusMap.get(MAINT_PAUSED_RUNS_KEY) ?? "[]");
@@ -341,7 +352,9 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
             },
           })
           .catch(() => {});
-        const owners = await prisma.user.findMany({ where: { role: "OWNER" }, select: { id: true } }).catch(() => []);
+        const owners = opts.suppressRenumberNotify
+          ? []
+          : await prisma.user.findMany({ where: { role: "OWNER" }, select: { id: true } }).catch(() => []);
         if (owners.length > 0) {
           await prisma.notification
             .createMany({
@@ -474,6 +487,8 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     maintenanceMode,
     maintenanceReason: maintenanceMode ? maintenanceReason : null,
     maintenanceScope: maintenanceMode ? maintenanceScope : null,
+    maintenanceSource: maintenanceMode ? maintenanceSource : null,
+    isIdleParked: maintenanceMode && maintenanceSource === "idle-park",
     maintenancePausedRuns,
     deviceId,
     deviceMajorMinor: mountInfo.deviceMajorMinor,
@@ -593,10 +608,14 @@ export function getHostHookConfig(): {
 export async function enterStorageMaintenance(opts: {
   scope: "storage" | "service";
   reason: string | null;
+  source?: "idle-park" | "manual" | "sentinel";
 }): Promise<{ pausedRunsCount: number }> {
   await setStorageMaintenanceMode(true);
   await upsertStatus(MAINT_SCOPE_KEY, opts.scope);
   await upsertStatus(MAINT_REASON_KEY, opts.reason ?? "");
+  await upsertStatus(MAINT_SOURCE_KEY, opts.source ?? "manual");
+  const { invalidateAutoParkCache } = await import("./ssd-autopark");
+  invalidateAutoParkCache();
 
   let pausedRunsCount = 0;
   const running = await prisma.backupRun.findMany({
@@ -636,6 +655,9 @@ export async function exitStorageMaintenance(opts: { resumePaused?: boolean } = 
   await setStorageMaintenanceMode(false);
   await upsertStatus(MAINT_REASON_KEY, "");
   await upsertStatus(MAINT_SCOPE_KEY, "");
+  await upsertStatus(MAINT_SOURCE_KEY, "");
+  const { invalidateAutoParkCache } = await import("./ssd-autopark");
+  invalidateAutoParkCache();
 
   const shouldResume = opts.resumePaused !== false;
   let resumedRunsCount = 0;

@@ -32,6 +32,7 @@ import {
   X,
   Download,
   Laptop,
+  Moon,
 } from "lucide-react";
 import { cn, formatBytes, formatDurationMs } from "@/lib/utils";
 import { useNav } from "@/components/layout/TopBarContext";
@@ -66,6 +67,7 @@ interface HealthSummary {
   mediaMountWarning?: boolean;
   warningReason?: string | null;
   maintenanceMode?: boolean;
+  isIdleParked?: boolean;
 }
 
 interface DriveAccountOpt {
@@ -1395,7 +1397,16 @@ interface SnapshotImpact {
         </div>
       )}
 
-      {health?.mediaMountWarning && (
+      {health?.isIdleParked ? (
+        <div className="bg-sky-500/10 border border-sky-500/25 rounded-xl p-4 text-xs text-sky-800 dark:text-sky-300 flex items-start gap-2.5">
+          <Moon size={16} className="shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">SSD is in power-save sleep (idle auto-park)</p>
+            <p>The drive wakes automatically when a backup runs or when someone opens a file. Click <strong>Unmount SSD</strong> in Storage settings before physically unplugging it.</p>
+            <Link href="/settings?tab=storage" className="inline-flex items-center gap-1 underline font-medium">Open Storage Safety →</Link>
+          </div>
+        </div>
+      ) : health?.mediaMountWarning ? (
         <div className="bg-rose-500/12 border border-rose-500/30 rounded-xl p-4 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
           <div className="space-y-1">
@@ -1404,7 +1415,7 @@ interface SnapshotImpact {
             <Link href="/settings?tab=storage" className="inline-flex items-center gap-1 underline font-medium">Open Storage Safety →</Link>
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* Tabs */}
       <div className="flex items-center gap-1 border-b overflow-x-auto no-scrollbar">

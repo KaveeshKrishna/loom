@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { HardDrive, Loader2, ShieldAlert, CheckCircle2, AlertTriangle } from "lucide-react";
+import { HardDrive, Loader2, Moon, ShieldAlert, CheckCircle2, AlertTriangle, Sun } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { api } from "@/lib/client/api";
 import { toast } from "@/components/ui/Toaster";
@@ -23,6 +23,8 @@ interface MountStatus {
   entryCount: number;
   indexedFileCount: number;
   maintenanceMode: boolean;
+  maintenanceSource?: "idle-park" | "manual" | "sentinel" | null;
+  isIdleParked?: boolean;
   deviceChanged?: boolean;
   hostUnmountConfigured?: boolean;
   hostMountConfigured?: boolean;
@@ -115,15 +117,232 @@ function UnfinishedUploads({ info, onChange }: { info: { count: number; bytes: s
   );
 }
 
+interface AutoParkStatus {
+  enabled: boolean;
+  idleHours: number;
+  lastMediaAccessAt: string | null;
+  failCount: number;
+  lastFailAt: string | null;
+  ready: boolean;
+  hostUnmountConfigured: boolean;
+  hostMountConfigured: boolean;
+  mountPropagation: string;
+  isIdleParked: boolean;
+}
+
+const AUTOPARK_PRESETS = [6, 7, 12, 24];
+
+function formatRelativeTime(iso: string | null): string {
+  if (!iso) return "Not recorded yet";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "Unknown";
+  const diffMin = Math.floor((Date.now() - ms) / 60_000);
+  if (diffMin < 1) return "Just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffH = Math.floor(diffMin / 60);
+  if (diffH < 48) return `${diffH}h ${diffMin % 60}m ago`;
+  return new Date(ms).toLocaleString();
+}
+
+function AutoParkCard({ onChange }: { onChange: () => void }) {
+  const [ap, setAp] = useState<AutoParkStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadAp = () => {
+    fetch("/api/storage/autopark", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setAp(d as AutoParkStatus);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(loadAp, []);
+  useStorageEvents(loadAp);
+
+  if (!ap) return null;
+
+  const update = async (patch: { enabled?: boolean; idleHours?: number }) => {
+    setBusy(true);
+    try {
+      await api("/api/storage/autopark", { method: "PATCH", json: patch });
+      loadAp();
+      onChange();
+      if (patch.enabled === true) toast.success("Idle SSD Auto-Park enabled");
+      else if (patch.enabled === false) toast.success("Idle SSD Auto-Park disabled");
+      else if (patch.idleHours) toast.success(`Auto-park idle window set to ${patch.idleHours}h`);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runAction = async (action: "sleep_now" | "wake_now") => {
+    if (action === "sleep_now") {
+      const ok = await dialogs.confirm({
+        title: "Put SSD to power-save sleep now?",
+        message: "Loom will drain active jobs and ask Sentinel to unmount & power down the SSD. It will wake automatically when anyone opens, downloads, or uploads a file (or when a backup runs).",
+        confirmLabel: "Sleep SSD",
+      });
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      const r = await api<{ message?: string }>("/api/storage/autopark", { method: "POST", json: { action } });
+      toast.success(r.message ?? (action === "sleep_now" ? "SSD is sleeping" : "SSD is awake"));
+      window.dispatchEvent(new Event("loom-refresh"));
+      loadAp();
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+      loadAp();
+      onChange();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const missingReason = !ap.hostUnmountConfigured || !ap.hostMountConfigured
+    ? "Requires both LOOM_HOST_UNMOUNT_URL and LOOM_HOST_MOUNT_URL configured for Sentinel."
+    : ap.mountPropagation !== "parent-rslave" && ap.mountPropagation !== "parent-detached"
+      ? `Requires parent-rslave bind mount mode (currently ${ap.mountPropagation}).`
+      : null;
+
+  return (
+    <div className="bg-[hsl(var(--card))] border rounded-xl p-4 space-y-3">
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+        <div className="space-y-1 text-xs min-w-0">
+          <p className="text-sm font-medium flex items-center gap-2">
+            <Moon size={15} className={ap.isIdleParked ? "text-sky-500" : ap.enabled ? "text-[hsl(var(--primary))]" : "text-[hsl(var(--muted-foreground))]"} />
+            Idle SSD Auto-Park &amp; Auto-Wake
+          </p>
+          <p className="text-[hsl(var(--muted-foreground))]">
+            Automatically unmounts and powers down the SSD after inactivity (turning off the USB LED via Sentinel), and wakes it transparently in ~2–6 seconds when you or your family open, upload, or back up a file.
+          </p>
+          <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+            Manual <strong>Unmount SSD</strong> never auto-wakes — always click it before physically unplugging the drive.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={ap.enabled}
+          aria-label="Enable Idle SSD Auto-Park"
+          disabled={busy || (!ap.enabled && !ap.ready)}
+          onClick={() => void update({ enabled: !ap.enabled })}
+          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+            ap.enabled ? "bg-[hsl(var(--primary))] border-[hsl(var(--primary))]" : "bg-[hsl(var(--muted))] border-[hsl(var(--border))]"
+          }`}
+        >
+          <span
+            className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+              ap.enabled ? "translate-x-5" : "translate-x-1"
+            }`}
+          />
+        </button>
+      </div>
+
+      {missingReason && (
+        <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+          {missingReason}
+        </p>
+      )}
+
+      {ap.failCount > 0 && ap.lastFailAt && (
+        <p className="text-[11px] text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3 py-2">
+          Last auto-park attempt failed ({ap.failCount}×, most recent {formatRelativeTime(ap.lastFailAt)}). Loom backed off automatically and kept the SSD awake.
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-[hsl(var(--muted-foreground))] mr-1">Sleep after:</span>
+          {AUTOPARK_PRESETS.map((hrs) => {
+            const active = ap.idleHours === hrs;
+            return (
+              <button
+                key={hrs}
+                type="button"
+                disabled={busy}
+                onClick={() => void update({ idleHours: hrs })}
+                className={`text-xs px-2.5 py-1 rounded-md border transition-colors disabled:opacity-50 ${
+                  active
+                    ? "bg-[hsl(var(--primary))] text-white border-[hsl(var(--primary))]"
+                    : "hover:bg-[hsl(var(--accent))]"
+                }`}
+              >
+                {hrs}h
+              </button>
+            );
+          })}
+          {!AUTOPARK_PRESETS.includes(ap.idleHours) && (
+            <span className="text-xs px-2 py-1 rounded-md bg-[hsl(var(--muted))] font-medium">{ap.idleHours}h</span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] text-[hsl(var(--muted-foreground))]">
+            Last activity: {formatRelativeTime(ap.lastMediaAccessAt)}
+          </span>
+          {ap.isIdleParked ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction("wake_now")}
+              className="text-xs font-medium px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+            >
+              <Sun size={13} /> {busy ? "Waking…" : "Wake now"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busy || !ap.ready}
+              onClick={() => void runAction("sleep_now")}
+              className="text-xs font-medium px-3 py-1.5 rounded-lg border hover:bg-[hsl(var(--accent))] disabled:opacity-50 inline-flex items-center gap-1.5"
+            >
+              <Moon size={13} /> {busy ? "Sleeping…" : "Sleep now"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
 
+  const wakeFromSleep = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ message?: string }>("/api/storage/autopark", {
+        method: "POST",
+        json: { action: "wake_now" },
+      });
+      toast.success(r.message ?? "SSD is awake and ready");
+      window.dispatchEvent(new Event("loom-refresh"));
+      onChange();
+    } catch (e) {
+      toast.error((e as Error).message);
+      onChange();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const unmountSsd = async () => {
     const ok = await dialogs.confirm({
-      title: ms.hostUnmountConfigured ? "Unmount external SSD now?" : "Pause Loom and prepare SSD for unmount?",
-      message: ms.hostUnmountConfigured
-        ? "Loom will block new SSD writes, pause running backups/rescans, wait for active writers to finish, and ask your host manager (Sentinel) to sync and physically unmount the SSD."
-        : "Loom will block new SSD writes, pause running backups/rescans, and wait for active writers to finish. (To perform the physical unmount directly from this button, configure LOOM_HOST_UNMOUNT_URL in .env for Sentinel.)",
+      title: ms.isIdleParked
+        ? "Switch to manual unmount for unplugging?"
+        : ms.hostUnmountConfigured
+          ? "Unmount external SSD now?"
+          : "Pause Loom and prepare SSD for unmount?",
+      message: ms.isIdleParked
+        ? "The SSD is already unmounted in power-save sleep. Switching to manual unmount disables auto-wake so it stays off until you explicitly remount it."
+        : ms.hostUnmountConfigured
+          ? "Loom will block new SSD writes, pause running backups/rescans, wait for active writers to finish, and ask your host manager (Sentinel) to sync and physically unmount the SSD."
+          : "Loom will block new SSD writes, pause running backups/rescans, and wait for active writers to finish. (To perform the physical unmount directly from this button, configure LOOM_HOST_UNMOUNT_URL in .env for Sentinel.)",
       confirmLabel: "Unmount SSD",
       danger: true,
     });
@@ -196,7 +415,15 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
   };
   return (
     <div className="space-y-3">
-      {ms.mediaMountWarning && (
+      {ms.isIdleParked ? (
+        <div className="bg-sky-500/10 border border-sky-500/25 rounded-xl p-4 text-xs text-sky-800 dark:text-sky-300 flex items-start gap-2.5">
+          <Moon size={16} className="shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">SSD is in power-save sleep (idle auto-park)</p>
+            <p>The drive is safely unmounted and powered down, and wakes automatically in ~2–6 seconds when anyone opens, downloads, or uploads a file. Click <strong>Unmount SSD</strong> below before physically unplugging it.</p>
+          </div>
+        </div>
+      ) : ms.mediaMountWarning ? (
         <div className="bg-rose-500/12 border border-rose-500/30 rounded-xl p-4 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2.5">
           <AlertTriangle size={16} className="shrink-0 mt-0.5" />
           <div className="space-y-1">
@@ -205,7 +432,7 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
             <p><Link href="/backups" className="underline font-medium">View Backups</Link> · Scheduled backups remain paused until the drive is remounted.</p>
           </div>
         </div>
-      )}
+      ) : null}
       {ms.deviceChanged && !ms.mediaMountWarning && (
         <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 text-xs text-amber-800 dark:text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <span>The media mount device ID changed since the last check (normal after a reboot when Linux renumbers USB drives like <code>/dev/sdb1</code> ↔ <code>/dev/sda1</code>, or after unplug/replug). If this is the same SSD and your files look healthy, click Acknowledge.</span>
@@ -217,11 +444,13 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
       <div className="bg-[hsl(var(--card))] border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-1 text-xs">
           <p className="text-sm font-medium flex items-center gap-2">
-            {ms.mediaMountWarning ? <ShieldAlert size={15} className="text-rose-500" /> : ms.safeToUnmount ? <CheckCircle2 size={15} className="text-emerald-500" /> : <ShieldAlert size={15} className="text-amber-500" />}
+            {ms.isIdleParked ? <Moon size={15} className="text-sky-500" /> : ms.mediaMountWarning ? <ShieldAlert size={15} className="text-rose-500" /> : ms.safeToUnmount ? <CheckCircle2 size={15} className="text-emerald-500" /> : <ShieldAlert size={15} className="text-amber-500" />}
             External SSD Mount &amp; Safety
           </p>
           <p className="text-[hsl(var(--muted-foreground))]">
-            {ms.mediaMountWarning
+            {ms.isIdleParked
+              ? "Sleeping — auto-wake is ON for normal browsing, uploads, and scheduled backups."
+              : ms.mediaMountWarning
               ? "SSD is unmounted/detached. Loom stays online for Google Drive, Backups & Settings while blocking SSD writes."
               : ms.maintenanceMode
                 ? ms.safeToUnmount
@@ -238,7 +467,24 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
-          {ms.mediaMountWarning && ms.hostMountConfigured ? (
+          {ms.isIdleParked ? (
+            <>
+              <button
+                disabled={busy}
+                onClick={wakeFromSleep}
+                className="text-xs font-medium px-3.5 py-2 rounded-lg bg-sky-600 text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {busy ? "Waking…" : "Wake SSD"}
+              </button>
+              <button
+                disabled={busy}
+                onClick={unmountSsd}
+                className="text-xs font-medium px-3.5 py-2 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+              >
+                {busy ? "Updating…" : "Unmount SSD"}
+              </button>
+            </>
+          ) : ms.mediaMountWarning && ms.hostMountConfigured ? (
             <button
               disabled={busy}
               onClick={remountSsd}
@@ -312,6 +558,7 @@ export function StoragePanel() {
       <DiskCard title="Media drive" disk={s.media} note="your files (LOOM_MEDIA_PATH)" />
       <DiskCard title="Cache drive" disk={s.cache} note="thumbnails, previews and converted video (LOOM_CACHE_PATH)" />
       {s.mountStatus && <MaintenanceCard ms={s.mountStatus} onChange={load} />}
+      {s.mountStatus && <AutoParkCard onChange={load} />}
       {s.unfinishedUploads && <UnfinishedUploads info={s.unfinishedUploads} onChange={load} />}
       {entries.length > 0 && (
         <div className="bg-[hsl(var(--card))] border rounded-xl p-4">

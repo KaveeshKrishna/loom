@@ -11,6 +11,7 @@ import { route, requireOwner, readJson, badRequest, notFound, toJson } from "@/l
 import { MEDIA_ROOT } from "@/lib/path-security";
 import { matchesExclude } from "@/lib/backup/policy";
 import { getStorageMountStatus } from "@/lib/storage-health";
+import { ensureMediaAwake } from "@/lib/ssd-autopark";
 
 export const dynamic = "force-dynamic";
 
@@ -166,6 +167,7 @@ export const POST = route(async (req) => {
     ? body.excludePatterns.filter((x): x is string => typeof x === "string")
     : [".LoomTrash/**", ".tmp-upload/**", "**/.loom-tmp-*"];
 
+  await ensureMediaAwake({ reason: "backup-preview" });
   const mountStatus = await getStorageMountStatus({ includeWriters: false });
   if (mountStatus.mediaMountWarning) {
     return NextResponse.json(

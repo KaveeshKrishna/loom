@@ -6,5 +6,7 @@ export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     const { recoverOnStartup } = await import("./lib/recovery");
     await recoverOnStartup().catch((err) => console.error("[recovery] failed:", err));
+    const { startAutoParkScheduler } = await import("./lib/ssd-autopark");
+    startAutoParkScheduler();
   }
 }

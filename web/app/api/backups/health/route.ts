@@ -116,6 +116,7 @@ export const GET = route(async () => {
         mediaMountWarning: mountStatus.mediaMountWarning,
         warningReason: mountStatus.warningReason,
         maintenanceMode: mountStatus.maintenanceMode,
+        isIdleParked: mountStatus.isIdleParked,
       },
     })
   );

@@ -39,7 +39,7 @@ export async function parseHomeRootPath(raw: unknown): Promise<string | null> {
   const norm = normalizeRelPath(raw);
   if (!norm) return null;
   norm.split("/").forEach(validateName);
-  const abs = await resolveMediaPath(norm, true).catch(() => {
+  const abs = await resolveMediaPath(norm, true, { touchActivity: false }).catch(() => {
     throw badRequest(`Workspace folder "${norm}" does not exist on disk`);
   });
   const st = await fs.lstat(abs).catch(() => null);

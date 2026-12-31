@@ -85,7 +85,11 @@ export const POST = route(async (req) => {
   let resumedRunsCount = 0;
 
   if (body.enabled) {
-    const res = await enterStorageMaintenance({ scope, reason });
+    const res = await enterStorageMaintenance({
+      scope,
+      reason,
+      source: viaToken ? "sentinel" : "manual",
+    });
     pausedRunsCount = res.pausedRunsCount;
   } else {
     const res = await exitStorageMaintenance({ resumePaused: body.resumePaused !== false });

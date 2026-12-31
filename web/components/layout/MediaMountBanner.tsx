@@ -7,12 +7,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { AlertTriangle, Moon, ShieldAlert } from "lucide-react";
 
 interface MountBannerState {
   mediaMountWarning: boolean;
   warningReason: string | null;
   maintenanceMode: boolean;
+  isIdleParked: boolean;
   safeToUnmount: boolean;
 }
 
@@ -29,6 +30,7 @@ export function MediaMountBanner({ isOwner }: { isOwner: boolean }) {
             mediaMountWarning: Boolean(d.mediaMountWarning),
             warningReason: d.warningReason ?? null,
             maintenanceMode: Boolean(d.maintenanceMode),
+            isIdleParked: Boolean(d.isIdleParked),
             safeToUnmount: Boolean(d.safeToUnmount),
           });
         }
@@ -48,6 +50,18 @@ export function MediaMountBanner({ isOwner }: { isOwner: boolean }) {
   }, [isOwner, check]);
 
   if (!isOwner || !state || (!state.mediaMountWarning && !state.maintenanceMode)) return null;
+
+  if (state.isIdleParked) {
+    return (
+      <div className="bg-sky-500/10 border-b border-sky-500/25 px-4 py-2 text-xs text-sky-800 dark:text-sky-300 flex items-start sm:items-center gap-2 shrink-0">
+        <Moon size={14} className="shrink-0 mt-0.5 sm:mt-0" />
+        <span className="flex-1 min-w-0 leading-snug">
+          SSD is in power-save sleep (idle auto-park) — wakes automatically when someone opens or uploads a file. Click <strong>Unmount SSD</strong> in Storage settings before unplugging physically.
+        </span>
+        <Link href="/settings?tab=storage" className="underline font-medium shrink-0">Storage</Link>
+      </div>
+    );
+  }
 
   if (state.mediaMountWarning) {
     return (

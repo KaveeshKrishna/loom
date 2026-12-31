@@ -19,6 +19,7 @@ import { prisma } from "@/lib/prisma";
 import { route, requireOwner, readJson, badRequest, forbidden, toJson } from "@/lib/http";
 import { MEDIA_ROOT } from "@/lib/path-security";
 import { assertMediaWriteAllowed, getStorageMountStatus } from "@/lib/storage-health";
+import { ensureMediaAwake } from "@/lib/ssd-autopark";
 import { publishChange } from "@/lib/events";
 
 export const dynamic = "force-dynamic";
@@ -399,6 +400,7 @@ async function listHiddenEntries(
 
 export const GET = route(async (req) => {
   await requireOwner();
+  await ensureMediaAwake({ reason: "system-files" });
   const mount = await getStorageMountStatus({ includeWriters: false });
   if (mount.mediaMountWarning) {
     return NextResponse.json(

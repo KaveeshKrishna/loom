@@ -86,7 +86,15 @@ export function isSameOrDescendant(candidate: string, root: string): boolean {
  * refusing anything that escapes via symlinks or lands in Loom's internal
  * folders.
  */
-export async function resolveMediaPath(rel: string, mustExist = false): Promise<string> {
+export async function resolveMediaPath(
+  rel: string,
+  mustExist = false,
+  opts?: { touchActivity?: boolean }
+): Promise<string> {
+  if (opts?.touchActivity !== false) {
+    const { ensureMediaAwake } = await import("./ssd-autopark");
+    await ensureMediaAwake({ reason: "file-access" });
+  }
   const abs = await resolveAndValidate(rel, "media", mustExist);
   assertNotInternalPath(abs);
   return abs;
