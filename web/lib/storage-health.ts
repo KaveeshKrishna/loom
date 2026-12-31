@@ -716,9 +716,19 @@ export async function callHostStorageHook(
     }
     return { ok: true, statusCode: res.status, body };
   } catch (err) {
+    const e = err as Error & { cause?: { code?: string; message?: string; errors?: Array<{ code?: string }> } };
+    let detail = e?.name === "TimeoutError" ? "timed out after 30s" : (e?.message ?? "network error");
+    const code = e?.cause?.code ?? e?.cause?.errors?.find((x) => x?.code)?.code;
+    if (code) detail = `${detail} (${code})`;
+    else if (e?.cause?.message && e.cause.message !== detail) detail = `${detail} (${e.cause.message})`;
+    if (code === "UND_ERR_CONNECT_TIMEOUT" || code === "ETIMEDOUT") {
+      detail = `${detail} — check host firewall allows Docker bridge access to the hook port`;
+    } else if (code === "ECONNREFUSED") {
+      detail = `${detail} — ensure the host hook is listening on 0.0.0.0 or the Docker bridge IP, not only 127.0.0.1`;
+    }
     return {
       ok: false,
-      error: `Could not reach host ${action} hook (${(err as Error)?.message ?? "network error"})`,
+      error: `Could not reach host ${action} hook: ${detail}`,
     };
   }
 }

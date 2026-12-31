@@ -324,6 +324,7 @@ Security rules enforced by Loom:
 - `LOOM_HOST_UNMOUNT_TOKEN` is sent as `Authorization: Bearer <token>` (ignored if shorter than 24 characters).
 - Only interactive **Owner** sessions can call `POST /api/storage/unmount` and `POST /api/storage/mount` (device tokens and `LOOM_MAINTENANCE_TOKEN` are rejected).
 - `compose.yml` maps `host.docker.internal` to the host gateway automatically for `loom-web`.
+- **Host firewall (`ufw` / `iptables`):** On servers with a firewall enabled, Docker bridge traffic to `host.docker.internal:<PORT>` is blocked by default (causing `UND_ERR_CONNECT_TIMEOUT` / `ETIMEDOUT`). Allow your Docker bridge subnet to reach only the hook port — e.g. `sudo ufw allow from 172.16.0.0/12 to any port <PORT> proto tcp` (survives `docker compose down`, while still blocking LAN/public traffic), or narrow further to your specific `loom_default` bridge interface and subnet. Also ensure the webhook listener binds to `0.0.0.0` (or the bridge gateway IP), not only `127.0.0.1`.
 
 ### Sequence when the Owner clicks **Unmount SSD**
 1. Loom enters maintenance mode (`storage_maintenance = true`, pauses all running LoomVault jobs, Drive transfers, and `FULL_RESCAN`s).
