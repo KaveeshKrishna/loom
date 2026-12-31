@@ -49,7 +49,26 @@ let wakeWaiters: (() => void)[] = [];
 let listenClient: pg.Client | null = null;
 let listenReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let activeBackupPromise: Promise<void> | null = null;
+let activeRescanPromise: Promise<void> | null = null;
+const activeProcessPromises = new Set<Promise<void>>();
 const intervals: ReturnType<typeof setInterval>[] = [];
+
+// Live in-memory view of what loom-scanner is actively executing (published to SystemStatus
+// so web's /api/storage/mount-status knows with zero race when backups are truly parked).
+const activeOps = {
+  backupRunId: null as string | null,
+  backupKind: null as string | null,
+  backupPausedAck: false,
+  rescanJobId: null as string | null,
+  processWorkers: 0,
+};
+
+async function publishActiveOps() {
+  await setStatus(
+    "scanner_active_ops",
+    JSON.stringify({ ...activeOps, updatedAt: new Date().toISOString() })
+  ).catch(() => {});
+}
 
 function wakeAll() {
   const w = wakeWaiters;
@@ -105,7 +124,17 @@ async function runJob(job: ClaimedJob) {
   const t0 = Date.now();
   try {
     if (job.type === "FULL_RESCAN") {
-      await runFullRescan(job.id);
+      activeOps.rescanJobId = job.id;
+      await publishActiveOps();
+      const p = runFullRescan(job.id, { isStopping: () => stopping });
+      activeRescanPromise = p;
+      try {
+        await p;
+      } finally {
+        if (activeRescanPromise === p) activeRescanPromise = null;
+        activeOps.rescanJobId = null;
+        await publishActiveOps();
+      }
       log("INFO", `FULL_RESCAN ${job.id} finished in ${Date.now() - t0}ms`);
       return; // runFullRescan records its own outcome
     }
@@ -218,11 +247,18 @@ async function laneWorker(lane: Lane, n: number) {
       }
       if (job) {
         activeProcessWorkers++;
+        activeOps.processWorkers = activeProcessWorkers;
+        await publishActiveOps();
         if (activeProcessWorkers === 1) await setStatus("scanner_status", "processing");
+        const p = runJob(job);
+        activeProcessPromises.add(p);
         try {
-          await runJob(job);
+          await p;
         } finally {
+          activeProcessPromises.delete(p);
           activeProcessWorkers--;
+          activeOps.processWorkers = activeProcessWorkers;
+          await publishActiveOps();
           if (activeProcessWorkers === 0) await setStatus("scanner_status", "idle");
         }
         if (cfg.limits.jobDelayMs > 0) await sleepUntilWoken(cfg.limits.jobDelayMs);
@@ -423,7 +459,10 @@ async function main() {
   await recoverInterruptedBackups();
   await setStatus("scanner_status", "idle");
 
-  const beat = () => setStatus("scanner_heartbeat", new Date().toISOString());
+  const beat = async () => {
+    await setStatus("scanner_heartbeat", new Date().toISOString());
+    await publishActiveOps();
+  };
   await beat();
   intervals.push(setInterval(beat, 30_000));
   intervals.forEach((t) => t.unref());
@@ -448,12 +487,30 @@ async function main() {
       }
       try {
         let ran = false;
-        const p = claimAndRunNextBackup({ isStopping: () => stopping }).then((r) => { ran = r; });
+        const p = claimAndRunNextBackup({
+          isStopping: () => stopping,
+          onBackupClaimed: async (info) => {
+            activeOps.backupRunId = info?.id ?? null;
+            activeOps.backupKind = info?.kind ?? null;
+            activeOps.backupPausedAck = false;
+            await publishActiveOps();
+          },
+          onPauseStateChange: async (paused) => {
+            activeOps.backupPausedAck = paused;
+            await publishActiveOps();
+          },
+        }).then((r) => {
+          ran = r;
+        });
         activeBackupPromise = p;
         try {
           await p;
         } finally {
           if (activeBackupPromise === p) activeBackupPromise = null;
+          activeOps.backupRunId = null;
+          activeOps.backupKind = null;
+          activeOps.backupPausedAck = false;
+          await publishActiveOps();
         }
         if (ran) continue;
       } catch (err) {
@@ -481,12 +538,22 @@ async function shutdown() {
     clearTimeout(listenReconnectTimer);
     listenReconnectTimer = null;
   }
-  if (activeBackupPromise) {
+  const inflight: Promise<unknown>[] = [];
+  if (activeBackupPromise) inflight.push(activeBackupPromise.catch(() => {}));
+  if (activeRescanPromise) inflight.push(activeRescanPromise.catch(() => {}));
+  for (const pp of activeProcessPromises) inflight.push(pp.catch(() => {}));
+  if (inflight.length > 0) {
     await Promise.race([
-      activeBackupPromise.catch(() => {}),
+      Promise.all(inflight),
       new Promise<void>((res) => setTimeout(res, SHUTDOWN_GRACE_MS)),
     ]);
   }
+  activeOps.backupRunId = null;
+  activeOps.backupKind = null;
+  activeOps.backupPausedAck = false;
+  activeOps.rescanJobId = null;
+  activeOps.processWorkers = 0;
+  await publishActiveOps();
   await listenClient?.end().catch(() => {});
   await setStatus("scanner_status", "idle");
   await prisma.$disconnect();

@@ -93,7 +93,7 @@ export async function repairParentPaths(): Promise<void> {
   if (fixed) log("INFO", `Repaired the parent folder of ${fixed} index row(s) written by an older version`);
 }
 
-export async function runFullRescan(jobId: string): Promise<void> {
+export async function runFullRescan(jobId: string, opts?: { isStopping?: () => boolean }): Promise<void> {
   log("INFO", "FULL_RESCAN started", { jobId });
   await repairParentPaths();
   await setStatus("scanner_status", "scanning");
@@ -101,6 +101,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
   const changedDirs = new Set<string>();
   let lastReport = Date.now();
   let cancelled = false;
+  let paused = false;
 
   try {
     // ── Mount sanity check ──
@@ -148,16 +149,28 @@ export async function runFullRescan(jobId: string): Promise<void> {
     };
 
     const checkProgress = async () => {
-      if (Date.now() - lastReport < 2000) return;
+      if (opts?.isStopping?.()) {
+        paused = true;
+        return;
+      }
+      if (Date.now() - lastReport < 1500) return;
       lastReport = Date.now();
-      const job = await prisma.scanJob.findUnique({ where: { id: jobId }, select: { status: true } }).catch(() => null);
+      const [job, maintRow] = await Promise.all([
+        prisma.scanJob.findUnique({ where: { id: jobId }, select: { status: true } }).catch(() => null),
+        prisma.systemStatus.findUnique({ where: { key: "storage_maintenance" } }).catch(() => null),
+      ]);
       if (job?.status === "CANCELLED") cancelled = true;
+      else if (maintRow?.value === "true") paused = true;
       await prisma.scanJob.update({ where: { id: jobId }, data: { processedFiles: stats.filesChecked } }).catch(() => {});
       await flushQueue();
     };
 
     const walk = async (dirRel: string): Promise<void> => {
-      if (cancelled) return;
+      if (cancelled || paused) return;
+      if (opts?.isStopping?.()) {
+        paused = true;
+        return;
+      }
       const dirAbs = dirRel ? join(MEDIA_ROOT, dirRel) : MEDIA_ROOT;
       let entries: Dirent[];
       try {
@@ -257,7 +270,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
           changedDirs.add(dirRel);
           if (isProcessable(entry.name)) queue({ id: node.id, relativePath: rel, sourceVersion: sv });
           await checkProgress();
-          if (cancelled) return;
+          if (cancelled || paused) return;
           continue;
         }
 
@@ -274,7 +287,7 @@ export async function runFullRescan(jobId: string): Promise<void> {
           if (!ci || !thumbOk || !previewOk || !ci.mediaInfo) queue({ id: node.id, relativePath: rel, sourceVersion: sv });
         }
         await checkProgress();
-        if (cancelled) return;
+        if (cancelled || paused) return;
       }
 
       if (newRows.length > 0) {
@@ -302,17 +315,26 @@ export async function runFullRescan(jobId: string): Promise<void> {
 
       await checkProgress();
       for (const sub of subdirs) {
-        if (cancelled) return;
+        if (cancelled || paused) return;
         await walk(sub);
       }
     };
 
     await walk("");
-    if (!cancelled) await flushQueue();
+    if (!cancelled && !paused) await flushQueue();
+    else await flushQueue().catch(() => {});
 
     if (cancelled) {
       log("INFO", `FULL_RESCAN ${jobId} cancelled`, stats);
       await prisma.scanJob.update({ where: { id: jobId }, data: { completedAt: new Date(), processedFiles: stats.filesChecked } });
+      return;
+    }
+
+    if (paused) {
+      log("INFO", `FULL_RESCAN ${jobId} paused cleanly for maintenance/shutdown — will resume automatically`, stats);
+      await prisma.scanJob
+        .updateMany({ where: { id: jobId, status: "RUNNING" }, data: { status: "PENDING", processedFiles: stats.filesChecked } })
+        .catch(() => {});
       return;
     }
 

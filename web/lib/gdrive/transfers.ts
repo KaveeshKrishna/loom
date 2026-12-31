@@ -119,6 +119,43 @@ export function setDriveTransferPaused(id: string, paused: boolean): boolean {
   return true;
 }
 
+/** Pause all currently active (non-paused) Drive transfers and return their IDs. */
+export function pauseAllActiveDriveTransfers(): string[] {
+  const pausedIds: string[] = [];
+  for (const [id, entry] of runningTransfers.entries()) {
+    if (!entry.paused && !entry.ctrl.signal.aborted) {
+      entry.paused = true;
+      pausedIds.push(id);
+    }
+  }
+  return pausedIds;
+}
+
+/** Resume Drive transfers previously paused by maintenance mode. */
+export function resumeDriveTransfers(ids: string[]): number {
+  let resumed = 0;
+  for (const id of ids) {
+    const entry = runningTransfers.get(id);
+    if (entry && entry.paused && !entry.ctrl.signal.aborted) {
+      entry.paused = false;
+      resumed++;
+    }
+  }
+  return resumed;
+}
+
+/** IDs of in-memory Drive transfers that are currently unpaused and executing. */
+export function getRunningDriveTransferStats(): { active: number; paused: number } {
+  let active = 0;
+  let paused = 0;
+  for (const entry of runningTransfers.values()) {
+    if (entry.ctrl.signal.aborted) continue;
+    if (entry.paused) paused++;
+    else active++;
+  }
+  return { active, paused };
+}
+
 async function waitWhilePaused(jobId: string, signal: AbortSignal): Promise<void> {
   while (!signal.aborted && runningTransfers.get(jobId)?.paused) {
     await new Promise((r) => setTimeout(r, 400));

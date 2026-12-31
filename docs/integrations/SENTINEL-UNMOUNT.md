@@ -50,6 +50,9 @@ Authorization: Bearer <LOOM_MAINTENANCE_TOKEN>
   "entryCount": 10,
   "indexedFileCount": 10431,
   "maintenanceMode": false,
+  "maintenanceReason": null,
+  "maintenanceScope": null,
+  "maintenancePausedRuns": 0,
   "deviceId": "2065",
   "deviceChanged": false,
   "activeWriters": {
@@ -57,10 +60,14 @@ Authorization: Bearer <LOOM_MAINTENANCE_TOKEN>
     "copyJobs": 0,
     "driveTransfers": 0,
     "backupRuns": 0,
+    "backupMaintenance": 0,
+    "backupPausedNotAcked": 0,
     "scannerJobs": 0,
     "total": 0
   },
-  "safeToUnmount": false
+  "activeJobs": [],
+  "safeToUnmount": false,
+  "safeToRestart": false
 }
 ```
 
@@ -70,30 +77,38 @@ Authorization: Bearer <LOOM_MAINTENANCE_TOKEN>
 | `mediaMountWarning` | `true` when Loom detects a detached/unmounted or empty media drive |
 | `entryCount` | Top-level entries on `/media` (excluding `.LoomTrash` and `.tmp-upload`) |
 | `indexedFileCount` | Live non-trashed file count in Postgres |
-| `maintenanceMode` | `true` when Loom is blocking new SSD writes (`503`) |
+| `maintenanceMode` | `true` when Loom is blocking new SSD writes (`503`) and pausing background jobs |
+| `maintenanceReason` | Optional human-readable label passed by Sentinel (e.g. `"Container update"`) |
+| `maintenanceScope` | `"storage"` (unmount/disk ops) or `"service"` (restart/update Loom containers) |
+| `maintenancePausedRuns` | Count of LoomVault runs paused automatically by maintenance (auto-resumed on exit) |
 | `deviceId` | String form of `stat("/media").dev` (changes if a different filesystem is mounted) |
 | `deviceChanged` | `true` if `deviceId` changed from the last healthy mount (cleared by Owner in Settings → Storage Safety) |
-| `activeWriters` | Counts of active uploads (updated in last 10 min), copy/move jobs, Drive↔SSD transfers, running `BACKUP`/`RESTORE` runs, and running scanner jobs |
+| `activeWriters.backupRuns` | Active `BACKUP`, `RESTORE`, or `RESTORE_TO_DRIVE` runs |
+| `activeWriters.backupMaintenance` | Active `GC`, `VERIFY`, `SCRUB`, `REPAIR`, `DRAIN`, or `CONVERT` runs |
+| `activeWriters.backupPausedNotAcked` | `1` while a paused run is **still flushing its checkpoint/in-flight chunk** inside `loom-scanner` (race-free guard!) |
+| `activeWriters.scannerJobs` | Active `FULL_RESCAN` or `PROCESS_FILE` jobs |
+| `activeJobs` | Human-readable array of `{ kind, id, label }` explaining exactly what is still running |
 | `safeToUnmount` | **`true` only when `maintenanceMode === true && activeWriters.total === 0`** |
+| `safeToRestart` | **`true` only when `maintenanceMode === true && activeWriters.total === 0`** (also safe to restart/update `loom-web` and `loom-scanner`) |
 
 ---
 
 ### `POST /api/storage/maintenance`
 
-Enables or disables Storage Maintenance mode.
+Enables or disables Storage / Service Maintenance mode.
 
 When `enabled: true`:
-1. Sets `storage_maintenance = "true"` in Postgres (`assertMediaWriteAllowed()` returns HTTP `503` on new uploads, file ops, deletes, restores, and backups).
-2. Cooperatively sets any `RUNNING` `BACKUP` or `RESTORE` runs to `PAUSED` so checkpoints flush cleanly.
-3. Sends `NOTIFY loom_jobs, 'maintenance'` so `loom-scanner` stops claiming new jobs immediately.
-4. Writes an audit log entry (`STORAGE_MAINTENANCE_ON`, `source: "maintenance-token"`).
+1. Sets `storage_maintenance = "true"` in Postgres (`assertMediaWriteAllowed()` returns HTTP `503` on new uploads, file ops, deletes, restores, and backups) and stores optional `scope` + `reason`.
+2. Cooperatively sets **all** `RUNNING` LoomVault runs (`BACKUP`, `RESTORE`, `RESTORE_TO_DRIVE`, `GC`, `VERIFY`, `SCRUB`, `REPAIR`, `DRAIN`, `CONVERT`) to `PAUSED`, recording **only** those newly-paused IDs so any runs manually paused by the Owner stay paused.
+3. Pauses active in-memory Google Drive ↔ SSD transfers inside `loom-web`.
+4. Sends `NOTIFY loom_jobs, 'maintenance'` so `loom-scanner` stops claiming new jobs and pauses active `FULL_RESCAN` jobs cleanly back to `PENDING`.
+5. Writes an audit log entry (`STORAGE_MAINTENANCE_ON`, `source: "maintenance-token"`, `scope`, `reason`, `pausedRunsCount`).
 
 When `enabled: false`:
-1. Clears `storage_maintenance = "false"`.
-2. Sends `NOTIFY loom_jobs, 'maintenance'` so `loom-scanner` resumes normally.
-3. Writes an audit log entry (`STORAGE_MAINTENANCE_OFF`, `source: "maintenance-token"`).
-
-*(Note: Paused backup runs stay `PAUSED` after disabling maintenance so the Owner or scheduler can resume them deliberately.)*
+1. Clears `storage_maintenance = "false"`, `maintenance_reason`, and `maintenance_scope`.
+2. Automatically resumes the LoomVault runs and Drive transfers that maintenance itself paused (set `"resumePaused": false` to leave them paused; Owner-paused runs are **never** touched).
+3. Sends `NOTIFY loom_jobs, 'maintenance'` so `loom-scanner` resumes scans and backups immediately.
+4. Writes an audit log entry (`STORAGE_MAINTENANCE_OFF`, `resumedRunsCount`).
 
 **Headers:**
 ```http
@@ -103,8 +118,15 @@ Content-Type: application/json
 
 **Request body:**
 ```json
-{ "enabled": true }
+{
+  "enabled": true,
+  "scope": "storage",
+  "reason": "Sentinel SSD unmount"
+}
 ```
+- `scope` (optional): `"storage"` (default) or `"service"` (for restarts/updates).
+- `reason` (optional): short label (max 160 chars) recorded in audit log & status.
+- `resumePaused` (optional, when `enabled: false`): defaults to `true` (resumes only runs paused by maintenance).
 
 **Response (`200 OK`):** Same JSON schema as `GET /api/storage/mount-status`.
 
@@ -112,30 +134,62 @@ Content-Type: application/json
 
 ---
 
-## 3. Recommended Sentinel Unmount Workflow
+## 3. Recommended Sentinel Workflows
+
+### A. Safe SSD Unmount
 
 ```text
-1. POST /api/storage/maintenance   {"enabled": true}
+1. POST /api/storage/maintenance   {"enabled": true, "scope": "storage", "reason": "SSD unmount"}
 2. Poll GET /api/storage/mount-status every 1–2s (up to e.g. 60s)
    until status.safeToUnmount === true (and activeWriters.total === 0)
+   - Note: `backupPausedNotAcked` stays > 0 until loom-scanner finishes flushing its checkpoint!
    - If timeout expires and activeWriters.total > 0:
-     ABORT unmount, report which counter is non-zero, and ask the user
+     ABORT unmount, report `status.activeJobs`, and ask the user
      (do NOT force-unmount under an active write!)
-3. On the host: run `sync` and then unmount the SSD (`umount /mnt/...`)
+3. On the host: run `sync` and then unmount the SSD (`umount /srv/storage/personal/media`)
 4. Notify user that the SSD is safely unmounted
 ```
 
-### Recommended Sentinel Remount Workflow
+### B. Safe Container Restart / Server Maintenance
+
+```text
+1. POST /api/storage/maintenance   {"enabled": true, "scope": "service", "reason": "Service restart"}
+2. Poll GET /api/storage/mount-status every 1–2s until status.safeToRestart === true
+   - If timeout expires and activeWriters.total > 0: report `status.activeJobs` and wait/confirm
+3. Restart/update Loom containers (`docker compose restart` / `up -d`)
+4. Wait until GET /api/health returns 200
+5. POST /api/storage/maintenance   {"enabled": false, "resumePaused": true}
+   -> Loom automatically resumes any backups, maintenance runs, and rescans it paused!
+```
+
+### C. Recommended Sentinel Remount Workflow
 
 ```text
 1. On the host: mount the SSD back at the exact bind-mount path
 2. Verify Loom sees the drive: GET /api/storage/mount-status
    - Expect mounted === true && mediaMountWarning === false
    - If deviceChanged === true, warn the user to confirm in Settings → Storage Safety
-3. POST /api/storage/maintenance   {"enabled": false}
+3. POST /api/storage/maintenance   {"enabled": false, "resumePaused": true}
 ```
 
-*(If Docker bind-mount propagation isn't `rslave` / `shared` on your host, restarting `loom-web` and `loom-scanner` after remounting ensures the containers see the newly mounted inode.)*
+*(Loom's bind mount uses `propagation: rslave` on a `shared` host mount, so containers see the unmount and remount immediately without requiring a container restart.)*
+
+---
+
+## 4. Crash & Accidental Shutdown Survival Matrix
+
+Even if someone manually stops or crashes a Loom container (`SIGTERM`, `SIGKILL`, or power cut) **without** calling maintenance mode first:
+
+| Operation | On clean stop (`SIGTERM`) | On hard kill / crash (`SIGKILL` / power cut) |
+|---|---|---|
+| **LoomVault `BACKUP`** | Flushes file entries + intra-file stripe checkpoint; returns `RUNNING` → `PENDING` (keeps `PAUSED` as `PAUSED`) without burning an attempt; auto-resumes on restart | `recoverInterruptedBackups()` re-queues with exponential backoff (up to `maxAttempts = 3`), resuming from last committed stripe checkpoint |
+| **LoomVault `RESTORE` / `RESTORE_TO_DRIVE`** | Leaves `RUNNING` → `PENDING` (preserves `PAUSED`); removes half-written `.tmp` file; auto-resumes | Re-queued automatically on scanner startup |
+| **LoomVault `GC` / `VERIFY` / `SCRUB` / `REPAIR` / `DRAIN` / `CONVERT`** | Cooperatively exits to `PENDING` (merging partial `GC` stats); preserves `PAUSED`; auto-resumes | Re-queued automatically on scanner startup (bounded retries) |
+| **`FULL_RESCAN`** | Stops walk cleanly within grace window and leaves job `PENDING` (never `FAILED`); auto-resumes | Reset from `RUNNING` → `PENDING` on scanner startup |
+| **`PROCESS_FILE` (thumbs/HLS)** | Waits up to 45s grace window to finish current file | Reset from `RUNNING` → `PENDING` on scanner startup |
+| **Local chunked uploads** | Already-uploaded chunks persist in `.tmp-upload` | `fs-journal.ts` + `recovery.ts` finish committed uploads & delete orphan temps |
+| **Local copy / move jobs** | Already-finished files kept; temp file discarded | `recovery.ts` marks job `FAILED` clearly and removes unfinished temp files |
+| **Google Drive ↔ SSD transfers** | Paused during maintenance; auto-resumed on exit | Marked `FAILED` on restart; already-finished files stay intact |
 
 ---
 

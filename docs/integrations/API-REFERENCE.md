@@ -25,8 +25,8 @@ Dedicated least-privilege Bearer token (min 24 chars) — see [SENTINEL-UNMOUNT.
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/storage/mount-status` | Mount health, `mediaMountWarning`, `deviceId`, `deviceChanged`, `activeWriters`, `safeToUnmount` |
-| `POST /api/storage/maintenance` | Body `{ "enabled": boolean }` — enters/exits Safe-to-Unmount mode, pauses running `BACKUP`/`RESTORE` runs, wakes scanner |
+| `GET /api/storage/mount-status` | Mount health, `mediaMountWarning`, `deviceId`, `deviceChanged`, `activeWriters`, `activeJobs`, `safeToUnmount`, `safeToRestart` |
+| `POST /api/storage/maintenance` | Body `{ "enabled": boolean, "scope"?: "storage" \| "service", "reason"?: string, "resumePaused"?: boolean }` — quiesces all backups/maintenance runs, rescans, and Drive transfers; auto-resumes maintenance-paused work on exit |
 
 ---
 

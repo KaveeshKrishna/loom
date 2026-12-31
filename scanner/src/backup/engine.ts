@@ -921,23 +921,40 @@ async function assertMediaMounted(): Promise<void> {
   }
 }
 
-async function waitIfPausedOrCancelled(runId: string, isStopping?: () => boolean): Promise<"continue" | "cancelled" | "stopping"> {
+async function waitIfPausedOrCancelled(
+  runId: string,
+  isStopping?: () => boolean,
+  onPauseStateChange?: (paused: boolean) => void | Promise<void>
+): Promise<"continue" | "cancelled" | "stopping"> {
   if (isStopping?.()) return "stopping";
   let wasPaused = false;
-  while (true) {
-    if (isStopping?.()) return "stopping";
-    const r = await prisma.backupRun.findUnique({ where: { id: runId }, select: { status: true } });
-    if (!r || r.status === "CANCELLED") return "cancelled";
-    if (r.status !== "PAUSED") {
-      if (wasPaused || r.status === "PENDING") {
-        await prisma.backupRun
-          .updateMany({ where: { id: runId, status: { in: ["PENDING", "PAUSED"] } }, data: { status: "RUNNING", heartbeatAt: new Date() } })
-          .catch(() => {});
+  try {
+    while (true) {
+      if (isStopping?.()) return "stopping";
+      const r = await prisma.backupRun.findUnique({ where: { id: runId }, select: { status: true } });
+      if (!r || r.status === "CANCELLED") return "cancelled";
+      if (r.status !== "PAUSED") {
+        if (wasPaused || r.status === "PENDING") {
+          await prisma.backupRun
+            .updateMany({ where: { id: runId, status: { in: ["PENDING", "PAUSED"] } }, data: { status: "RUNNING", heartbeatAt: new Date() } })
+            .catch(() => {});
+        }
+        if (wasPaused) {
+          wasPaused = false;
+          await onPauseStateChange?.(false);
+        }
+        return "continue";
       }
-      return "continue";
+      if (!wasPaused) {
+        wasPaused = true;
+        await onPauseStateChange?.(true);
+      }
+      await new Promise((res) => setTimeout(res, 1000));
     }
-    wasPaused = true;
-    await new Promise((res) => setTimeout(res, 2000));
+  } finally {
+    if (wasPaused) {
+      await onPauseStateChange?.(false);
+    }
   }
 }
 
@@ -1197,7 +1214,7 @@ async function runGcSweep(
 
 export async function runBackupJob(
   run: BackupRun,
-  opts?: { isStopping?: () => boolean }
+  opts?: { isStopping?: () => boolean; onPauseStateChange?: (paused: boolean) => void | Promise<void> }
 ): Promise<{ skippedNoChanges?: boolean } | void> {
   const repo = await prisma.backupRepository.findUniqueOrThrow({ where: { id: run.repositoryId } });
   const payload = (run.payload ?? {}) as Record<string, unknown>;
@@ -1205,6 +1222,7 @@ export async function runBackupJob(
   const baseActiveMs = run.activeMs ?? 0;
   const elapsedActiveMs = () => baseActiveMs + Math.max(0, Date.now() - startedAt);
   const runDurationMs = () => Math.max(0, Date.now() - startedAt);
+  const checkPauseOrStop = () => waitIfPausedOrCancelled(run.id, opts?.isStopping, opts?.onPauseStateChange);
   const beat = async (progress: number, stats: Record<string, unknown>) => {
     await prisma.backupRun
       .update({
@@ -1214,19 +1232,29 @@ export async function runBackupJob(
       .catch(() => {});
   };
   const requeueIfStopping = async (sig: "continue" | "cancelled" | "stopping") => {
-    if (sig === "stopping") {
+    if (sig !== "stopping") return;
+    const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { status: true } }).catch(() => null);
+    if (!latest || latest.status === "CANCELLED") return;
+    if (latest.status === "PAUSED") {
       await prisma.backupRun
-        .update({
-          where: { id: run.id },
-          data: {
-            status: "PENDING",
-            workerId: null,
-            activeMs: elapsedActiveMs(),
-            attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
-          },
+        .updateMany({
+          where: { id: run.id, status: "PAUSED" },
+          data: { workerId: null, activeMs: elapsedActiveMs(), attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1) },
         })
         .catch(() => {});
+      return;
     }
+    await prisma.backupRun
+      .updateMany({
+        where: { id: run.id, status: "RUNNING" },
+        data: {
+          status: "PENDING",
+          workerId: null,
+          activeMs: elapsedActiveMs(),
+          attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
+        },
+      })
+      .catch(() => {});
   };
 
   if (run.kind === "BACKUP") {
@@ -1591,26 +1619,42 @@ export async function runBackupJob(
           })
           .catch(() => {});
         if (signal === "stopping") {
-          await prisma.backupRun
-            .update({
-              where: { id: run.id },
-              data: {
-                status: "PENDING",
-                workerId: null,
-                activeMs: elapsedActiveMs(),
-                attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
-                stats: {
-                  snapshotId: snapshot.id,
-                  filesDone: processedFiles,
-                  filesTotal: totalFiles,
-                  rawBytes: rawBytes.toString(),
-                  dedupedBytes: dedupedBytes.toString(),
-                  uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
-                  checkpointed: true,
+          const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { status: true } }).catch(() => null);
+          const statsPayload = {
+            snapshotId: snapshot.id,
+            filesDone: processedFiles,
+            filesTotal: totalFiles,
+            rawBytes: rawBytes.toString(),
+            dedupedBytes: dedupedBytes.toString(),
+            uploadedBytes: (prevSnapUploadedBytes + BigInt(uploadedBytes)).toString(),
+            checkpointed: true,
+          };
+          if (latest?.status === "PAUSED") {
+            await prisma.backupRun
+              .updateMany({
+                where: { id: run.id, status: "PAUSED" },
+                data: {
+                  workerId: null,
+                  activeMs: elapsedActiveMs(),
+                  attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
+                  stats: statsPayload,
                 },
-              },
-            })
-            .catch(() => {});
+              })
+              .catch(() => {});
+          } else {
+            await prisma.backupRun
+              .updateMany({
+                where: { id: run.id, status: "RUNNING" },
+                data: {
+                  status: "PENDING",
+                  workerId: null,
+                  activeMs: elapsedActiveMs(),
+                  attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1),
+                  stats: statsPayload,
+                },
+              })
+              .catch(() => {});
+          }
         } else {
           await prisma.backupRun
             .update({
@@ -1637,7 +1681,7 @@ export async function runBackupJob(
       for (const it of items) {
         if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          const sig = await checkPauseOrStop();
           if (sig !== "continue") {
             await handleStopSignal(sig);
             return;
@@ -1719,7 +1763,7 @@ export async function runBackupJob(
           for await (const chunk of streamFastCdcChunks(stream, { minBytes: repo.chunkMinBytes, avgBytes: repo.chunkAvgBytes, maxBytes: repo.chunkMaxBytes })) {
             if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
               lastCancelCheck = Date.now();
-              const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+              const sig = await checkPauseOrStop();
               if (sig !== "continue") {
                 stream.destroy();
                 await handleStopSignal(sig);
@@ -1963,7 +2007,7 @@ export async function runBackupJob(
       for (const e of entries) {
         if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          const sig = await checkPauseOrStop();
           if (sig !== "continue") {
             await requeueIfStopping(sig);
             return;
@@ -2028,13 +2072,11 @@ export async function runBackupJob(
             if (wsError) throw wsError;
             if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
               lastCancelCheck = Date.now();
-              const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+              const sig = await checkPauseOrStop();
               if (sig !== "continue") {
                 ws.destroy();
                 await fs.rm(tmpAbs, { force: true }).catch(() => {});
-                if (sig === "stopping") {
-                  await prisma.backupRun.update({ where: { id: run.id }, data: { status: "PENDING", workerId: null, activeMs: elapsedActiveMs(), attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1) } }).catch(() => {});
-                }
+                await requeueIfStopping(sig);
                 return;
               }
             }
@@ -2156,7 +2198,7 @@ export async function runBackupJob(
     let bad = 0;
     let inconclusive = 0;
     for (const p of packs) {
-      const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+      const sig = await checkPauseOrStop();
       if (sig !== "continue") {
         await requeueIfStopping(sig);
         return;
@@ -2257,7 +2299,7 @@ export async function runBackupJob(
     let repaired = 0;
     let failed = 0;
     for (const s of degraded) {
-      const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+      const sig = await checkPauseOrStop();
       if (sig !== "continue") {
         await requeueIfStopping(sig);
         return;
@@ -2388,7 +2430,7 @@ export async function runBackupJob(
       for (const e of entries) {
         if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
           lastCancelCheck = Date.now();
-          const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+          const sig = await checkPauseOrStop();
           if (sig !== "continue") {
             await requeueIfStopping(sig);
             return;
@@ -2480,7 +2522,7 @@ export async function runBackupJob(
             for (const ref of refs) {
               if (Date.now() - lastCancelCheck > 1000 || opts?.isStopping?.()) {
                 lastCancelCheck = Date.now();
-                const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+                const sig = await checkPauseOrStop();
                 if (sig !== "continue") {
                   await abortResumableUpload(targetDriveAccountId, sessionUri);
                   await requeueIfStopping(sig);
@@ -2571,7 +2613,7 @@ export async function runBackupJob(
       const packs = await prisma.backupPack.findMany({ where: { repositoryId: repo.id, driveAccountId: drainAccountId } });
       let moved = 0;
       for (const p of packs) {
-        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        const sig = await checkPauseOrStop();
         if (sig !== "continue") {
           await requeueIfStopping(sig);
           return;
@@ -2627,7 +2669,7 @@ export async function runBackupJob(
       let verified = 0;
       let healed = 0;
       for (const s of stripes) {
-        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        const sig = await checkPauseOrStop();
         if (sig !== "continue") {
           await requeueIfStopping(sig);
           return;
@@ -2671,7 +2713,7 @@ export async function runBackupJob(
       let dropped = 0;
       let deleteFailures = 0;
       for (const s of stripes) {
-        const sig = await waitIfPausedOrCancelled(run.id, opts?.isStopping);
+        const sig = await checkPauseOrStop();
         if (sig !== "continue") {
           await requeueIfStopping(sig);
           return;
@@ -2719,7 +2761,7 @@ export async function runBackupJob(
     const prevPacks = typeof prevStats.packsDeleted === "number" ? prevStats.packsDeleted : 0;
     const prevReclaimed = typeof prevStats.reclaimedBytes === "string" ? BigInt(prevStats.reclaimedBytes) : BigInt(0);
     const { chunksDeleted, packsDeleted, reclaimedBytes, deleteFailures, stopped } = await runGcSweep(repo.id, {
-      check: () => waitIfPausedOrCancelled(run.id, opts?.isStopping),
+      check: () => checkPauseOrStop(),
       onProgress: (pct, st) =>
         beat(pct, {
           ...st,
@@ -2737,12 +2779,22 @@ export async function runBackupJob(
       durationMs: activeMs,
     };
     if (stopped === "stopping") {
-      await prisma.backupRun
-        .updateMany({
-          where: { id: run.id, status: { in: ["RUNNING", "PAUSED"] } },
-          data: { status: "PENDING", workerId: null, activeMs, attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1), stats: mergedStats },
-        })
-        .catch(() => {});
+      const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { status: true } }).catch(() => null);
+      if (latest?.status === "PAUSED") {
+        await prisma.backupRun
+          .updateMany({
+            where: { id: run.id, status: "PAUSED" },
+            data: { workerId: null, activeMs, attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1), stats: mergedStats },
+          })
+          .catch(() => {});
+      } else {
+        await prisma.backupRun
+          .updateMany({
+            where: { id: run.id, status: "RUNNING" },
+            data: { status: "PENDING", workerId: null, activeMs, attemptCount: Math.max(0, (run.attemptCount ?? 1) - 1), stats: mergedStats },
+          })
+          .catch(() => {});
+      }
       return;
     }
     if (stopped === "cancelled") {

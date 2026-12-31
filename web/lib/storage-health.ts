@@ -17,8 +17,27 @@ import { HttpError } from "./http-errors";
 import { UNFINISHED } from "./uploads";
 
 const MAINT_KEY = "storage_maintenance";
+const MAINT_REASON_KEY = "maintenance_reason";
+const MAINT_SCOPE_KEY = "maintenance_scope";
+const MAINT_PAUSED_RUNS_KEY = "maintenance_paused_runs";
+const SCANNER_OPS_KEY = "scanner_active_ops";
 const LAST_DEV_KEY = "media_last_st_dev";
 const DEV_CHANGED_KEY = "media_device_changed_ack";
+
+export interface ActiveJobSummary {
+  kind: string;
+  id: string;
+  label: string;
+}
+
+interface ScannerActiveOps {
+  backupRunId?: string | null;
+  backupKind?: string | null;
+  backupPausedAck?: boolean;
+  rescanJobId?: string | null;
+  processWorkers?: number;
+  updatedAt?: string;
+}
 
 export interface StorageMountStatus {
   mediaRoot: string;
@@ -29,6 +48,9 @@ export interface StorageMountStatus {
   entryCount: number;
   indexedFileCount: number;
   maintenanceMode: boolean;
+  maintenanceReason: string | null;
+  maintenanceScope: "storage" | "service" | null;
+  maintenancePausedRuns: number;
   deviceId: string | null;
   deviceChanged: boolean;
   activeWriters: {
@@ -36,10 +58,14 @@ export interface StorageMountStatus {
     copyJobs: number;
     driveTransfers: number;
     backupRuns: number;
+    backupMaintenance: number;
+    backupPausedNotAcked: number;
     scannerJobs: number;
     total: number;
   };
+  activeJobs: ActiveJobSummary[];
   safeToUnmount: boolean;
+  safeToRestart: boolean;
 }
 
 export function hasMaintenanceBearer(req: NextRequest): boolean {
@@ -94,12 +120,39 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     warningReason = `Media directory unreadable (${(err as NodeJS.ErrnoException).code ?? "error"}). Drive may be detached.`;
   }
 
-  const [indexedFileCount, maintRow, lastDevRow, changedFlagRow] = await Promise.all([
+  const [indexedFileCount, statusRows] = await Promise.all([
     prisma.fileNode.count({ where: { inTrash: false, type: "FILE" } }),
-    prisma.systemStatus.findUnique({ where: { key: MAINT_KEY } }),
-    prisma.systemStatus.findUnique({ where: { key: LAST_DEV_KEY } }),
-    prisma.systemStatus.findUnique({ where: { key: DEV_CHANGED_KEY } }),
+    prisma.systemStatus.findMany({
+      where: {
+        key: {
+          in: [
+            MAINT_KEY,
+            MAINT_REASON_KEY,
+            MAINT_SCOPE_KEY,
+            MAINT_PAUSED_RUNS_KEY,
+            SCANNER_OPS_KEY,
+            LAST_DEV_KEY,
+            DEV_CHANGED_KEY,
+          ],
+        },
+      },
+    }),
   ]);
+  const statusMap = new Map(statusRows.map((r) => [r.key, r.value]));
+  const maintRow = statusMap.get(MAINT_KEY);
+  const lastDevRow = statusMap.get(LAST_DEV_KEY);
+  const changedFlagRow = statusMap.get(DEV_CHANGED_KEY);
+  const maintenanceReason = statusMap.get(MAINT_REASON_KEY) || null;
+  const rawScope = statusMap.get(MAINT_SCOPE_KEY);
+  const maintenanceScope: "storage" | "service" | null =
+    rawScope === "service" || rawScope === "storage" ? rawScope : null;
+  let maintenancePausedRuns = 0;
+  try {
+    const parsed = JSON.parse(statusMap.get(MAINT_PAUSED_RUNS_KEY) ?? "[]");
+    if (Array.isArray(parsed)) maintenancePausedRuns = parsed.length;
+  } catch {
+    maintenancePausedRuns = 0;
+  }
 
   let mediaMountWarning = !mounted;
   if (mounted && entryCount === 0 && indexedFileCount > 0) {
@@ -108,8 +161,8 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     warningReason = `Media drive appears unmounted or empty (0 entries on disk, but ${indexedFileCount.toLocaleString()} files are indexed). Remount the drive on the host to restore access.`;
   }
 
-  let deviceChanged = changedFlagRow?.value === "true";
-  if (deviceId && !mediaMountWarning && lastDevRow?.value && lastDevRow.value !== deviceId) {
+  let deviceChanged = changedFlagRow === "true";
+  if (deviceId && !mediaMountWarning && lastDevRow && lastDevRow !== deviceId) {
     deviceChanged = true;
     await prisma.systemStatus
       .upsert({
@@ -119,7 +172,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
       })
       .catch(() => {});
   }
-  if (deviceId && !mediaMountWarning && (!lastDevRow || lastDevRow.value !== deviceId)) {
+  if (deviceId && !mediaMountWarning && (!lastDevRow || lastDevRow !== deviceId)) {
     await prisma.systemStatus
       .upsert({
         where: { key: LAST_DEV_KEY },
@@ -129,27 +182,105 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
       .catch(() => {});
   }
 
-  let activeWriters = { uploads: 0, copyJobs: 0, driveTransfers: 0, backupRuns: 0, scannerJobs: 0, total: 0 };
+  let activeWriters = {
+    uploads: 0,
+    copyJobs: 0,
+    driveTransfers: 0,
+    backupRuns: 0,
+    backupMaintenance: 0,
+    backupPausedNotAcked: 0,
+    scannerJobs: 0,
+    total: 0,
+  };
+  const activeJobs: ActiveJobSummary[] = [];
+
   if (includeWriters) {
     const recentCutoff = new Date(Date.now() - 10 * 60_000);
-    const [uploads, copyJobs, driveTransfers, backupRuns, scannerJobs] = await Promise.all([
+    const [uploads, copyJobs, driveTransfersDb, runningBackupRows, runningScanRows] = await Promise.all([
       prisma.uploadSession.count({ where: { ...UNFINISHED, updatedAt: { gte: recentCutoff } } }),
       prisma.backgroundJob.count({ where: { status: "RUNNING", NOT: { type: { startsWith: "GDRIVE_" } } } }),
-      prisma.backgroundJob.count({ where: { status: "RUNNING", type: { in: ["GDRIVE_DRIVE_TO_LOCAL", "GDRIVE_LOCAL_TO_DRIVE"] } } }),
-      prisma.backupRun.count({ where: { status: "RUNNING", kind: { in: ["BACKUP", "RESTORE"] } } }),
-      prisma.scanJob.count({ where: { status: "RUNNING" } }),
+      prisma.backgroundJob.findMany({
+        where: { status: "RUNNING", type: { in: ["GDRIVE_DRIVE_TO_LOCAL", "GDRIVE_LOCAL_TO_DRIVE"] } },
+        select: { id: true, type: true },
+      }),
+      prisma.backupRun.findMany({
+        where: { status: "RUNNING" },
+        select: { id: true, kind: true },
+      }),
+      prisma.scanJob.findMany({
+        where: { status: "RUNNING" },
+        select: { id: true, type: true },
+      }),
     ]);
+
+    // Check in-memory Drive transfers so transfers parked cleanly by maintenance don't block unmount/restart.
+    const { getRunningDriveTransferStats } = await import("./gdrive/transfers");
+    const memTransfers = getRunningDriveTransferStats();
+    const driveTransfers =
+      memTransfers.active + memTransfers.paused > 0 ? memTransfers.active : driveTransfersDb.length;
+
+    let backupRuns = 0;
+    let backupMaintenance = 0;
+    const runningBackupIds = new Set<string>();
+    for (const br of runningBackupRows) {
+      runningBackupIds.add(br.id);
+      if (br.kind === "BACKUP" || br.kind === "RESTORE" || br.kind === "RESTORE_TO_DRIVE") backupRuns++;
+      else backupMaintenance++;
+      activeJobs.push({ kind: `BACKUP_${br.kind}`, id: br.id, label: `LoomVault ${br.kind} run` });
+    }
+
+    // Race-free pause ack: if DB already shows PAUSED but loom-scanner has NOT yet parked
+    // inside waitIfPausedOrCancelled (e.g. still flushing a checkpoint/upload chunk), block!
+    let backupPausedNotAcked = 0;
+    let ops: ScannerActiveOps | null = null;
+    try {
+      const rawOps = statusMap.get(SCANNER_OPS_KEY);
+      if (rawOps) ops = JSON.parse(rawOps) as ScannerActiveOps;
+    } catch {
+      ops = null;
+    }
+    const opsFresh =
+      ops?.updatedAt && Number.isFinite(Date.parse(ops.updatedAt))
+        ? Date.now() - Date.parse(ops.updatedAt) < 45_000
+        : false;
+    if (opsFresh && ops?.backupRunId && !ops.backupPausedAck && !runningBackupIds.has(ops.backupRunId)) {
+      backupPausedNotAcked = 1;
+      activeJobs.push({
+        kind: `BACKUP_${ops.backupKind ?? "ACTIVE"}_FLUSHING`,
+        id: ops.backupRunId,
+        label: `Flushing ${ops.backupKind ?? "backup"} checkpoint before pausing`,
+      });
+    }
+
+    let scannerJobs = runningScanRows.length;
+    for (const sj of runningScanRows) {
+      activeJobs.push({ kind: `SCAN_${sj.type}`, id: sj.id, label: sj.type === "FULL_RESCAN" ? "Full SSD rescan" : "Media processing job" });
+    }
+    if (opsFresh && ops?.rescanJobId && !runningScanRows.some((s) => s.id === ops!.rescanJobId)) {
+      scannerJobs++;
+      activeJobs.push({ kind: "SCAN_FULL_RESCAN_FLUSHING", id: ops.rescanJobId, label: "Stopping full SSD rescan" });
+    }
+
+    if (uploads > 0) activeJobs.push({ kind: "UPLOAD", id: "uploads", label: `${uploads} active upload session(s)` });
+    if (copyJobs > 0) activeJobs.push({ kind: "COPY_JOB", id: "copy", label: `${copyJobs} active file copy/move job(s)` });
+    if (driveTransfers > 0) {
+      activeJobs.push({ kind: "DRIVE_TRANSFER", id: "gdrive", label: `${driveTransfers} active Google Drive transfer(s)` });
+    }
+
     activeWriters = {
       uploads,
       copyJobs,
       driveTransfers,
       backupRuns,
+      backupMaintenance,
+      backupPausedNotAcked,
       scannerJobs,
-      total: uploads + copyJobs + driveTransfers + backupRuns + scannerJobs,
+      total: uploads + copyJobs + driveTransfers + backupRuns + backupMaintenance + backupPausedNotAcked + scannerJobs,
     };
   }
 
-  const maintenanceMode = maintRow?.value === "true";
+  const maintenanceMode = maintRow === "true";
+  const allQuiesced = maintenanceMode && activeWriters.total === 0;
   return {
     mediaRoot: MEDIA_ROOT,
     mounted,
@@ -158,9 +289,14 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     entryCount,
     indexedFileCount,
     maintenanceMode,
+    maintenanceReason: maintenanceMode ? maintenanceReason : null,
+    maintenanceScope: maintenanceMode ? maintenanceScope : null,
+    maintenancePausedRuns,
     deviceId,
     deviceChanged,
     activeWriters,
-    safeToUnmount: maintenanceMode && activeWriters.total === 0,
+    activeJobs,
+    safeToUnmount: allQuiesced,
+    safeToRestart: allQuiesced,
   };
 }

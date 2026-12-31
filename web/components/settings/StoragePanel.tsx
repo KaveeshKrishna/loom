@@ -25,7 +25,16 @@ interface MountStatus {
   maintenanceMode: boolean;
   deviceChanged?: boolean;
   safeToUnmount: boolean;
-  activeWriters: { uploads: number; copyJobs: number; driveTransfers: number; backupRuns: number; scannerJobs: number; total: number };
+  activeWriters: {
+    uploads: number;
+    copyJobs: number;
+    driveTransfers: number;
+    backupRuns: number;
+    backupMaintenance?: number;
+    backupPausedNotAcked?: number;
+    scannerJobs: number;
+    total: number;
+  };
 }
 interface Storage {
   media: Disk | null;
@@ -167,8 +176,8 @@ function MaintenanceCard({ ms, onChange }: { ms: MountStatus; onChange: () => vo
           <p className="text-[hsl(var(--muted-foreground))]">
             {ms.maintenanceMode
               ? ms.safeToUnmount
-                ? "Active — 0 writers running. Safe for you (or an external host manager) to sync and unmount the SSD."
-                : `Active — waiting for ${ms.activeWriters.total} active writer(s) to stop (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns}, scanner ${ms.activeWriters.scannerJobs}).`
+                ? "Active — 0 writers running. Safe for you (or an external host manager) to sync, unmount the SSD, or restart Loom."
+                : `Active — waiting for ${ms.activeWriters.total} active job(s) to flush and pause (uploads ${ms.activeWriters.uploads}, jobs ${ms.activeWriters.copyJobs + ms.activeWriters.driveTransfers}, backups ${ms.activeWriters.backupRuns + (ms.activeWriters.backupMaintenance ?? 0) + (ms.activeWriters.backupPausedNotAcked ?? 0)}, scanner ${ms.activeWriters.scannerJobs}).`
               : "Pause scanning, backups, and new SSD writes before unmounting your external SSD."}
           </p>
           <p className="text-[11px] text-[hsl(var(--muted-foreground))]">

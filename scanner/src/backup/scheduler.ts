@@ -178,7 +178,11 @@ function isNonRetryableError(msg: string): boolean {
   );
 }
 
-export async function claimAndRunNextBackup(opts?: { isStopping?: () => boolean }): Promise<boolean> {
+export async function claimAndRunNextBackup(opts?: {
+  isStopping?: () => boolean;
+  onBackupClaimed?: (info: { id: string; kind: string } | null) => void | Promise<void>;
+  onPauseStateChange?: (paused: boolean) => void | Promise<void>;
+}): Promise<boolean> {
   if (!(await isDriveGloballyEnabled())) return false;
 
   // Claim next eligible PENDING run whose repository has no currently RUNNING job.
@@ -215,9 +219,13 @@ export async function claimAndRunNextBackup(opts?: { isStopping?: () => boolean 
   const run = await prisma.backupRun.findUnique({ where: { id: rows[0].id } });
   if (!run) return false;
 
+  await opts?.onBackupClaimed?.({ id: run.id, kind: run.kind });
   const sliceStartedMs = Date.now();
   try {
-    const outcome = await runBackupJob(run, { isStopping: opts?.isStopping });
+    const outcome = await runBackupJob(run, {
+      isStopping: opts?.isStopping,
+      onPauseStateChange: opts?.onPauseStateChange,
+    });
     // If the run was skipped (no changes) and removed itself, do not attempt to update it.
     if (outcome?.skippedNoChanges) return true;
     const latest = await prisma.backupRun.findUnique({ where: { id: run.id }, select: { payload: true, status: true, activeMs: true } }).catch(() => null);
@@ -248,11 +256,45 @@ export async function claimAndRunNextBackup(opts?: { isStopping?: () => boolean 
     const attemptCount = latest?.attemptCount ?? run.attemptCount;
     const maxAttempts = latest?.maxAttempts ?? run.maxAttempts ?? 3;
     const rawPayload = ((latest?.payload ?? run.payload) ?? {}) as Record<string, unknown>;
+
+    // Clean shutdown (SIGTERM) interrupted an in-flight request — keep PAUSED as PAUSED,
+    // return RUNNING to PENDING without burning a retry attempt or marking FAILED.
+    if (opts?.isStopping?.()) {
+      if (latest?.snapshotId) {
+        await prisma.backupSnapshot
+          .updateMany({
+            where: { id: latest.snapshotId, status: { in: ["BUILDING", "INCOMPLETE"] } },
+            data: { status: "INCOMPLETE", lastCheckpointAt: new Date() },
+          })
+          .catch(() => {});
+      }
+      if (latest?.status === "PAUSED") {
+        await prisma.backupRun
+          .updateMany({
+            where: { id: run.id, status: "PAUSED" },
+            data: { workerId: null, activeMs: totalActiveMs, attemptCount: Math.max(0, attemptCount - 1) },
+          })
+          .catch(() => {});
+      } else {
+        await prisma.backupRun
+          .updateMany({
+            where: { id: run.id, status: "RUNNING" },
+            data: {
+              status: "PENDING",
+              workerId: null,
+              activeMs: totalActiveMs,
+              attemptCount: Math.max(0, attemptCount - 1),
+            },
+          })
+          .catch(() => {});
+      }
+      return true;
+    }
+
     const canRetry =
       run.kind === "BACKUP" &&
       attemptCount < maxAttempts &&
-      !isNonRetryableError(errMsg) &&
-      !(opts?.isStopping?.());
+      !isNonRetryableError(errMsg);
 
     if (canRetry) {
       const delayMs = Math.min(15 * 60_000, 30_000 * Math.pow(3, Math.max(0, attemptCount - 1)));
@@ -313,6 +355,8 @@ export async function claimAndRunNextBackup(opts?: { isStopping?: () => boolean 
         },
       })
       .catch(() => {});
+  } finally {
+    await opts?.onBackupClaimed?.(null);
   }
   await pruneOldBackupRuns().catch(() => {});
   return true;
