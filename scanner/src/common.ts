@@ -2,11 +2,11 @@
  * Shared scanner state: database client, paths, logging, and change events.
  */
 import { PrismaClient } from "@prisma/client";
-import { join } from "path";
+import { join, resolve } from "path";
 
 export const prisma = new PrismaClient();
 
-export const MEDIA_ROOT = process.env.MEDIA_ROOT ?? "/media";
+export const MEDIA_ROOT = resolve(process.env.MEDIA_ROOT || "/media");
 export const CACHE_ROOT = process.env.CACHE_ROOT ?? "/cache";
 export const THUMB_DIR = join(CACHE_ROOT, "thumbnails");
 export const PREVIEW_DIR = join(CACHE_ROOT, "previews");

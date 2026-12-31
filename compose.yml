@@ -38,10 +38,11 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://loom:${POSTGRES_PASSWORD}@postgres:5432/loom
+      MEDIA_ROOT: ${LOOM_CONTAINER_MEDIA_ROOT:-/media}
     volumes:
       - type: bind
-        source: ${LOOM_MEDIA_PATH:-./data/media}
-        target: /media
+        source: ${LOOM_MEDIA_BIND_SOURCE:-${LOOM_MEDIA_PATH:-./data/media}}
+        target: ${LOOM_MEDIA_BIND_TARGET:-/media}
         bind:
           propagation: rslave
       - ${LOOM_CACHE_PATH:-./data/cache}:/cache
@@ -77,11 +78,12 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://loom:${POSTGRES_PASSWORD}@postgres:5432/loom
+      MEDIA_ROOT: ${LOOM_CONTAINER_MEDIA_ROOT:-/media}
       NODE_OPTIONS: --max-old-space-size=${LOOM_SCANNER_MAX_OLD_SPACE_MB:-768}
     volumes:
       - type: bind
-        source: ${LOOM_MEDIA_PATH:-./data/media}
-        target: /media
+        source: ${LOOM_MEDIA_BIND_SOURCE:-${LOOM_MEDIA_PATH:-./data/media}}
+        target: ${LOOM_MEDIA_BIND_TARGET:-/media}
         bind:
           propagation: rslave
       - ${LOOM_CACHE_PATH:-./data/cache}:/cache

@@ -54,6 +54,12 @@ Authorization: Bearer <LOOM_MAINTENANCE_TOKEN>
   "maintenanceScope": null,
   "maintenancePausedRuns": 0,
   "deviceId": "2065",
+  "deviceMajorMinor": "8:17",
+  "fsType": "exfat",
+  "mountSource": "/dev/sdb1",
+  "mountPropagation": "parent-rslave",
+  "mountHasMaster": true,
+  "zeroDowntimeUnmountReady": true,
   "deviceChanged": false,
   "activeWriters": {
     "uploads": 0,
@@ -82,6 +88,12 @@ Authorization: Bearer <LOOM_MAINTENANCE_TOKEN>
 | `maintenanceScope` | `"storage"` (unmount/disk ops) or `"service"` (restart/update Loom containers) |
 | `maintenancePausedRuns` | Count of LoomVault runs paused automatically by maintenance (auto-resumed on exit) |
 | `deviceId` | String form of `stat("/media").dev` (changes if a different filesystem is mounted) |
+| `deviceMajorMinor` | Linux block `MAJOR:MINOR` (e.g. `"8:17"`, parsed from `/proc/self/mountinfo`) matching `lsblk` / `findmnt` directly |
+| `fsType` | Live filesystem type (e.g. `"exfat"`), or `null` if detached |
+| `mountSource` | Host block device node (e.g. `"/dev/sdb1"`), or `null` if detached |
+| `mountPropagation` | `"parent-rslave"` (zero-downtime unmount ready), `"parent-detached"` (SSD submount unmounted), `"direct-rslave"` (legacy direct bind mount — stop containers around `umount`), or `"local"` (non-slave / orphaned mount!) |
+| `mountHasMaster` | `true` when `/proc/self/mountinfo` still carries a `master:` peer group (drops to `false` if a direct bind mount was orphaned by host `umount`) |
+| `zeroDowntimeUnmountReady` | `true` only when Loom is using a **parent directory `rslave` bind mount** so host `umount`/`mount` propagates cleanly without stopping containers |
 | `deviceChanged` | `true` if `deviceId` changed from the last healthy mount (cleared by Owner in Settings → Storage Safety) |
 | `activeWriters.backupRuns` | Active `BACKUP`, `RESTORE`, or `RESTORE_TO_DRIVE` runs |
 | `activeWriters.backupMaintenance` | Active `GC`, `VERIFY`, `SCRUB`, `REPAIR`, `DRAIN`, or `CONVERT` runs |
@@ -138,6 +150,20 @@ Content-Type: application/json
 
 ### A. Safe SSD Unmount
 
+First check `status.zeroDowntimeUnmountReady` (and `status.mountPropagation`):
+
+#### Zero-downtime mode (`mountPropagation === "parent-rslave"`, **Recommended**)
+
+Configure Loom's `.env` once so Docker bind-mounts the SSD's **parent** directory (on the internal OS drive) instead of the SSD mountpoint itself:
+
+```dotenv
+LOOM_MEDIA_BIND_SOURCE=/srv/storage/personal
+LOOM_MEDIA_BIND_TARGET=/host-media
+LOOM_CONTAINER_MEDIA_ROOT=/host-media/media
+```
+
+*(Why: if Docker bind-mounts `/srv/storage/personal/media:/media` directly with `rslave`, unmounting `/srv/storage/personal/media` happens at `/` of that bind mount, so Linux drops `master:` and leaves orphaned read-write mounts inside `loom-web` and `loom-scanner` even after host `umount` exits `0`. Binding the parent `/srv/storage/personal:/host-media:rslave` makes the unmount an event **inside** the shared parent mount, so Linux propagates both `umount` and `mount` cleanly into both running containers.)*
+
 ```text
 1. POST /api/storage/maintenance   {"enabled": true, "scope": "storage", "reason": "SSD unmount"}
 2. Poll GET /api/storage/mount-status every 1–2s (up to e.g. 60s)
@@ -147,7 +173,21 @@ Content-Type: application/json
      ABORT unmount, report `status.activeJobs`, and ask the user
      (do NOT force-unmount under an active write!)
 3. On the host: run `sync` and then unmount the SSD (`umount /srv/storage/personal/media`)
-4. Notify user that the SSD is safely unmounted
+   - Verify via `GET /api/storage/mount-status` that `mountPropagation === "parent-detached"` and `mounted === false`
+4. Notify user that the SSD is safely unmounted (Loom stays online for Google Drive, Settings & Backups UI!)
+```
+
+#### Legacy fallback (`mountPropagation === "direct-rslave"` or `"local"`)
+
+If Loom still bind-mounts `/srv/storage/personal/media:/media` directly (or `mountHasMaster === false`):
+
+```text
+1. POST /api/storage/maintenance   {"enabled": true, "scope": "storage", "reason": "SSD unmount"}
+2. Poll GET /api/storage/mount-status until status.safeToUnmount === true
+3. Stop Loom containers (`docker compose stop loom-scanner loom-web`) so no orphaned namespace mount remains
+4. On the host: `sync && umount /srv/storage/personal/media`
+5. After remounting the SSD later: `docker compose start loom-web loom-scanner`, wait for `/api/health`,
+   then POST /api/storage/maintenance {"enabled": false, "resumePaused": true}
 ```
 
 ### B. Safe Container Restart / Server Maintenance
@@ -172,7 +212,7 @@ Content-Type: application/json
 3. POST /api/storage/maintenance   {"enabled": false, "resumePaused": true}
 ```
 
-*(Loom's bind mount uses `propagation: rslave` on a `shared` host mount, so containers see the unmount and remount immediately without requiring a container restart.)*
+*(With parent-directory `rslave` binding — `mountPropagation === "parent-rslave"` — both unmount and remount propagate into and out of running containers with zero restarts. Sentinel can discover the host path from Docker by checking `Mounts` where `Destination === "/host-media"` (or `"/media"` in legacy mode), then combining with `MEDIA_ROOT` relative path when nested.)*
 
 ---
 

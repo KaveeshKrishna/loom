@@ -17,7 +17,7 @@ import { realpath, access, lstat } from "fs/promises";
 import { constants } from "fs";
 import path from "path";
 
-export const MEDIA_ROOT = "/media";
+export const MEDIA_ROOT = path.resolve(process.env.MEDIA_ROOT || "/media");
 export const TRASH_DIR = path.join(MEDIA_ROOT, ".LoomTrash");
 export const UPLOAD_TEMP_DIR = path.join(MEDIA_ROOT, ".tmp-upload");
 

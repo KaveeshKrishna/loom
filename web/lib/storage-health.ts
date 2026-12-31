@@ -9,6 +9,7 @@
  */
 
 import fs from "fs/promises";
+import path from "path";
 import crypto from "crypto";
 import type { NextRequest } from "next/server";
 import { prisma } from "./prisma";
@@ -39,6 +40,121 @@ interface ScannerActiveOps {
   updatedAt?: string;
 }
 
+export type MountPropagationMode = "parent-rslave" | "parent-detached" | "direct-rslave" | "local";
+
+interface MountInfoEntry {
+  majorMinor: string;
+  mountPoint: string;
+  hasMaster: boolean;
+  fsType: string;
+  mountSource: string;
+}
+
+function unescapeMountField(s: string): string {
+  return s.replace(/\\([0-7]{3})/g, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+async function inspectMediaMount(mediaRoot: string): Promise<{
+  mountPropagation: MountPropagationMode;
+  zeroDowntimeUnmountReady: boolean;
+  mountHasMaster: boolean;
+  submountDetached: boolean;
+  deviceMajorMinor: string | null;
+  fsType: string | null;
+  mountSource: string | null;
+}> {
+  const normalized = path.resolve(mediaRoot);
+  try {
+    const raw = await fs.readFile("/proc/self/mountinfo", "utf8");
+    const byPoint = new Map<string, MountInfoEntry>();
+    for (const line of raw.split("\n")) {
+      const sep = line.indexOf(" - ");
+      if (sep === -1) continue;
+      const left = line.slice(0, sep).trim().split(" ");
+      const right = line.slice(sep + 3).trim().split(" ");
+      if (left.length < 6 || right.length < 2) continue;
+      const mountPoint = path.resolve(unescapeMountField(left[4]));
+      const opts = left.slice(6);
+      byPoint.set(mountPoint, {
+        majorMinor: left[2],
+        mountPoint,
+        hasMaster: opts.some((o) => o.startsWith("master:")),
+        fsType: right[0],
+        mountSource: unescapeMountField(right[1]),
+      });
+    }
+
+    const mediaEntry = byPoint.get(normalized);
+    let ancestor: MountInfoEntry | undefined;
+    let cur = path.dirname(normalized);
+    while (cur && cur !== "/" && cur !== path.dirname(cur)) {
+      const hit = byPoint.get(cur);
+      if (hit) {
+        ancestor = hit;
+        break;
+      }
+      cur = path.dirname(cur);
+    }
+
+    if (ancestor && ancestor.hasMaster) {
+      if (mediaEntry && mediaEntry.hasMaster && mediaEntry.majorMinor !== ancestor.majorMinor) {
+        return {
+          mountPropagation: "parent-rslave",
+          zeroDowntimeUnmountReady: true,
+          mountHasMaster: true,
+          submountDetached: false,
+          deviceMajorMinor: mediaEntry.majorMinor,
+          fsType: mediaEntry.fsType,
+          mountSource: mediaEntry.mountSource,
+        };
+      }
+      if (!mediaEntry) {
+        return {
+          mountPropagation: "parent-detached",
+          zeroDowntimeUnmountReady: true,
+          mountHasMaster: false,
+          submountDetached: true,
+          deviceMajorMinor: null,
+          fsType: null,
+          mountSource: null,
+        };
+      }
+      return {
+        mountPropagation: "local",
+        zeroDowntimeUnmountReady: false,
+        mountHasMaster: mediaEntry.hasMaster,
+        submountDetached: false,
+        deviceMajorMinor: mediaEntry.majorMinor,
+        fsType: mediaEntry.fsType,
+        mountSource: mediaEntry.mountSource,
+      };
+    }
+
+    if (mediaEntry) {
+      return {
+        mountPropagation: mediaEntry.hasMaster ? "direct-rslave" : "local",
+        zeroDowntimeUnmountReady: false,
+        mountHasMaster: mediaEntry.hasMaster,
+        submountDetached: false,
+        deviceMajorMinor: mediaEntry.majorMinor,
+        fsType: mediaEntry.fsType,
+        mountSource: mediaEntry.mountSource,
+      };
+    }
+  } catch {
+    /* non-Linux or unreadable mountinfo */
+  }
+  return {
+    mountPropagation: "local",
+    zeroDowntimeUnmountReady: false,
+    mountHasMaster: false,
+    submountDetached: false,
+    deviceMajorMinor: null,
+    fsType: null,
+    mountSource: null,
+  };
+}
+
 export interface StorageMountStatus {
   mediaRoot: string;
   mounted: boolean;
@@ -52,6 +168,12 @@ export interface StorageMountStatus {
   maintenanceScope: "storage" | "service" | null;
   maintenancePausedRuns: number;
   deviceId: string | null;
+  deviceMajorMinor: string | null;
+  fsType: string | null;
+  mountSource: string | null;
+  mountPropagation: MountPropagationMode;
+  mountHasMaster: boolean;
+  zeroDowntimeUnmountReady: boolean;
   deviceChanged: boolean;
   activeWriters: {
     uploads: number;
@@ -120,7 +242,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     warningReason = `Media directory unreadable (${(err as NodeJS.ErrnoException).code ?? "error"}). Drive may be detached.`;
   }
 
-  const [indexedFileCount, statusRows] = await Promise.all([
+  const [indexedFileCount, statusRows, mountInfo] = await Promise.all([
     prisma.fileNode.count({ where: { inTrash: false, type: "FILE" } }),
     prisma.systemStatus.findMany({
       where: {
@@ -137,6 +259,7 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
         },
       },
     }),
+    inspectMediaMount(MEDIA_ROOT),
   ]);
   const statusMap = new Map(statusRows.map((r) => [r.key, r.value]));
   const maintRow = statusMap.get(MAINT_KEY);
@@ -155,7 +278,11 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
   }
 
   let mediaMountWarning = !mounted;
-  if (mounted && entryCount === 0 && indexedFileCount > 0) {
+  if (mountInfo.submountDetached) {
+    mediaMountWarning = true;
+    mounted = false;
+    warningReason = "External media drive is detached (parent mount is active, but the SSD submount is not mounted). Remount the drive on the host to restore access.";
+  } else if (mounted && entryCount === 0 && indexedFileCount > 0) {
     mediaMountWarning = true;
     mounted = false;
     warningReason = `Media drive appears unmounted or empty (0 entries on disk, but ${indexedFileCount.toLocaleString()} files are indexed). Remount the drive on the host to restore access.`;
@@ -293,6 +420,12 @@ export async function getStorageMountStatus(opts: { includeWriters?: boolean } =
     maintenanceScope: maintenanceMode ? maintenanceScope : null,
     maintenancePausedRuns,
     deviceId,
+    deviceMajorMinor: mountInfo.deviceMajorMinor,
+    fsType: mountInfo.fsType,
+    mountSource: mountInfo.mountSource,
+    mountPropagation: mountInfo.mountPropagation,
+    mountHasMaster: mountInfo.mountHasMaster,
+    zeroDowntimeUnmountReady: mountInfo.zeroDowntimeUnmountReady,
     deviceChanged,
     activeWriters,
     activeJobs,

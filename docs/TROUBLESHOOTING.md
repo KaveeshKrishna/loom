@@ -131,6 +131,20 @@ Usual causes:
 
 If `update.sh` says you have local changes, you edited one of Loom's tracked files; see [Upgrading → Local changes](UPGRADING.md#local-changes).
 
+## Unmounting an external SSD leaves orphaned mounts or reports busy
+
+If Docker bind-mounts the SSD mountpoint itself (e.g. `/srv/storage/personal/media:/media` with `propagation: rslave`), running `umount /srv/storage/personal/media` on the host unmounts `/` of that bind mount — Linux drops `master:` and leaves orphaned read-write mounts inside `loom-web` and `loom-scanner` even when zero files are open.
+
+To allow clean unmount/remount **without** stopping Loom containers, bind-mount the SSD's **parent** directory on your internal drive in `.env`:
+
+```dotenv
+LOOM_MEDIA_BIND_SOURCE=/srv/storage/personal
+LOOM_MEDIA_BIND_TARGET=/host-media
+LOOM_CONTAINER_MEDIA_ROOT=/host-media/media
+```
+
+Then recreate both containers with `docker compose up -d --no-deps loom-web loom-scanner` and verify `GET /api/storage/mount-status` reports `mountPropagation: "parent-rslave"` and `zeroDowntimeUnmountReady: true`. See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md) for the full safe-unmount and remount workflow.
+
 ## Schema drift between web/ and scanner/
 
 If `web/prisma/schema.prisma` was edited without updating `scanner/prisma/schema.prisma` (or the other way round), the scanner's Prisma client can disagree with the real database. Run:

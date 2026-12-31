@@ -6,7 +6,10 @@ All configuration is environment variables in `.env` at the repo root. Docker Co
 
 | Variable | Default | Required | Purpose |
 |---|---|---|---|
-| `LOOM_MEDIA_PATH` | `./data/media` | Yes, point it at your real files | Host folder mounted at `/media` in both containers. This is your file library. Loom works on it in place and keeps its own working files only in the hidden `.LoomTrash/` and `.tmp-upload/` subfolders. |
+| `LOOM_MEDIA_PATH` | `./data/media` | Yes, point it at your real files | Host folder mounted at `/media` in both containers (or the logical SSD path when using the parent bind-mount override below). This is your file library. Loom works on it in place and keeps its own working files only in the hidden `.LoomTrash/` and `.tmp-upload/` subfolders. |
+| `LOOM_MEDIA_BIND_SOURCE` | `${LOOM_MEDIA_PATH}` | No | Optional host **parent** directory (on your internal OS drive) to bind-mount instead of the SSD mountpoint itself, enabling zero-downtime unmount/remount propagation without stopping containers. Example: `/srv/storage/personal`. |
+| `LOOM_MEDIA_BIND_TARGET` | `/media` | No | In-container target path for `LOOM_MEDIA_BIND_SOURCE`. Example: `/host-media`. |
+| `LOOM_CONTAINER_MEDIA_ROOT` | `/media` | No | In-container `MEDIA_ROOT` passed to both `loom-web` and `loom-scanner`. Example: `/host-media/media` (must be inside `LOOM_MEDIA_BIND_TARGET`). See [docs/integrations/SENTINEL-UNMOUNT.md](integrations/SENTINEL-UNMOUNT.md). |
 | `LOOM_CACHE_PATH` | `./data/cache` | Yes, pick a path with free space | Host folder mounted at `/cache`. Holds generated thumbnails, previews, video posters and converted video segments. Entirely derived and safe to delete; Loom regenerates it. **Must not be the media folder or inside it**: the installer refuses that, and the scanner won't change any file ownership if it detects it. |
 
 Both folders must be accessible to uid 1000. See [Installation → File permissions](INSTALLATION.md#file-permissions).
@@ -123,6 +126,6 @@ These are read inside the containers and exist for anyone running Loom outside D
 | Variable | Default | Read by | Purpose |
 |---|---|---|---|
 | `CACHE_ROOT` | `/cache` | loom-web and loom-scanner | In-container path of the cache. |
-| `MEDIA_ROOT` | `/media` | loom-scanner only | In-container path of the media folder for the scanner. loom-web always uses `/media` (it's hardcoded in `web/lib/path-security.ts`), so if you change this, the web app must still see the media folder at `/media`. |
+| `MEDIA_ROOT` | `/media` | loom-web and loom-scanner | In-container path of the media folder. Set automatically from `LOOM_CONTAINER_MEDIA_ROOT` in `compose.yml` (useful for parent-directory `rslave` bind mounts on removable SSDs). |
 
 The public demo build uses one more variable, `NEXT_PUBLIC_DEMO_MODE=1`, set only by `loom-demo/build.sh`. Never set it for a real install.

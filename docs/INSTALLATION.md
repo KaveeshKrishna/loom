@@ -80,6 +80,8 @@ Both loom-web and loom-scanner run as uid 1000 (the `node` user inside the conta
 
 Loom keeps its own working files inside the media folder in two hidden folders it creates itself: `.LoomTrash/` (Trash) and `.tmp-upload/` (unfinished uploads and the crash-recovery journal). The scanner skips both.
 
+> **Removable external SSDs:** If you regularly unmount and unplug the SSD while keeping Loom online (e.g. for Google Drive browsing), bind-mount the SSD's **parent** directory using `LOOM_MEDIA_BIND_SOURCE`, `LOOM_MEDIA_BIND_TARGET`, and `LOOM_CONTAINER_MEDIA_ROOT` instead of the SSD mountpoint itself. See [Configuration](CONFIGURATION.md#storage-paths) and [Safe SSD Unmount](integrations/SENTINEL-UNMOUNT.md).
+
 ## First login
 
 Open Loom in your browser. A fresh install with no users shows a **setup page** instead of a login form; create your account there. That first account becomes the **Owner**, which has unrestricted access.
