@@ -42,6 +42,7 @@ import { DriveAvatar } from "@/components/gdrive/DriveAvatar";
 import { DriveFolderPicker } from "@/components/gdrive/DriveFolderPicker";
 import { HelpTriggerButton } from "@/components/help/HelpGuide";
 import { BackupMap } from "./BackupMap";
+import { RedundancyEstimator } from "./RedundancyEstimator";
 
 interface HealthSummary {
   connectedAccounts: number;
@@ -1352,6 +1353,7 @@ export function BackupsDashboard() {
             <div className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0">
               <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Stored Backups</p>
               <p className="text-lg sm:text-2xl font-semibold mt-1 tabular-nums">{formatBytes(Number(health.totalBackupUsedBytes))}</p>
+              <p className="text-[11px] text-[hsl(var(--muted-foreground))] mt-0.5 truncate">Includes redundancy &amp; manifests</p>
             </div>
             <button type="button" onClick={() => selectTab("snapshots")} className="bg-[hsl(var(--card))] border rounded-xl p-4 min-w-0 text-left hover:border-[hsl(var(--primary)/0.4)] transition-colors">
               <p className="text-xs text-[hsl(var(--muted-foreground))] truncate">Snapshots</p>
@@ -1660,6 +1662,15 @@ export function BackupsDashboard() {
           const isPartial = s.status === "INCOMPLETE" || s.status === "FAILED";
           const durText = formatDurationMs(s.durationMs);
           const reusable = Number(s.reusableBytes ?? 0);
+          const repo = repoById.get(s.repositoryId);
+          const uploadedLabel =
+            repo?.redundancyMode === "MIRROR_2X"
+              ? "Uploaded (with mirror)"
+              : repo?.redundancyMode === "XOR_PARITY" || repo?.redundancyMode === "REED_SOLOMON"
+                ? "Uploaded (with parity)"
+                : "Uploaded";
+          const dedupedBytes = Number(s.dedupedBytes ?? 0);
+          const compressedBytes = Number(s.compressedBytes ?? 0);
           return (
             <div key={s.id} className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
               <div className="space-y-0.5 min-w-0">
@@ -1673,8 +1684,11 @@ export function BackupsDashboard() {
                   {isPartial && s.filesTotal
                     ? `${(s.filesDone ?? s.fileCount).toLocaleString()} / ${s.filesTotal.toLocaleString()} files`
                     : `${s.fileCount.toLocaleString()} files`}{" "}
-                  · Raw {formatBytes(Number(s.rawBytes))} · Uploaded {formatBytes(Number(s.uploadedBytes))}
+                  · Raw {formatBytes(Number(s.rawBytes))}
                   {durText ? ` · Took ${durText}` : ""}
+                </p>
+                <p className="text-[11px] text-[hsl(var(--muted-foreground))] tabular-nums">
+                  Deduped {formatBytes(dedupedBytes)} · New (compressed) {formatBytes(compressedBytes)} · {uploadedLabel} {formatBytes(Number(s.uploadedBytes))}
                 </p>
                 <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px]">
                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-400">{s.addedCount} added</span>
@@ -1727,6 +1741,9 @@ export function BackupsDashboard() {
         };
         return (
           <div className="space-y-4">
+            <p className="text-[11px] text-[hsl(var(--muted-foreground))]">
+              <strong>Raw</strong> is the exact uncompressed size of backed-up files (excludes <code>$RECYCLE.BIN</code>, <code>.LoomTrash</code>, <code>.tmp-upload</code>, and OS metadata). Sizes use binary 1024-byte units (matching <code>df -h</code>).
+            </p>
             {vaultOrder.map((vaultId) => {
               const repo = repoById.get(vaultId);
               const vSnaps = snapshots.filter((s) => s.repositoryId === vaultId);
@@ -1985,6 +2002,15 @@ export function BackupsDashboard() {
               </select>
             </div>
           </div>
+          <RedundancyEstimator
+            mode={repoForm.redundancyMode}
+            dataShards={repoForm.dataShards}
+            parityShards={repoForm.parityShards}
+            defaultSizeGb={(() => {
+              const latest = snapshots.find((s) => (s.status === "COMPLETE" || s.status === "DEGRADED") && Number(s.rawBytes) > 0);
+              return latest ? Number(latest.rawBytes) / 1024 ** 3 : 100;
+            })()}
+          />
           {repoForm.encryptionKeyMode === "PASSPHRASE_ONLY" && (
             <div>
               <label className="font-medium mb-1 block">Vault passphrase (required for backup/restore/verify)</label>
@@ -2268,7 +2294,7 @@ export function BackupsDashboard() {
       </Dialog>
 
       {/* Convert Redundancy Dialog */}
-      <Dialog open={Boolean(convertModal)} onClose={() => { if (!convertModal?.busy) setConvertModal(null); }} title={convertModal ? `Convert Redundancy — ${convertModal.repo.name}` : "Convert Redundancy"}>
+      <Dialog open={Boolean(convertModal)} onClose={() => { if (!convertModal?.busy) setConvertModal(null); }} title={convertModal ? `Convert Redundancy — ${convertModal.repo.name}` : "Convert Redundancy"} wide>
         {convertModal && (
           <div className="space-y-4 text-xs">
             <p className="text-[hsl(var(--muted-foreground))]">
@@ -2313,6 +2339,17 @@ export function BackupsDashboard() {
                 )}
               </div>
             )}
+            <RedundancyEstimator
+              mode={convertModal.targetMode}
+              dataShards={convertModal.dataShards}
+              parityShards={convertModal.parityShards}
+              defaultSizeGb={(() => {
+                const latest = snapshots.find(
+                  (s) => s.repositoryId === convertModal.repo.id && (s.status === "COMPLETE" || s.status === "DEGRADED") && Number(s.rawBytes) > 0
+                ) ?? snapshots.find((s) => (s.status === "COMPLETE" || s.status === "DEGRADED") && Number(s.rawBytes) > 0);
+                return latest ? Number(latest.rawBytes) / 1024 ** 3 : 100;
+              })()}
+            />
             <div className="flex justify-end gap-2">
               <button onClick={() => setConvertModal(null)} className="px-3 py-1.5 rounded-lg hover:bg-[hsl(var(--accent))]">Cancel</button>
               <button onClick={() => void submitConvertRedundancy()} disabled={convertModal.busy} className="px-4 py-1.5 bg-[hsl(var(--primary))] text-white rounded-lg font-medium flex items-center gap-1.5">

@@ -48,13 +48,24 @@ export const HELP_GUIDES: Record<string, PageHelpGuide> = {
         ],
       },
       {
+        id: "sizes",
+        title: "Understanding Snapshot & Storage Sizes",
+        entries: [
+          { term: "Raw", badge: "Uncompressed", summary: "Exact uncompressed byte size of all backed-up files in that snapshot. Excludes OS/internal folders like $RECYCLE.BIN, System Volume Information, .LoomTrash, and .tmp-upload (which is why raw size can be smaller than df -h / Windows disk used)." },
+          { term: "Deduped", badge: "Skipped", summary: "Bytes skipped because identical FastCDC chunks were already stored in the Vault (from an earlier file or snapshot). Incremental runs typically dedupe >95% of bytes." },
+          { term: "New (compressed)", badge: "Pre-parity", summary: "Newly stored bytes after lossless zstd compression and AES-256-GCM encryption, measured BEFORE adding mirror copies or parity shards. Already-compressed media (MP4, JPG, ZIP) shrinks very little." },
+          { term: "Uploaded (with redundancy)", badge: "Actual Drive", summary: "Total bytes actually uploaded to Google Drive including mirror copies or XOR/Reed-Solomon parity shards plus pack framing and recovery manifests. Stored Backups on Pool Health shows the combined total across all pooled Drives." },
+          { term: "Binary GiB vs decimal GB", badge: "Units", summary: "Loom formats sizes using powers of 1024 (matching df -h and Windows Explorer). 127.7 GB shown in Loom equals ~137.1 GB in decimal SI units." },
+        ],
+      },
+      {
         id: "redundancy",
         title: "Redundancy Modes (RAID across Google Drives)",
         entries: [
-          { term: "None (1×)", badge: "1+ Drive", summary: "Single encrypted copy per pack. Maximum usable capacity (100%). If a Drive is lost, packs stored on that Drive cannot be recovered." },
-          { term: "Mirror 2×", badge: "2+ Drives", summary: "Uploads two identical copies to two distinct Google Drives (50% efficiency). Survives losing any 1 Drive." },
-          { term: "XOR Parity (k+1)", badge: "min 2 · full k+1", summary: "Stripes k data packs with 1 XOR parity shard across k+1 distinct Drives (e.g. 4+1 = 80% efficiency). Full stripes use k+1 Drives; degraded smaller stripes require at least 2 Drives. Survives losing any 1 Drive per stripe." },
-          { term: "Reed-Solomon (k+m)", badge: "min 1+m · full k+m", summary: "Systematic Cauchy erasure coding across k+m distinct Drives. Full stripes use k+m Drives; degraded smaller stripes require at least 1+m Drives. Survives losing any m simultaneous Drives per stripe (data or parity)." },
+          { term: "None (1×)", badge: "1+ Drive · 100% eff.", summary: "Single encrypted copy per pack (+0% overhead, 100 GB data ≈ 100 GB Drive space, ~64 MB RAM/stripe). Survives 0 lost Drives — losing a Drive loses packs stored on it." },
+          { term: "Mirror 2×", badge: "2+ Drives · 50% eff.", summary: "Uploads two identical copies to two distinct Google Drives (+100% overhead, 100 GB data ≈ 200 GB Drive space, ~128 MB RAM/stripe). Survives losing any 1 Drive." },
+          { term: "XOR Parity (k+1)", badge: "full k+1 · min 2", summary: "Stripes k data packs with 1 XOR parity shard across k+1 Drives. Overhead is 1/k: 2+1 = +50% (66.7% eff., ~150 GB/100 GB, ~192 MB RAM), 4+1 = +25% (80% eff., ~125 GB/100 GB, ~320 MB RAM), 8+1 = +12.5% (88.9% eff., ~112.5 GB/100 GB, ~576 MB RAM). Survives losing any 1 Drive per stripe." },
+          { term: "Reed-Solomon (k+m)", badge: "full k+m · min 1+m", summary: "Systematic Cauchy erasure coding across k+m distinct Drives. Overhead is m/k (e.g. 4+2 = +50% overhead, 66.7% eff., ~150 GB/100 GB, ~384 MB RAM). Survives losing any m simultaneous Drives per stripe (data or parity)." },
         ],
       },
       {
