@@ -41,7 +41,7 @@ const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const DAY_MS = 86_400_000;
 
 export const DRIVE_FILE_FIELDS =
-  "id,name,mimeType,size,modifiedTime,createdTime,parents,trashed,starred,md5Checksum,sha256Checksum,thumbnailLink,iconLink,webViewLink,owners(displayName,emailAddress),shortcutDetails(targetId,targetMimeType,targetResourceKey),imageMediaMetadata(width,height,time,cameraMake,cameraModel,rotation),videoMediaMetadata(width,height,durationMillis),capabilities(canEdit,canDelete,canDownload,canAddChildren,canTrash,canRename,canCopy),driveId,description,shared";
+  "id,name,mimeType,size,modifiedTime,createdTime,parents,trashed,explicitlyTrashed,starred,md5Checksum,sha256Checksum,thumbnailLink,iconLink,webViewLink,owners(displayName,emailAddress),shortcutDetails(targetId,targetMimeType,targetResourceKey),imageMediaMetadata(width,height,time,cameraMake,cameraModel,rotation),videoMediaMetadata(width,height,durationMillis),capabilities(canEdit,canDelete,canDownload,canAddChildren,canTrash,canRename,canCopy),driveId,description,shared";
 
 export interface DriveFile {
   id: string;
@@ -52,6 +52,7 @@ export interface DriveFile {
   createdTime?: string;
   parents?: string[];
   trashed?: boolean;
+  explicitlyTrashed?: boolean;
   starred?: boolean;
   md5Checksum?: string;
   sha256Checksum?: string;
@@ -622,6 +623,14 @@ export async function deleteDriveFilePermanent(accountId: string, fileId: string
     method: "DELETE",
   });
   if (!res.ok && res.status !== 404) await throwDriveError(res, "Failed to permanently delete Google Drive file");
+}
+
+/** Permanently empty the entire personal Google Drive Trash in one atomic API call. */
+export async function emptyDriveTrash(accountId: string): Promise<void> {
+  const res = await gdriveFetch(accountId, `${DRIVE_API}/files/trash`, {
+    method: "DELETE",
+  });
+  if (!res.ok) await throwDriveError(res, "Failed to empty Google Drive Trash");
 }
 
 export async function streamDriveMedia(

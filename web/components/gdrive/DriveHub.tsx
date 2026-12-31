@@ -108,7 +108,10 @@ export function DriveHub() {
   const load = useCallback(async () => {
     setLoadError(null);
     try {
-      const [stRes, accRes] = await Promise.all([fetch("/api/gdrive/status"), fetch("/api/gdrive/accounts")]);
+      const [stRes, accRes] = await Promise.all([
+        fetch("/api/gdrive/status", { cache: "no-store" }),
+        fetch("/api/gdrive/accounts", { cache: "no-store" }),
+      ]);
       if (!stRes.ok || !accRes.ok) {
         setLoadError("Could not load Google Drive accounts. Please try again.");
         return;
@@ -164,6 +167,25 @@ export function DriveHub() {
   }, [load]);
 
   useDirChanges("__gdrive__", () => void load(), 400);
+
+  const [refreshingQuotaId, setRefreshingQuotaId] = useState<string | null>(null);
+  const refreshAccountQuota = async (acc: DriveAccountCard) => {
+    setRefreshingQuotaId(acc.id);
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${encodeURIComponent(acc.id)}/refresh-quota`, { method: "POST" });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error ?? "Could not refresh Drive storage");
+        return;
+      }
+      await load();
+      toast.success(`Updated storage for ${acc.label}`);
+    } catch {
+      toast.error("Network error refreshing Drive storage");
+    } finally {
+      setRefreshingQuotaId(null);
+    }
+  };
 
   const cancelConnectWait = () => {
     cancelOAuthPollRef.current?.();
@@ -503,6 +525,17 @@ export function DriveHub() {
                     Browse files →
                   </Link>
                   <div className="flex items-center gap-1">
+                    {acc.status === "CONNECTED" && acc.permissions.canView && !acc.scopedFolder && (
+                      <button
+                        onClick={() => void refreshAccountQuota(acc)}
+                        disabled={refreshingQuotaId === acc.id}
+                        className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-[hsl(var(--muted-foreground))] disabled:opacity-50"
+                        title="Refresh live storage usage from Google Drive"
+                        aria-label="Refresh storage quota"
+                      >
+                        <RefreshCw size={14} className={refreshingQuotaId === acc.id ? "animate-spin" : ""} />
+                      </button>
+                    )}
                     {acc.status === "NEEDS_REAUTH" && acc.permissions.canManage && (
                       <button onClick={() => reconnect(acc)} className="p-1.5 rounded hover:bg-[hsl(var(--accent))] text-amber-500" title="Reconnect">
                         <RefreshCw size={14} />

@@ -11,7 +11,8 @@ import { route, requireUser, badRequest, forbidden, notFound } from "@/lib/http"
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
 import { gdriveUploadChunkBytes } from "@/lib/gdrive/config";
 import { decryptSecret } from "@/lib/gdrive/crypto";
-import { abortResumableUpload, deleteDriveFilePermanent, putResumableChunk, queryResumableOffset } from "@/lib/gdrive/client";
+import { abortResumableUpload, deleteDriveFilePermanent, putResumableChunk, queryResumableOffset, refreshDriveQuota } from "@/lib/gdrive/client";
+import { publish } from "@/lib/events";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
 import { deriveFileKey, encryptLmencBlock, LMENC_ALIGNED_HEADER_BYTES, LMENC_ALIGNED_PLAIN_BLOCK, LMENC_BLOCK_OVERHEAD } from "@/lib/gdrive/e2e-file";
 
@@ -217,6 +218,8 @@ export const PUT = route<Ctx>(async (req, { params }) => {
       });
     });
 
+    void refreshDriveQuota(id).catch(() => {});
+    void publish({ type: "changed", dirs: ["__gdrive__"], userId: user.id });
     const reportedTotal = decoded.enc ? decoded.enc.rawSize : totalEnc;
     return NextResponse.json({ done: true, received: reportedTotal, file: serializeDriveFile(result.file, access) });
   }

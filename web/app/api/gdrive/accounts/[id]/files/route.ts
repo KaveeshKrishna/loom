@@ -134,6 +134,35 @@ export const GET = route<Ctx>(async (req, { params }) => {
       ? "viewedByMeTime desc,modifiedTime desc"
       : `${ORDER_MAP[sort] ?? ORDER_MAP.name}${dir}`;
 
+  if (section === "trash") {
+    // Google Drive's `trashed = true` query returns descendants of trashed folders too.
+    // Fetch pages (bounded) and show only top-level trashed roots — matching Google Drive's own Trash UI.
+    const allTrashed = [];
+    let tok: string | undefined = pageToken;
+    for (let page = 0; page < 5; page++) {
+      const batch = await listDriveFiles(id, {
+        q: clauses.join(" and "),
+        pageSize: 500,
+        pageToken: tok,
+        orderBy,
+      });
+      allTrashed.push(...batch.files);
+      tok = batch.nextPageToken;
+      if (!tok) break;
+    }
+    const trashedIds = new Set(allTrashed.map((f) => f.id));
+    const topLevelTrashed = allTrashed.filter(
+      (f) => f.explicitlyTrashed !== false && !(f.parents?.some((p) => trashedIds.has(p)))
+    );
+    const items = topLevelTrashed.map((f) => serializeDriveFile(f, access));
+    return NextResponse.json({
+      items,
+      breadcrumbs: [{ id: "trash", name: "Trash" }],
+      nextPageToken: tok ?? null,
+      currentFolderId: "root",
+    });
+  }
+
   const data = await listDriveFiles(id, {
     q: clauses.join(" and "),
     pageSize: 100,

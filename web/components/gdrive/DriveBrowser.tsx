@@ -530,6 +530,16 @@ export function DriveBrowser() {
     }
   };
 
+  const scheduleDelayedQuotaRefresh = useCallback(() => {
+    window.setTimeout(() => {
+      void fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/refresh-quota`, { method: "POST" })
+        .catch(() => {})
+        .finally(() => {
+          void loadAccounts();
+        });
+    }, 6000);
+  }, [accountId, loadAccounts]);
+
   const trashSelected = async (ids: string[]) => {
     if (ids.length === 0) return;
     const ok = await dialogs.confirm({
@@ -553,9 +563,15 @@ export function DriveBrowser() {
         toast.update(tid, "error", d.error ?? "Could not move items to Trash");
         return;
       }
-      setItems((prev) => prev.filter((x) => !ids.includes(x.id)));
+      const failedCount = Array.isArray(d.failed) ? d.failed.length : 0;
+      const doneCount = Array.isArray(d.trashed) ? d.trashed.length : ids.length;
       setSelected(new Set());
-      toast.update(tid, "success", `Moved ${ids.length} item${ids.length === 1 ? "" : "s"} to Trash`);
+      if (failedCount > 0) {
+        toast.update(tid, "error", `Moved ${doneCount}, failed ${failedCount}: ${d.failed[0]?.error ?? "unknown error"}`);
+      } else {
+        toast.update(tid, "success", `Moved ${doneCount} item${doneCount === 1 ? "" : "s"} to Trash`);
+      }
+      await Promise.all([loadFiles(), loadAccounts()]);
     } catch {
       toast.update(tid, "error", "Network error moving items to Trash");
     } finally {
@@ -580,9 +596,15 @@ export function DriveBrowser() {
         toast.update(tid, "error", d.error ?? "Restore failed");
         return;
       }
-      setItems((prev) => prev.filter((x) => !ids.includes(x.id)));
+      const failedCount = Array.isArray(d.failed) ? d.failed.length : 0;
+      const doneCount = Array.isArray(d.restored) ? d.restored.length : ids.length;
       setSelected(new Set());
-      toast.update(tid, "success", `Restored ${ids.length} item${ids.length === 1 ? "" : "s"}`);
+      if (failedCount > 0) {
+        toast.update(tid, "error", `Restored ${doneCount}, failed ${failedCount}: ${d.failed[0]?.error ?? "unknown error"}`);
+      } else {
+        toast.update(tid, "success", `Restored ${doneCount} item${doneCount === 1 ? "" : "s"}`);
+      }
+      await Promise.all([loadFiles(), loadAccounts()]);
     } catch {
       toast.update(tid, "error", "Network error restoring items");
     } finally {
@@ -595,7 +617,7 @@ export function DriveBrowser() {
     if (ids.length === 0) return;
     const ok = await dialogs.confirm({
       title: `Permanently delete ${ids.length} item${ids.length === 1 ? "" : "s"} from Google Drive?`,
-      message: "This bypasses Trash and cannot be undone.",
+      message: "This bypasses Trash and cannot be undone. For large folders, Google Drive may take a few seconds to update used storage.",
       confirmLabel: "Delete forever",
       danger: true,
     });
@@ -614,13 +636,48 @@ export function DriveBrowser() {
         toast.update(tid, "error", d.error ?? "Delete failed");
         return;
       }
-      setItems((prev) => prev.filter((x) => !ids.includes(x.id)));
+      const failedCount = Array.isArray(d.failed) ? d.failed.length : 0;
+      const doneCount = Array.isArray(d.deleted) ? d.deleted.length : ids.length;
       setSelected(new Set());
-      toast.update(tid, "success", `Deleted ${ids.length} item${ids.length === 1 ? "" : "s"}`);
+      if (failedCount > 0) {
+        toast.update(tid, "error", `Deleted ${doneCount}, failed ${failedCount}: ${d.failed[0]?.error ?? "unknown error"}`);
+      } else {
+        toast.update(tid, "success", `Deleted ${doneCount} item${doneCount === 1 ? "" : "s"} (Drive quota refreshes automatically)`);
+      }
+      await Promise.all([loadFiles(), loadAccounts()]);
+      scheduleDelayedQuotaRefresh();
     } catch {
       toast.update(tid, "error", "Network error deleting items");
     } finally {
       markBusy(ids, false);
+      setBulkBusy(false);
+    }
+  };
+
+  const emptyDriveTrashNow = async () => {
+    const ok = await dialogs.confirm({
+      title: "Empty Google Drive Trash?",
+      message: "Permanently deletes every file and folder in this Google Drive's Trash (including nested items). This cannot be undone.",
+      confirmLabel: "Empty Trash",
+      danger: true,
+    });
+    if (!ok) return;
+    setBulkBusy(true);
+    const tid = toast.loading("Emptying Google Drive Trash…");
+    try {
+      const res = await fetch(`/api/gdrive/accounts/${encodeURIComponent(accountId)}/trash`, { method: "DELETE" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.update(tid, "error", d.error ?? "Could not empty Trash");
+        return;
+      }
+      setSelected(new Set());
+      toast.update(tid, "success", "Google Drive Trash emptied (quota refreshes automatically)");
+      await Promise.all([loadFiles(), loadAccounts()]);
+      scheduleDelayedQuotaRefresh();
+    } catch {
+      toast.update(tid, "error", "Network error emptying Trash");
+    } finally {
       setBulkBusy(false);
     }
   };
@@ -1077,6 +1134,16 @@ export function DriveBrowser() {
             </>
           )}
 
+          {section === "trash" && account?.permissions.canDelete && !account?.scopedFolder && sortedItems.length > 0 && (
+            <button
+              onClick={() => void emptyDriveTrashNow()}
+              disabled={bulkBusy}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg text-rose-600 border border-rose-500/30 hover:bg-rose-500/10 disabled:opacity-50"
+            >
+              Empty Trash
+            </button>
+          )}
+
           {sortedItems.length > 0 && (
             <button
               onClick={() => setSelected(allSelected ? new Set() : new Set(sortedItems.map((i) => i.id)))}
@@ -1123,7 +1190,7 @@ export function DriveBrowser() {
         ) : sortedItems.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-[hsl(var(--muted-foreground))] gap-2 text-center">
             <Folder size={36} className="opacity-40" />
-            <p className="text-sm font-medium">This folder is empty</p>
+            <p className="text-sm font-medium">{section === "trash" ? "Trash is empty" : "This folder is empty"}</p>
             {canCreateHere && <p className="text-xs">Drag and drop files here or click <strong>Upload</strong>.</p>}
           </div>
         ) : view === "grid" ? (

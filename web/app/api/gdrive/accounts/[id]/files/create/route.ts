@@ -6,7 +6,8 @@ import mime from "mime-types";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
-import { uploadDriveContentSimple } from "@/lib/gdrive/client";
+import { refreshDriveQuota, uploadDriveContentSimple } from "@/lib/gdrive/client";
+import { publish } from "@/lib/events";
 import { isValidDriveId, validateDriveName } from "@/lib/gdrive/names";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
 
@@ -31,5 +32,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
   await prisma.auditLog.create({
     data: { userId: user.id, action: "GDRIVE_UPLOAD", details: { driveAccountId: id, fileId: created.id, name } },
   });
+  void refreshDriveQuota(id).catch(() => {});
+  void publish({ type: "changed", dirs: ["__gdrive__"], userId: user.id });
   return NextResponse.json({ file: serializeDriveFile(created, access) }, { status: 201 });
 });

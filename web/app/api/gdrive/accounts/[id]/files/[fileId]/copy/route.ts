@@ -5,7 +5,8 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { route, requireUser, readJson, badRequest } from "@/lib/http";
 import { assertInsideDriveRoot, requireDrivePerm } from "@/lib/gdrive/permissions";
-import { copyDriveFile, getDriveFile } from "@/lib/gdrive/client";
+import { copyDriveFile, getDriveFile, refreshDriveQuota } from "@/lib/gdrive/client";
+import { publish } from "@/lib/events";
 import { isValidDriveId, validateDriveName } from "@/lib/gdrive/names";
 import { serializeDriveFile } from "@/lib/gdrive/serialize";
 
@@ -35,5 +36,7 @@ export const POST = route<Ctx>(async (req, { params }) => {
   await prisma.auditLog.create({
     data: { userId: user.id, action: "GDRIVE_COPY", details: { driveAccountId: id, srcId: fileId, destId: copied.id } },
   });
+  void refreshDriveQuota(id).catch(() => {});
+  void publish({ type: "changed", dirs: ["__gdrive__"], userId: user.id });
   return NextResponse.json({ file: serializeDriveFile(copied, access) }, { status: 201 });
 });
